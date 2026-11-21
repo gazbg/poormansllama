@@ -345,7 +345,6 @@ public:
 
     // G31: forget the cached decode graph (it points at tensors that a hybrid cache resize freed); the next decode builds a new one
     void drop_graph_reuse();
-    void reset_graph_reuse();   // both result buffers (since llama_batch_ext the context keeps two) and the active marker, without a synchronize()
 
     // G31s: install (or, with nullptr, remove) an evaluation callback for the next decodes; the scheduler's current one is replaced at once
     void set_eval_cb(ggml_backend_sched_eval_callback cb, void * user_data);
@@ -386,6 +385,10 @@ public:
     int64_t lm_n_pass() const;
     bool    lm_is_armed() const;
 #endif
+
+    // both result buffers (since llama_batch_ext the context keeps two) and the active marker, without a synchronize().
+    // Defined unconditionally in llama-context.cpp, so it is declared outside LLAMA_LAYER_STREAMING (T-DV-01).
+    void reset_graph_reuse();
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
