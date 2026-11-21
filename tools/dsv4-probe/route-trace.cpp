@@ -133,6 +133,7 @@ int main(int argc, char ** argv) {
     float temp = 0.8f;
     uint32_t seed = 1234;
     bool greedy = false;
+    bool no_trace = false;     // no cb_eval: the library installs its own debug callbacks (LLAMA_MOE_HYBRID_ROUTE_CHECK, LLAMA_DEBUG_LAYER_HASH)
     bool cmoe = false;        // keep every routed-expert bank in host memory (stock -cmoe), the rest follows -ngl
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -147,10 +148,11 @@ int main(int argc, char ** argv) {
         else if (a == "--seed") seed = (uint32_t) atoi(next().c_str());
         else if (a == "--greedy") greedy = true;
         else if (a == "--cmoe") cmoe = true;
+        else if (a == "--no-trace") no_trace = true;
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     if (model_path.empty() || prompts_path.empty()) {
-        fprintf(stderr, "usage: route-trace -m model.gguf -p prompts.txt [-o outdir] [-t threads] [-ngl n] [-b batch] [--temp t] [--seed s] [--greedy] [--cmoe]\n");
+        fprintf(stderr, "usage: route-trace -m model.gguf -p prompts.txt [-o outdir] [-t threads] [-ngl n] [-b batch] [--temp t] [--seed s] [--greedy] [--cmoe] [--no-trace]\n");
         return 2;
     }
     auto prompts = read_prompts(prompts_path);
@@ -207,8 +209,8 @@ int main(int argc, char ** argv) {
         cp.n_threads = n_threads;
         cp.n_threads_batch = n_threads;
         cp.no_perf = true;
-        cp.cb_eval = route_cb;
-        cp.cb_eval_user_data = &st;
+        cp.cb_eval = no_trace ? nullptr : route_cb;
+        cp.cb_eval_user_data = no_trace ? nullptr : &st;
         llama_context * ctx = llama_init_from_model(model, cp);
         if (!ctx) {
             fprintf(stderr, "context failed\n");
