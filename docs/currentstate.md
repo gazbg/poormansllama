@@ -25,6 +25,16 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-11-21 (DeepSeek V4.1: nvcc 13.2 computes the IQ1_S / IQ2_S / IQ3_S CUDA matmuls wrong; T-DV-03 and T-DV-10 done; hybrid decode runs on V4.1)
+
+**Asked.** Continuation of the owner's autonomous grant for the V4.1 goal.
+
+**Answer.** (1) **Root cause of "the GPU generates garbage on this file":** nvcc 13.2.51 miscompiles the `vec_dot_iq1_s/iq2_s/iq3_s_q8_1` kernels for sm_120 (`test-backend-ops` 100% fail for the three types, the unchanged device functions wrong in `tools/dsv4-probe/cuda-iq-probe.cu`, right when nvcc 12.3 compiles them as PTX for compute_90). NVIDIA reportedly fixed it in 13.3 (llama.cpp issue 21255). Workaround: build tree `build/llama-cuda123` (recipe in AGENTS.md); there `test-backend-ops` passes (iq1_s / iq2_s / iq3_s MUL_MAT 51/51, MUL_MAT_ID iq1_s and iq2_s 6/6) and text is coherent. The real fix is the owner installing CUDA 13.3 / 13.1 / 13.0 (an admin install, not done). The GPU numbers taken before this (M2, the first TG comparison) were timings of a wrong computation. (2) T-DV-03 (df9141f5): one layer body, CPU routing traces and tokens byte-identical before and after on three prompts. (3) T-DV-10 (c1a24eea): the hybrid hook serves V4.1 (sqrt-softplus gating, selection bias, clamped SwiGLU, n_embd 5120): ids and weights bit-identical to the stock router in 5,760 layer-steps, lean leg bit-identical to the graph for the file's five IQ type pairs, Qwen non-regression identical, `test-moe-hybrid-dup-ids` 80/0. Experts too large to page-lock are read from pageable memory (pin budget, 20 s device wait). (4) TG on the 12.3 build, 3 prompts x 48 tokens, warm page cache: stock 248 ms/token (4.03 tok/s); hybrid 47 slots + lean leg 195 ms (5.13 tok/s, 1.27x); the host leg is 82% of the step; DV-6 (2.0x) is not reached and not claimed. (5) `llama_expert_pool` (ac49cc03): the RAM tier class and its host test; the engine does not use it yet.
+
+**Validated.** Under the GPU mutex (raw files `build/dsv4-probe/`): the probe on nvcc 13.2 and 12.3, `test-backend-ops` on both trees, route checks, TG arms, Qwen control, dup-ids test; host: `test-expert-pool`, `test-expert-source`, `test-layer-streaming-deepseek41-package`, `test-moe-lean-expert` (6,532 checks).
+
+**Scope / known gaps.** No layer-major pass for V4.1 yet (T-DV-05 / 06: the dsv4 memory class, per-chunk plan and mask inputs, the cross-layer values U11). The PTX build runs JIT-compiled code (compute_90 paths on an sm_120 GPU). Promotions from pageable memory are a deadlock risk until the pool is pinned. The `.sh` helper is committed with LF and git may check it out with CRLF (autocrlf).
+
 ## 2026-11-21 (DeepSeek V4.1: autonomous mode, T-DV-01 / T-DV-02 / T-DV-04 done - build fix, layer-residency adapters, the disk reader)
 
 **Asked.** Owner: "Yes, start" (the three ready tasks of the plan below), then "work autonomously" (AGENTS.md autonomous mode for the V4.1 support goal; decisions D-DV-5 .. D-DV-13 in the plan's section 10; local commits only, nothing pushed).
