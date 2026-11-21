@@ -98,5 +98,7 @@ if (LLAMA_LAYER_STREAMING)
     target_sources(llama PRIVATE llama-moe-hybrid.cpp)
     # T-DV-04: the expert reader (unbuffered, overlapped-free thread pool; no mmap fault path) for models whose experts do not fit in RAM
     target_sources(llama PRIVATE llama-expert-source.cpp)
+    # T-DV-11: the RAM tier of expert slices built on it (reserved address range per bank, slices committed as they are read)
+    target_sources(llama PRIVATE llama-expert-pool.cpp)
     target_compile_definitions(llama PRIVATE LLAMA_LAYER_STREAMING)
 endif()

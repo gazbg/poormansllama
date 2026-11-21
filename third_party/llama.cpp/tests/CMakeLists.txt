@@ -447,6 +447,10 @@ if (LLAMA_LAYER_STREAMING)
     llama_build_and_test(test-expert-source.cpp)
     target_sources(test-expert-source PRIVATE ../src/llama-expert-source.cpp)
 
+    # T-DV-11: the RAM tier of expert slices (same reason: compiled into the test)
+    llama_build_and_test(test-expert-pool.cpp)
+    target_sources(test-expert-pool PRIVATE ../src/llama-expert-pool.cpp ../src/llama-expert-source.cpp)
+
     # T-GPLR-56 A1: host-only proof of the pre-sink telemetry markers (process
     # start, load begin/end) that make Q computable. No CUDA, no model load.
     llama_build_and_test(test-layer-streaming-tel-mark.cpp)
