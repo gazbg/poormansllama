@@ -11,12 +11,14 @@
 //
 // prompts file: blocks that start with a line "@@ <name> <n_predict>", the text follows until the next "@@" line.
 #include "llama.h"
+#include "llama-hybrid.h"
 #include "ggml-backend.h"
 #include "gguf.h"
 #include <malloc.h>
 #include "../../third_party/llama.cpp/src/llama-expert-source.h"
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -239,6 +241,9 @@ int main(int argc, char ** argv) {
     bool greedy = false;
     int prefetch_lead = 0;     // --prefetch-lead N: read the banks of the next N layers into the file cache during prefill ubatches
     int prefetch_min = 256;    // ... only for prefill batches of at least this many tokens
+    int n_ubatch = 0;           // --ub N: the context's ubatch (default: -b)
+    int lm_prefill = 0;         // --lm-prefill: the layer-major prefill pass (T-DV-06)
+    int lm_ubatch = 2048, lm_segment = 16384, lm_min = 1024, lm_slots = 2;
     bool layer_times = false;   // --layer-times: print the seconds between router callbacks (one value per layer) of every prefill sweep
     bool no_trace = false;     // no cb_eval: the library installs its own debug callbacks (LLAMA_MOE_HYBRID_ROUTE_CHECK, LLAMA_DEBUG_LAYER_HASH)
     bool cmoe = false;        // keep every routed-expert bank in host memory (stock -cmoe), the rest follows -ngl
@@ -257,12 +262,18 @@ int main(int argc, char ** argv) {
         else if (a == "--cmoe") cmoe = true;
         else if (a == "--no-trace") no_trace = true;
         else if (a == "--layer-times") layer_times = true;
+        else if (a == "--ub") n_ubatch = atoi(next().c_str());
+        else if (a == "--lm-prefill") lm_prefill = 1;
+        else if (a == "--lm-ubatch") lm_ubatch = atoi(next().c_str());
+        else if (a == "--lm-segment") lm_segment = atoi(next().c_str());
+        else if (a == "--lm-min") lm_min = atoi(next().c_str());
+        else if (a == "--lm-slots") lm_slots = atoi(next().c_str());
         else if (a == "--prefetch-lead") prefetch_lead = atoi(next().c_str());
         else if (a == "--prefetch-min") prefetch_min = atoi(next().c_str());
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     if (model_path.empty() || prompts_path.empty()) {
-        fprintf(stderr, "usage: route-trace -m model.gguf -p prompts.txt [-o outdir] [-t threads] [-ngl n] [-b batch] [--temp t] [--seed s] [--greedy] [--cmoe] [--no-trace] [--layer-times] [--prefetch-lead N] [--prefetch-min T]\n");
+        fprintf(stderr, "usage: route-trace -m model.gguf -p prompts.txt [-o outdir] [-t threads] [-ngl n] [-b batch] [--temp t] [--seed s] [--greedy] [--cmoe] [--no-trace] [--layer-times] [--ub N] [--lm-prefill [--lm-ubatch N] [--lm-segment N] [--lm-min N] [--lm-slots N]] [--prefetch-lead N] [--prefetch-min T]\n");
         return 2;
     }
     auto prompts = read_prompts(prompts_path);
@@ -350,7 +361,7 @@ int main(int argc, char ** argv) {
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx = (uint32_t) (n_prompt + pb.n_predict + 16);
         cp.n_batch = (uint32_t) n_batch;
-        cp.n_ubatch = (uint32_t) n_batch;
+        cp.n_ubatch = (uint32_t) (n_ubatch > 0 ? n_ubatch : n_batch);
         cp.n_threads = n_threads;
         cp.n_threads_batch = n_threads;
         cp.no_perf = true;
@@ -360,6 +371,19 @@ int main(int argc, char ** argv) {
         if (!ctx) {
             fprintf(stderr, "context failed\n");
             return 1;
+        }
+        if (lm_prefill) {
+            llama_lm_prefill_params lp = llama_lm_prefill_default_params();
+            lp.n_slots    = lm_slots;
+            lp.ubatch     = lm_ubatch;
+            lp.segment    = lm_segment;
+            lp.min_tokens = lm_min;
+            char lerr[1024] = {0};
+            if (!llama_lm_prefill_enable(ctx, &lp, lerr, sizeof(lerr))) {
+                fprintf(stderr, "lm-prefill: not enabled: %s\n", lerr);
+                return 1;
+            }
+            fprintf(stderr, "lm-prefill: enabled (chunks %d, segments %d, from %d tokens, %d slots)\n", lm_ubatch, lm_segment, lm_min, lm_slots);
         }
 
         auto sp = llama_sampler_chain_default_params();
@@ -416,7 +440,29 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "[layer-times] sweep %d: %s\n", sweep, line.c_str());
         }
         if (g_pf != nullptr) { g_pf->enabled.store(false); fprintf(stderr, "[%s] prefetch read %.1f GB during the prefill\n", pb.name.c_str(), (double) g_pf->bytes.load()/1e9); }
-        fprintf(stderr, "[%s] prefill %d tokens in %.1f s (%.1f tok/s)\n", pb.name.c_str(), n_prompt, pp_ms / 1000, n_prompt / (pp_ms / 1000));
+        fprintf(stderr, "[%s] prefill %d tokens in %.1f s (%.1f tok/s)%s\n", pb.name.c_str(), n_prompt, pp_ms / 1000, n_prompt / (pp_ms / 1000),
+                lm_prefill ? (llama_lm_prefill_n_pass(ctx) > 0 ? " [layer-major pass]" : " [lm-prefill DECLINED: ordinary path]") : "");
+        if (ok) {
+            // the first generated token's distribution: top 5 by log-probability (the equality check of DV-2 compares these between arms)
+            const float * lg = llama_get_logits_ith(ctx, -1);
+            const int nv = llama_vocab_n_tokens(vocab);
+            if (lg != nullptr) {
+                double mx = -1e30;
+                for (int i = 0; i < nv; ++i) mx = std::max(mx, (double) lg[i]);
+                double se = 0.0;
+                for (int i = 0; i < nv; ++i) se += std::exp((double) lg[i] - mx);
+                const double lse = mx + std::log(se);
+                std::vector<int> top;
+                for (int i = 0; i < nv; ++i) {
+                    top.push_back(i);
+                    std::sort(top.begin(), top.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+                    if (top.size() > 5) top.pop_back();
+                }
+                fprintf(stderr, "[%s] first-token top5:", pb.name.c_str());
+                for (int id : top) fprintf(stderr, " %d:%.5f", id, (double) lg[id] - lse);
+                fprintf(stderr, "\n");
+            }
+        }
 
         std::vector<double> step_ms;
         std::vector<llama_token> gen;

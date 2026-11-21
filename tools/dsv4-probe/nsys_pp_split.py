@@ -36,6 +36,7 @@ def main():
     ap.add_argument("--t1-s", type=float, default=None)
     a = ap.parse_args()
     con = sqlite3.connect(a.sqlite)
+    con.text_factory = lambda b: b.decode("utf-8", "replace")   # the profile's StringIds hold console text that is not always valid UTF-8
     names = dict(con.execute("SELECT id, value FROM StringIds"))
     k = [(s, e, names.get(n, str(n))) for s, e, n in
          con.execute("SELECT start, end, COALESCE(demangledName, shortName) FROM CUPTI_ACTIVITY_KIND_KERNEL ORDER BY start")]
