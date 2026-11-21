@@ -12,9 +12,16 @@
 // prompts file: blocks that start with a line "@@ <name> <n_predict>", the text follows until the next "@@" line.
 #include "llama.h"
 #include "ggml-backend.h"
+#include "gguf.h"
+#include <malloc.h>
+#include "../../third_party/llama.cpp/src/llama-expert-source.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +30,92 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+// Experiment T-DV-15: while a big prefill ubatch runs the stock graph, a thread reads the expert banks of the NEXT layers through the file cache (buffered, large sequential reads on a few
+// threads), so that the graph's own reads of the mapped model find them in memory. Progress comes from the layer index of the router callback; one sweep = layers 0 .. n_layer-1.
+struct bank_prefetch {
+    struct ext { int file; uint64_t off; uint64_t len; };
+    std::vector<std::vector<ext>> layer_ext;      // [layer] the three banks
+    llama_expert_source src;
+    int lead = 0;                                 // layers read ahead of the graph (0 = off)
+    std::atomic<int64_t> tick_compute{-1};        // sweep * n_layer + layer of the graph's newest router output
+    std::atomic<bool> enabled{false};             // only while a prefill ubatch runs
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> bytes{0};
+    std::atomic<int64_t> n_wait_us{0};
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread th;
+    int n_layer = 0;
+    int last_il = -1;
+    int64_t sweep = -1;
+
+    void note(int il) {                           // called from the router callback (data phase)
+        if (lead <= 0 || !enabled.load()) {
+            return;
+        }
+        if (il <= last_il) {
+            sweep++;
+        }
+        last_il = il;
+        tick_compute.store(sweep * n_layer + il);
+        cv.notify_all();
+    }
+    void begin_sweeps() {                         // a new prefill ubatch starts: layer 0 of a fresh sweep next
+        last_il = n_layer;                        // the first note() of the ubatch starts the next sweep (sweep numbers start at 0)
+        cv.notify_all();
+    }
+    void run() {
+        int64_t tick = 0;                         // the next layer tick this thread reads
+        std::vector<void *> buf;
+        const int W = 8;
+        for (int i = 0; i < W; ++i) {
+            buf.push_back(_aligned_malloc((size_t) (64u << 20) + 8192, 4096));
+        }
+        while (!stop.load()) {
+            const int64_t compute = tick_compute.load();
+            if (!enabled.load() || tick > compute + lead + 1) {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait_for(lk, std::chrono::milliseconds(20));
+                if (!enabled.load()) {
+                    tick = std::max<int64_t>(tick, tick_compute.load() + 1);
+                }
+                continue;
+            }
+            const int il = (int) (tick % n_layer);
+            std::vector<llama_expert_source::request> reqs;
+            for (const ext & e : layer_ext[(size_t) il]) {
+                for (uint64_t o = 0; o < e.len; o += (64u << 20)) {
+                    llama_expert_source::request r;
+                    r.file = e.file; r.offset = e.off + o; r.length = std::min<uint64_t>(64u << 20, e.len - o);
+                    r.dst_cap = llama_expert_source::aligned_len(r.offset, r.length);
+                    reqs.push_back(r);
+                }
+            }
+            for (size_t i = 0; i < reqs.size(); i += W) {
+                const size_t n = std::min<size_t>(W, reqs.size() - i);
+                for (size_t k = 0; k < n; ++k) {
+                    reqs[i + k].dst = buf[k];
+                }
+                std::string err;
+                if (!src.read(reqs.data() + i, n, err)) {
+                    fprintf(stderr, "prefetch failed: %s\n", err.c_str());
+                    stop.store(true);
+                    break;
+                }
+                for (size_t k = 0; k < n; ++k) {
+                    bytes.fetch_add(reqs[i + k].length);
+                }
+            }
+            tick++;
+        }
+        for (void * p : buf) {
+            _aligned_free(p);
+        }
+    }
+};
+
+static bank_prefetch * g_pf = nullptr;
 
 struct trace_state {
     int n_layer = 0;
@@ -43,6 +136,9 @@ static bool route_cb(struct ggml_tensor * t, bool ask, void * ud) {
     }
     auto * s = (trace_state *) ud;
     const int il = atoi(t->name + 13);
+    if (g_pf != nullptr) {
+        g_pf->note(il);
+    }
     if (il < 0 || il >= s->n_layer || t->type != GGML_TYPE_I32) {
         return true;
     }
@@ -133,6 +229,8 @@ int main(int argc, char ** argv) {
     float temp = 0.8f;
     uint32_t seed = 1234;
     bool greedy = false;
+    int prefetch_lead = 0;     // --prefetch-lead N: read the banks of the next N layers into the file cache during prefill ubatches
+    int prefetch_min = 256;    // ... only for prefill batches of at least this many tokens
     bool no_trace = false;     // no cb_eval: the library installs its own debug callbacks (LLAMA_MOE_HYBRID_ROUTE_CHECK, LLAMA_DEBUG_LAYER_HASH)
     bool cmoe = false;        // keep every routed-expert bank in host memory (stock -cmoe), the rest follows -ngl
     for (int i = 1; i < argc; ++i) {
@@ -149,10 +247,12 @@ int main(int argc, char ** argv) {
         else if (a == "--greedy") greedy = true;
         else if (a == "--cmoe") cmoe = true;
         else if (a == "--no-trace") no_trace = true;
+        else if (a == "--prefetch-lead") prefetch_lead = atoi(next().c_str());
+        else if (a == "--prefetch-min") prefetch_min = atoi(next().c_str());
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     if (model_path.empty() || prompts_path.empty()) {
-        fprintf(stderr, "usage: route-trace -m model.gguf -p prompts.txt [-o outdir] [-t threads] [-ngl n] [-b batch] [--temp t] [--seed s] [--greedy] [--cmoe] [--no-trace]\n");
+        fprintf(stderr, "usage: route-trace -m model.gguf -p prompts.txt [-o outdir] [-t threads] [-ngl n] [-b batch] [--temp t] [--seed s] [--greedy] [--cmoe] [--no-trace] [--prefetch-lead N] [--prefetch-min T]\n");
         return 2;
     }
     auto prompts = read_prompts(prompts_path);
@@ -188,6 +288,41 @@ int main(int argc, char ** argv) {
     llama_model_meta_val_str(model, (std::string(arch) + ".expert_count").c_str(), buf, sizeof(buf));     n_expert = atoi(buf);
     llama_model_meta_val_str(model, (std::string(arch) + ".expert_used_count").c_str(), buf, sizeof(buf)); n_used_meta = atoi(buf);
     fprintf(stderr, "arch %s layers %d experts %d used %d\n", arch, n_layer, n_expert, n_used_meta);
+    bank_prefetch pf;
+    if (prefetch_lead > 0) {
+        // the shards of the model: ...-00001-of-0000N.gguf
+        std::vector<std::string> shards;
+        const size_t pos = model_path.find("-00001-of-");
+        if (pos == std::string::npos) { shards.push_back(model_path); }
+        else {
+            const int ns = atoi(model_path.c_str() + pos + 10);
+            for (int i = 1; i <= ns; ++i) { char b[32]; snprintf(b, sizeof(b), "-%05d-of-", i); shards.push_back(model_path.substr(0, pos) + b + model_path.substr(pos + 10)); }
+        }
+        pf.n_layer = n_layer;
+        pf.layer_ext.assign((size_t) n_layer, {});
+        for (size_t s = 0; s < shards.size(); ++s) {
+            gguf_init_params gp = { true, nullptr };
+            gguf_context * g = gguf_init_from_file(shards[s].c_str(), gp);
+            if (!g) { fprintf(stderr, "prefetch: cannot read %s\n", shards[s].c_str()); return 1; }
+            const size_t data0 = gguf_get_data_offset(g);
+            for (int64_t i = 0; i < gguf_get_n_tensors(g); ++i) {
+                const std::string nm = gguf_get_tensor_name(g, i);
+                int il = -1;
+                const size_t ep = nm.find("_exps.weight");
+                if (ep != std::string::npos && ep + 12 == nm.size() && sscanf(nm.c_str(), "blk.%d.", &il) == 1 && il >= 0 && il < n_layer) {
+                    pf.layer_ext[(size_t) il].push_back({ (int) s, (uint64_t) (data0 + gguf_get_tensor_offset(g, i)), (uint64_t) gguf_get_tensor_size(g, i) });
+                }
+            }
+            gguf_free(g);
+        }
+        llama_expert_source::config sc; sc.n_readers = 4; sc.direct = false;
+        std::string perr;
+        if (!pf.src.open(shards, sc, perr)) { fprintf(stderr, "prefetch: %s\n", perr.c_str()); return 1; }
+        pf.lead = prefetch_lead;
+        g_pf = &pf;
+        pf.th = std::thread([&] { pf.run(); });
+        fprintf(stderr, "prefetch: %d layers ahead, prefill batches of %d tokens or more\n", prefetch_lead, prefetch_min);
+    }
 
     for (size_t pi = 0; pi < prompts.size(); ++pi) {
         const auto & pb = prompts[pi];
@@ -234,6 +369,7 @@ int main(int argc, char ** argv) {
         auto ms_since = [](clk::time_point t0) { return std::chrono::duration<double, std::milli>(clk::now() - t0).count(); };
 
         // prefill in chunks of n_batch
+        if (g_pf != nullptr && n_prompt >= prefetch_min) { g_pf->enabled.store(true); }
         const auto t_pp = clk::now();
         int done = 0;
         bool ok = true;
@@ -241,6 +377,7 @@ int main(int argc, char ** argv) {
             const int n = std::min(n_batch, n_prompt - done);
             set_tokens(batch, toks.data() + done, n, done, done + n == n_prompt);
             st.tok_base = done;
+            if (g_pf != nullptr && g_pf->enabled.load()) { g_pf->begin_sweeps(); }
             if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) {
                 fprintf(stderr, "prefill failed\n");
                 ok = false;
@@ -249,6 +386,7 @@ int main(int argc, char ** argv) {
             done += n;
         }
         const double pp_ms = ms_since(t_pp);
+        if (g_pf != nullptr) { g_pf->enabled.store(false); fprintf(stderr, "[%s] prefetch read %.1f GB during the prefill\n", pb.name.c_str(), (double) g_pf->bytes.load()/1e9); }
         fprintf(stderr, "[%s] prefill %d tokens in %.1f s (%.1f tok/s)\n", pb.name.c_str(), n_prompt, pp_ms / 1000, n_prompt / (pp_ms / 1000));
 
         std::vector<double> step_ms;

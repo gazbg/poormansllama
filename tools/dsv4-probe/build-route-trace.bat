@@ -12,7 +12,7 @@ if "%OUT%"=="" (echo usage: %~nx0 llama-build-dir out-dir & exit /b 2)
 call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 if not exist "%OUT%" mkdir "%OUT%"
 set "VT=%SRC%..\..\third_party\llama.cpp"
-cl /nologo /O2 /EHsc /std:c++17 /DLLAMA_SHARED /DGGML_SHARED /I"%VT%\include" /I"%VT%\ggml\include" "%SRC%route-trace.cpp" /Fo"%OUT%\\" /Fe:"%OUT%\route-trace.exe" /link /LIBPATH:"%LB%\src\Release" /LIBPATH:"%LB%\ggml\src\Release" llama.lib ggml.lib ggml-base.lib || exit /b 1
+cl /nologo /O2 /EHsc /std:c++17 /DLLAMA_SHARED /DGGML_SHARED /I"%VT%\include" /I"%VT%\ggml\include" "%SRC%route-trace.cpp" "%VT%\src\llama-expert-source.cpp" /Fo"%OUT%\\" /Fe:"%OUT%\route-trace.exe" /link /LIBPATH:"%LB%\src\Release" /LIBPATH:"%LB%\ggml\src\Release" llama.lib ggml.lib ggml-base.lib || exit /b 1
 for %%F in (llama.dll ggml.dll ggml-base.dll ggml-cpu.dll ggml-cuda.dll) do copy /y "%LB%\bin\Release\%%F" "%OUT%\" >nul
 echo built %OUT%\route-trace.exe
 endlocal
