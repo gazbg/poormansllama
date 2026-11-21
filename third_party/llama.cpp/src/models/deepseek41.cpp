@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 
 #include "llama-kv-cache-dsv4.h"
+#include "llama-moe-hybrid.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -833,18 +834,29 @@ ggml_tensor * llama_model_deepseek41::graph::build_layer41(
         exp_probs_b = layer.ffn_exp_probs_b_vl;
     }
 
-    // the reference normalizes only when it routes to more than one expert
-    ggml_tensor * moe_out = build_moe_ffn(cur,
-            layer.ffn_gate_inp,
-            layer.ffn_up_exps,
-            layer.ffn_gate_exps,
-            layer.ffn_down_exps,
-            exp_probs_b,
-            n_expert, hparams.n_expert_used(),
-            LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
-            hparams.expert_weights_scale,
-            (llama_expert_gating_func_type) hparams.expert_gating_func,
-            il, logits);
+    ggml_tensor * moe_pub = nullptr;
+    ggml_tensor * moe_out = nullptr;
+#ifdef LLAMA_LAYER_STREAMING
+    // opt-in hybrid decode (env LLAMA_MOE_HYBRID, the server's --hybrid-moe): the routed experts from the VRAM cache, the misses on the host (flint.cpp and qwen35moe.cpp make the same call).
+    // The hook takes the F32-accumulated logits and the selection bias chosen above, so its router is the stock router (T-DV-10).
+    if (layer_streaming == nullptr && lm == nullptr) {
+        moe_out = llama_moe_hybrid_build_ffn(*this, model, il, cur, &moe_pub, logits, exp_probs_b);
+    }
+#endif
+    if (moe_out == nullptr) {
+        // the reference normalizes only when it routes to more than one expert
+        moe_out = build_moe_ffn(cur,
+                layer.ffn_gate_inp,
+                layer.ffn_up_exps,
+                layer.ffn_gate_exps,
+                layer.ffn_down_exps,
+                exp_probs_b,
+                n_expert, hparams.n_expert_used(),
+                LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
+                hparams.expert_weights_scale,
+                (llama_expert_gating_func_type) hparams.expert_gating_func,
+                il, logits);
+    }
     cb(moe_out, "ffn_moe_out", il);
 
     ggml_tensor * ffn_shexp = build_ffn(cur,
@@ -856,6 +868,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_layer41(
 
     cur = ggml_add(ctx0, moe_out, ffn_shexp);
     cb(cur, "ffn_out", il);
+#ifdef LLAMA_LAYER_STREAMING
+    if (moe_pub != nullptr) {
+        // the host engine's sum over the experts that missed the VRAM cache
+        cur = llama_moe_hybrid_build_wait(*this, cur, moe_pub);
+    }
+#endif
 
     inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
     inpL = build_cvec(inpL, il);

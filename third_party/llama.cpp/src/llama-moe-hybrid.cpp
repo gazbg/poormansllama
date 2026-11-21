@@ -289,6 +289,7 @@ struct moe_hybrid_engine {
 
     // model host expert tensors per layer
     std::vector<ggml_tensor *> h_up, h_gate, h_down;
+    std::vector<float>         swiglu_lim;   // [n_layer] > 0: the layer's clamped SwiGLU limit (DeepSeek V4.1), 0 = plain SwiGLU; every host path applies the same function as the device
     std::vector<const void *>  registered;
 
     // G17: slots per layer. Uniform (n_slot everywhere) unless LLAMA_MOE_HYBRID_SPLIT names a file of n_layer weights (per-layer misses of a calibration replay); then layer l gets a share
@@ -806,16 +807,16 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
     h_up.resize(n_layer);
     h_gate.resize(n_layer);
     h_down.resize(n_layer);
+    swiglu_lim.assign((size_t) n_layer, 0.0f);
     for (int il = 0; il < n_layer; ++il) {
         const int ia = abs_of_eng[(size_t) il];   // the absolute layer of this engine layer
         const llama_layer & L = mdl.layers[ia];
         if (L.ffn_gate_inp == nullptr || L.ffn_gate_up_exps || L.ffn_up_exps_s || L.ffn_gate_exps_s || L.ffn_down_exps_s ||
-            L.ffn_up_exps_b || L.ffn_gate_exps_b || L.ffn_down_exps_b || L.ffn_gate_up_exps_b || L.ffn_gate_inp_b || L.ffn_exp_probs_b) {
+            L.ffn_up_exps_b || L.ffn_gate_exps_b || L.ffn_down_exps_b || L.ffn_gate_up_exps_b || L.ffn_gate_inp_b) {
             GGML_ABORT("moe_hybrid: layer %d has an unsupported MoE tensor set", il);
         }
-        if (g.hparams.swiglu_clamp_exp[ia] > 1e-6f) {
-            GGML_ABORT("moe_hybrid: layer %d uses a clamped SwiGLU", il);
-        }
+        // the selection bias (ffn_exp_probs_b) is applied by the hook's own router; a clamped SwiGLU (DeepSeek V4.1) by every path that computes an expert
+        swiglu_lim[(size_t) il] = g.hparams.swiglu_clamp_exp[ia] > 1e-6f ? g.hparams.swiglu_clamp_exp[ia] : 0.0f;
         moe_hybrid_check_host_tensor(L.ffn_up_exps,   "ffn_up_exps",   il);
         moe_hybrid_check_host_tensor(L.ffn_gate_exps, "ffn_gate_exps", il);
         moe_hybrid_check_host_tensor(L.ffn_down_exps, "ffn_down_exps", il);
@@ -837,6 +838,7 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
             lb.up   = moe_lean::bank_of(h_up[il]);
             lb.gate = moe_lean::bank_of(h_gate[il]);
             lb.down = moe_lean::bank_of(h_down[il]);
+            lb.swiglu_limit = swiglu_lim[(size_t) il];
             if (!moe_lean::supported(lb) || lb.up.k != n_embd || lb.down.rows != n_embd || lb.up.rows != lean_n_ff) {
                 LLAMA_LOG_WARN("%s: moe_hybrid: layer %d has expert banks the lean host leg cannot take (types %s / %s / %s); LLAMA_MOE_HYBRID_LEAN is ignored and the graph serves every request\n",
                                __func__, il, ggml_type_name(lb.up.type), ggml_type_name(lb.gate.type), ggml_type_name(lb.down.type));
@@ -925,6 +927,7 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
     // page-lock the host expert ranges so promotions DMA straight from the model's memory
     const auto t_reg = moe_clock::now();
     size_t reg_bytes = 0;
+    bool host_unpinned = false;     // T-DV-10: set when the experts are too large to page-lock (see below)
     {
         struct range { uintptr_t lo, hi; };
         std::vector<range> rs;
@@ -948,7 +951,24 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
                 merged.push_back(r);
             }
         }
+        // T-DV-10: the page lock is a promise of the whole expert set; a model whose experts are larger than the RAM (DeepSeek V4.1: 123 GiB) cannot make it. Above the pin budget
+        // (LLAMA_MOE_HYBRID_PIN_MIB, default 24 GiB) nothing is registered and the promotions and the host leg read the model's own (mapped, pageable) memory; the RAM tier of
+        // docs/plans/deepseek-v41-support-plan.md (T-DV-11) replaces that source.
+        size_t merged_bytes = 0;
         for (const range & r : merged) {
+            merged_bytes += r.hi - r.lo;
+        }
+        const size_t pin_budget = (size_t) moe_hybrid_env_int("LLAMA_MOE_HYBRID_PIN_MIB", 24*1024) << 20;
+        const bool   pin_all    = merged_bytes <= pin_budget;
+        host_unpinned = !pin_all;
+        if (!pin_all) {
+            LLAMA_LOG_WARN("%s: moe_hybrid: the host expert ranges are %.1f GiB, above the pin budget of %.1f GiB (LLAMA_MOE_HYBRID_PIN_MIB): nothing is page-locked, "
+                           "promotions copy from pageable memory\n", __func__, (double) merged_bytes/1073741824.0, (double) pin_budget/1073741824.0);
+        }
+        for (const range & r : merged) {
+            if (!pin_all) {
+                break;
+            }
             char err[256] = {};
             if (!ggml_backend_cuda_register_host_range((const void *) r.lo, r.hi - r.lo, err, sizeof(err))) {
                 if (strstr(err, "already mapped") != nullptr) {
@@ -961,6 +981,12 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
         }
     }
     const double reg_ms = moe_hybrid_us(t_reg)/1e3;
+    if (host_unpinned && timeout_ms == 0) {
+        // experts read from pageable, disk-backed memory: a miss can wait for the SSD (a cold request took 1.0 s in the first V4.1 runs) and the device-side wait limit of 500 ms then traps the context
+        timeout_ms = 20000;
+        ggml_backend_cuda_moe_hybrid_set_timeout_ms(timeout_ms);
+        LLAMA_LOG_WARN("%s: moe_hybrid: the device-side wait limit is %d ms for disk-backed experts (LLAMA_MOE_HYBRID_TIMEOUT_MS overrides)\n", __func__, timeout_ms);
+    }
 
     // VRAM cache
     compute_split();
@@ -1370,7 +1396,7 @@ std::string moe_hybrid_engine::build_host_graph(moe_hybrid_host_graph & hg, int 
     ggml_tensor * cur  = ggml_reshape_3d(ctx, hg.x, n_embd, 1, 1);
     ggml_tensor * up   = ggml_mul_mat_id(ctx, h_up[l],   cur, hg.ids); // [n_ff, m, 1]
     ggml_tensor * gate = ggml_mul_mat_id(ctx, h_gate[l], cur, hg.ids); // [n_ff, m, 1]
-    ggml_tensor * act  = ggml_swiglu_split(ctx, gate, up);
+    ggml_tensor * act  = swiglu_lim[(size_t) l] > 0.0f ? ggml_swiglu_clamp(ctx, gate, up, swiglu_lim[(size_t) l]) : ggml_swiglu_split(ctx, gate, up);
     ggml_tensor * ex   = ggml_mul_mat_id(ctx, h_down[l], act, hg.ids); // [n_embd, m, 1]
     ((int32_t *) up->op_params)[0]   = pf_bytes; // opt-in prefetch distance, read by ggml-cpu's mul_mat_id
     ((int32_t *) gate->op_params)[0] = pf_bytes;
@@ -1421,7 +1447,7 @@ std::string moe_hybrid_engine::g1_build_graph(moe_hybrid_host_graph & hg, int l,
     ggml_tensor * cur  = ggml_reshape_3d(ctx, hg.x, n_embd, 1, 1);
     ggml_tensor * up   = ggml_mul_mat_id(ctx, g1_up[l],   cur, hg.ids);
     ggml_tensor * gate = ggml_mul_mat_id(ctx, g1_gate[l], cur, hg.ids);
-    ggml_tensor * act  = ggml_swiglu_split(ctx, gate, up);
+    ggml_tensor * act  = swiglu_lim[(size_t) l] > 0.0f ? ggml_swiglu_clamp(ctx, gate, up, swiglu_lim[(size_t) l]) : ggml_swiglu_split(ctx, gate, up);
     ggml_tensor * ex   = ggml_mul_mat_id(ctx, g1_down[l], act, hg.ids); // [n_embd, m, 1]
     ex = ggml_mul(ctx, ex, hg.w);
     ggml_tensor * p = ggml_cont(ctx, ggml_permute(ctx, ex, 1, 0, 2, 3)); // [m, n_embd, 1]
@@ -3479,7 +3505,7 @@ bool llama_moe_hybrid_resize_impl(int n_slot) {
 }
 
 ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llama_model & model, int il,
-                                         ggml_tensor * cur, ggml_tensor ** pub) {
+                                         ggml_tensor * cur, ggml_tensor ** pub, ggml_tensor * logits_in, ggml_tensor * exp_probs_b) {
     *pub = nullptr;
 
     const int     n_slot = moe_hybrid_env_int("LLAMA_MOE_HYBRID", 0);
@@ -3495,9 +3521,10 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
     if (il >= (int) eng->eng_of_abs.size() || eng->eng_of_abs[(size_t) il] < 0) {
         return nullptr;
     }
-    // the router gating of this hook: softmax (Qwen) or sigmoid (flint); any other gating is left to the stock graph
+    // the router gating of this hook: softmax (Qwen), sigmoid (flint) or sqrt(softplus) (DeepSeek V4.1); any other gating is left to the stock graph
     const int gating = (int) g.hparams.expert_gating_func;
-    if (gating != 0 && gating != (int) LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX && gating != (int) LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID) {
+    if (gating != 0 && gating != (int) LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX && gating != (int) LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID &&
+        gating != (int) LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
         return nullptr;
     }
     // every table of the engine is indexed by its own layer numbering
@@ -3520,18 +3547,39 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
 
     ggml_context * ctx0 = g.ctx0;
     const llama_layer & L = model.layers[il];
+    if (L.ffn_exp_probs_b != nullptr && exp_probs_b == nullptr) {
+        // the engine accepts a router bias since T-DV-10, but only a caller that passes it to the hook may use the engine: a silent difference in the routing is not an option
+        GGML_ABORT("moe_hybrid: layer %d has a router selection bias that the caller did not pass to the hook", il);
+    }
     const int64_t n_embd        = cur->ne[0];
     const int64_t n_expert      = g.n_expert;
     const int64_t n_expert_used = g.n_expert_used;
 
-    // router: identical to build_moe_ffn (softmax gating, norm_w, expert_weights_scale), so the topk-moe fusion still applies
-    ggml_tensor * logits = g.build_lora_mm(L.ffn_gate_inp, cur); // [n_expert, T]
+    // router: identical to build_moe_ffn (the gating, the selection bias, norm_w, expert_weights_scale), so the topk-moe fusion still applies.
+    // DeepSeek V4.1 (T-DV-10): the caller passes the F32-accumulated logits it computed (the stock graph hands the same tensor to build_moe_ffn), the router bias is added to the
+    // scores the top-k SELECTS on but not to the weights, and the weights are normalised by (sum + 1e-20) only when more than one expert is used.
+    const bool v41 = g.arch == LLM_ARCH_DEEPSEEK41;
+    ggml_tensor * logits = logits_in != nullptr ? logits_in : g.build_lora_mm(L.ffn_gate_inp, cur); // [n_expert, T]
     g.cb(logits, "ffn_moe_logits", il);
 
-    ggml_tensor * probs = gating == (int) LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID ? ggml_sigmoid(ctx0, logits) : ggml_soft_max(ctx0, logits);
+    auto gate_fn = [&](ggml_tensor * lg) -> ggml_tensor * {
+        switch (gating) {
+            case (int) LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:      return ggml_sigmoid(ctx0, lg);
+            case (int) LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS: return ggml_sqrt(ctx0, ggml_softplus(ctx0, lg));
+            default:                                               return ggml_soft_max(ctx0, lg);
+        }
+    };
+
+    ggml_tensor * probs = gate_fn(logits);
     g.cb(probs, "ffn_moe_probs", il);
 
-    ggml_tensor * selected = ggml_argsort_top_k(ctx0, probs, n_expert_used); // [n_expert_used, T]
+    ggml_tensor * selection_probs = probs;
+    if (exp_probs_b != nullptr) {
+        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
+        g.cb(selection_probs, "ffn_moe_probs_biased", il);
+    }
+
+    ggml_tensor * selected = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, T]
     g.cb(selected->src[0], "ffn_moe_argsort", il);
     g.cb(selected, "ffn_moe_topk", il);
 
@@ -3540,12 +3588,18 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
     g.cb(weights, "ffn_moe_weights", il);
 
     weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tok);
-    ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights);
-    g.cb(weights_sum, "ffn_moe_weights_sum", il);
-    weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
-    g.cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
-    weights = ggml_div(ctx0, weights, weights_sum);
-    g.cb(weights, "ffn_moe_weights_norm", il);
+    if (!v41 || (g.hparams.expert_weights_norm && n_expert_used > 1)) {
+        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights);
+        g.cb(weights_sum, "ffn_moe_weights_sum", il);
+        if (v41) {
+            weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);   // model.py Gate.forward: weights / (sum + 1e-20), as build_moe_ffn does for this arch
+        } else {
+            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+        }
+        g.cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
+        weights = ggml_div(ctx0, weights, weights_sum);
+        g.cb(weights, "ffn_moe_weights_norm", il);
+    }
     weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tok);
 
     // check mode (LLAMA_MOE_HYBRID_ROUTE_CHECK=1): the stock router of build_moe_ffn on the same input; the debug callback of llama-context.cpp compares it
@@ -3554,12 +3608,15 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
     if (route_check) {
         ggml_format_name(selected, "route_hook_ids-%d", il);
         ggml_format_name(weights, "route_hook_w-%d", il);
-        ggml_tensor * sl = g.build_lora_mm(L.ffn_gate_inp, cur);
-        ggml_tensor * sp = gating == (int) LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID ? ggml_sigmoid(ctx0, sl) : ggml_soft_max(ctx0, sl);
-        ggml_tensor * ss = ggml_argsort_top_k(ctx0, sp, n_expert_used);
+        ggml_tensor * sl = logits_in != nullptr ? logits_in : g.build_lora_mm(L.ffn_gate_inp, cur);
+        ggml_tensor * sp = gate_fn(sl);
+        ggml_tensor * sq = exp_probs_b != nullptr ? ggml_add(ctx0, sp, exp_probs_b) : sp;
+        ggml_tensor * ss = ggml_argsort_top_k(ctx0, sq, n_expert_used);
         ggml_tensor * sw = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, sp, 1, n_expert, n_tok), ss);
         sw = ggml_reshape_2d(ctx0, sw, n_expert_used, n_tok);
-        sw = ggml_div(ctx0, sw, ggml_clamp(ctx0, ggml_sum_rows(ctx0, sw), 6.103515625e-5, INFINITY));
+        if (!v41 || (g.hparams.expert_weights_norm && n_expert_used > 1)) {
+            sw = ggml_div(ctx0, sw, v41 ? ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, sw), 1.0f, 1e-20f) : ggml_clamp(ctx0, ggml_sum_rows(ctx0, sw), 6.103515625e-5, INFINITY));
+        }
         g.cb(ss, "route_stock_ids", il);
         g.cb(sw, "route_stock_w", il);
         ggml_build_forward_expand(g.gf, ss);
@@ -3591,7 +3648,8 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
     g.cb(up, "ffn_moe_up", il);
     ggml_tensor * gate = mark_dup_ids(ggml_mul_mat_id(ctx0, eng->c_gate[(size_t) ie], cur3, ids));
     g.cb(gate, "ffn_moe_gate", il);
-    ggml_tensor * act = ggml_swiglu_split(ctx0, gate, up);
+    const float swiglu_limit = g.hparams.swiglu_clamp_exp[il] > 1e-6f ? g.hparams.swiglu_clamp_exp[il] : 0.0f;
+    ggml_tensor * act = swiglu_limit > 0.0f ? ggml_swiglu_clamp(ctx0, gate, up, swiglu_limit) : ggml_swiglu_split(ctx0, gate, up);
     g.cb(act, "ffn_moe_swiglu", il);
     // flint: the rescale of the down-projection input of llm_graph_context::build_moe_ffn, undone after the down projection (on the device only: the host leg
     // computes the same product in its own arithmetic, a rounding-level difference that the routing does not see)

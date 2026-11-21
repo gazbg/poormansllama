@@ -93,6 +93,7 @@ inline bank bank_of(const ggml_tensor * t) {
 
 struct layer_banks {
     bank up, gate, down;
+    float swiglu_limit = 0.0f;   // > 0: the clamped SwiGLU of the model (DeepSeek V4.1: 10.0), applied as the stock graph's GGML_GLU_OP_SWIGLU_CLAMP does; 0 = the plain SwiGLU
 };
 
 struct row {
@@ -615,7 +616,11 @@ private:
         for (int r = 0; r < j.nr; ++r) {
             for (int e = 0; e < j.rows[r].m; ++e) {
                 const size_t p = (size_t) (r*MAX_M + e);
-                ggml_cpu_swiglu_f32((int) n_ff, tc.act.data() + p*n_ff, gate_.data() + p*n_ff, up_.data() + p*n_ff);
+                if (lb.swiglu_limit > 0.0f) {
+                    ggml_cpu_swiglu_clamp_f32((int) n_ff, tc.act.data() + p*n_ff, gate_.data() + p*n_ff, up_.data() + p*n_ff, lb.swiglu_limit);
+                } else {
+                    ggml_cpu_swiglu_f32((int) n_ff, tc.act.data() + p*n_ff, gate_.data() + p*n_ff, up_.data() + p*n_ff);
+                }
                 q_a(tc.act.data() + p*n_ff, tc.actq.p + p*arow, n_ff);
             }
         }

@@ -93,7 +93,7 @@ GGML_BACKEND_API void   ggml_backend_cuda_timing_event_free(void * handle);
 // host mailbox shared by the CUDA kernels and the host miss engine. It lives in
 // pinned, device-mapped host memory; req_seq and res_seq sit on their own cache
 // lines. The device posts misses then req_seq; the host writes y then res_seq.
-#define GGML_MOE_HYBRID_MAX_EMBD  4096
+#define GGML_MOE_HYBRID_MAX_EMBD  8192   // was 4096; DeepSeek V4.1 has n_embd 5120 (the kernels loop over n_embd with strides; only the mailbox arrays x and y scale with it)
 #define GGML_MOE_HYBRID_MAX_USED  8
 #define GGML_MOE_HYBRID_MAX_LAYER 128
 struct ggml_moe_hybrid_mailbox {

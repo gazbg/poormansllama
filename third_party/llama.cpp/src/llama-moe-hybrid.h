@@ -21,8 +21,10 @@ struct llama_model;
 // single-token decode, warmup, layer streaming active, dry-run model); the
 // caller then builds the stock MoE FFN. Unsupported setups abort loudly.
 // On success *pub receives the publish node that build_wait consumes.
+// DeepSeek V4.1 (T-DV-10): `logits` is the router's logits tensor when the caller already built it (F32 accumulation), `exp_probs_b` the selection bias to use (the vision variant
+// for embedding batches); both null = the hook builds the router matmul itself and uses no bias, as for the Qwen and flint callers.
 ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llama_model & model, int il,
-                                         ggml_tensor * cur, ggml_tensor ** pub);
+                                         ggml_tensor * cur, ggml_tensor ** pub, ggml_tensor * logits = nullptr, ggml_tensor * exp_probs_b = nullptr);
 
 // cur + the host engine's weighted sum of the experts that missed the cache
 ggml_tensor * llama_moe_hybrid_build_wait(const llm_graph_context & g, ggml_tensor * cur, ggml_tensor * pub);

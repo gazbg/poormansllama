@@ -1,6 +1,8 @@
 #include "vec.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 
 // precomputed gelu table for f16 (128 KB)
 ggml_fp16_t ggml_table_gelu_f16[1 << 16];
@@ -462,6 +464,15 @@ void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * 
 
 void ggml_cpu_swiglu_f32(int n, float * y, const float * gate, const float * up) {
     ggml_vec_swiglu_f32(n, y, gate, up);
+}
+
+// scalar, like ggml_compute_forward_swiglu_clamp_f32 (ops.cpp): the hybrid host leg must give the bits the op gives
+void ggml_cpu_swiglu_clamp_f32(int n, float * y, const float * gate, const float * up, float limit) {
+    for (int k = 0; k < n; ++k) {
+        const float g = std::min(gate[k], limit);
+        const float u = std::clamp(up[k], -limit, limit);
+        y[k]          = g / (1.f + expf(-g)) * u;
+    }
 }
 
 #ifndef GGML_GELU_QUICK_FP16
