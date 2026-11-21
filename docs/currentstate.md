@@ -25,6 +25,26 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-11-21 (DeepSeek V4.1: autonomous mode, T-DV-01 / T-DV-02 / T-DV-04 done - build fix, layer-residency adapters, the disk reader)
+
+**Asked.** Owner: "Yes, start" (the three ready tasks of the plan below), then "work autonomously" (AGENTS.md autonomous mode for the V4.1 support goal; decisions D-DV-5 .. D-DV-13 in the plan's section 10; local commits only, nothing pushed).
+
+**Answer.** T-DV-01 (96803cd9): `reset_graph_reuse()` declared outside the `#ifdef`, the OFF configuration builds and V4.1 generates the same tokens with a byte-identical routing trace. T-DV-02 and T-DV-04 (1513a64a): adapters `deepseek41` (bank) and `deepseek41-full` (full layer) with a host test whose Part B loads the real file's metadata and proves 132.215 GB of bank packages and all 1,039 `blk.*` tensors assigned once; `llama_expert_source`, an unbuffered thread-pool reader with loud failures, 3.45 GB/s on the real banks (3-4 readers, a 38 s sweep of the 123 GiB) and 2.45 ms per expert at 4 readers. The plan gained U11 (the graph passes `pre_prev`, the indexer top-k and the source layer's compressed rows between layers as tensors; the layer-major piece builder must carry them) and DV-8 was redefined before any gate ran (D-DV-13).
+
+**Validated.** Host tests under `build/llama-cuda` (worktree tree, CUDA ON): 7/7 layer-streaming + new tests; `test-layer-streaming-deepseek41-package` Part B with `DSV41_GGUF` and `CUDA_VISIBLE_DEVICES=-1`; `test-expert-source`; the bench on the five shards. Not run: any CUDA run of a fork feature on V4.1, `test-backend-ops`, the Qwen non-regression controls (nothing in a Qwen path changed in these three tasks beyond a declaration move and two new `case` / `if` branches keyed on the V4.1 architecture).
+
+**Scope / known gaps.** The POSIX branch of the reader is untested. `--inspect-model` stays Qwen-only (D-DV-12). Next: T-DV-03 (one graph body), T-DV-05 (dsv4 cache replay spike), then the piece builder. `tools/dsv4-probe/` is committed with this entry.
+
+## 2026-11-21 (DeepSeek V4.1 Flash: evidence and a DRAFT plan for layer-major prefill and hybrid decode with experts streamed from disk)
+
+**Asked.** Owner: analyse whether the repo can run DeepSeek V4.1 without the layer-major optimisation, with the HDD/SSD streaming problem in mind and a RAM tier behind the VRAM expert cache; then (`/goal`) experiment and write a plan for supporting V4.1 with both the layer-major prefill and the TG (hybrid) optimisation.
+
+**Answer.** `docs/plans/deepseek-v41-support-plan.md` (DRAFT, nothing approved, no engine file edited). The downloaded `UD-IQ1_M` (5 shards, 250.4 GB, 123.1 GiB of routed experts in 40 banks of 2.65-3.93 GB) loads and generates correctly in stock llama.cpp on CPU and with the attention on CUDA. Measured here: stock-style GPU path 8.2 tok/s PP at 556 tokens and 479 ms/token decode; an unbuffered NVMe sweep of all banks takes 37 s (3.5 GB/s, disk-bound; the PCIe copy is 14.4 GB/s and is not the limit); routing locality 35% token to token, LRU hit 71% at 10% of the experts and 80% at 15% (short runs, optimistic). Findings that shape the plan: the fork's pass and hybrid hook both refuse or abort on V4.1 for named reasons (adapter list, `llama_kv_cache_dsv4` memory class unknown to the pass, gating function 4, selection bias, SwiGLU clamp 10.0, `GGML_MOE_HYBRID_MAX_EMBD` 4,096 < 5,120); the 16,000 MiB keep-free rule leaves 6.98 GiB, less than the 6.41 GiB of non-expert weights plus buffers, so the crowded mode pages the dense weights too and keeps the read-ahead in pinned host memory (28 GiB of pinned memory granted without privilege). Recommended order: shared reader and graph pieces, then the layer-major pass (charter: PP first), then hybrid decode.
+
+**Validated.** Host and GPU probes under the mutex only (raw files in `build/dsv4-probe/`, untracked): shard sizes against the hub byte for byte, 5-token CPU and CUDA smokes, 640 decode steps of routing replayed, bank-sweep and feed-chain benches. Not run and not claimed: any layer-major or hybrid run on V4.1, the compute time of a V4.1 layer, any HDD number (modelled only), the dsv4 cache replay (U2).
+
+**Scope / known gaps.** `tools/dsv4-probe/` is untracked (T-DV-00 files it). The default (OFF) configuration of the nested tree does not compile (`reset_graph_reuse()` declared inside `#ifdef LLAMA_LAYER_STREAMING`, defined outside; T-DV-01). The prebuilt `llama-completion.exe` / `llama-server.exe` of the main checkout are older than its `llama.dll` and crash on start. A stale 75 GiB `.incomplete` file sits in `C:\Models\ALL\other\deepseekv4\.cache\huggingface\download\UD-IQ1_M\` (left for the owner). Six owner decisions are listed in the plan (section 9), each with a default.
+
 ## 2026-11-12 (setup wizard D28: default cap of 16000 new tokens per response in the emitted run-server script)
 
 **Asked.** Owner: add to the run server a default of 16000 tokens max inference result, and a line before running it telling the user to edit it if more is needed.
