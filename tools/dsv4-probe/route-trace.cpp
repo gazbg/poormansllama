@@ -117,6 +117,11 @@ struct bank_prefetch {
 
 static bank_prefetch * g_pf = nullptr;
 
+// Per-layer wall clock of the router callbacks (data phase): the time between two ffn_moe_topk outputs is the time of one layer (attention + experts of the previous one).
+static std::vector<std::pair<int, double>> g_layer_times;
+static bool g_layer_times_on = false;
+static std::chrono::steady_clock::time_point g_lt_t0;
+
 struct trace_state {
     int n_layer = 0;
     int n_used  = 0;
@@ -138,6 +143,9 @@ static bool route_cb(struct ggml_tensor * t, bool ask, void * ud) {
     const int il = atoi(t->name + 13);
     if (g_pf != nullptr) {
         g_pf->note(il);
+    }
+    if (g_layer_times_on) {
+        g_layer_times.push_back({ il, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_lt_t0).count() });
     }
     if (il < 0 || il >= s->n_layer || t->type != GGML_TYPE_I32) {
         return true;
@@ -231,6 +239,7 @@ int main(int argc, char ** argv) {
     bool greedy = false;
     int prefetch_lead = 0;     // --prefetch-lead N: read the banks of the next N layers into the file cache during prefill ubatches
     int prefetch_min = 256;    // ... only for prefill batches of at least this many tokens
+    bool layer_times = false;   // --layer-times: print the seconds between router callbacks (one value per layer) of every prefill sweep
     bool no_trace = false;     // no cb_eval: the library installs its own debug callbacks (LLAMA_MOE_HYBRID_ROUTE_CHECK, LLAMA_DEBUG_LAYER_HASH)
     bool cmoe = false;        // keep every routed-expert bank in host memory (stock -cmoe), the rest follows -ngl
     for (int i = 1; i < argc; ++i) {
@@ -247,12 +256,13 @@ int main(int argc, char ** argv) {
         else if (a == "--greedy") greedy = true;
         else if (a == "--cmoe") cmoe = true;
         else if (a == "--no-trace") no_trace = true;
+        else if (a == "--layer-times") layer_times = true;
         else if (a == "--prefetch-lead") prefetch_lead = atoi(next().c_str());
         else if (a == "--prefetch-min") prefetch_min = atoi(next().c_str());
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     if (model_path.empty() || prompts_path.empty()) {
-        fprintf(stderr, "usage: route-trace -m model.gguf -p prompts.txt [-o outdir] [-t threads] [-ngl n] [-b batch] [--temp t] [--seed s] [--greedy] [--cmoe] [--no-trace] [--prefetch-lead N] [--prefetch-min T]\n");
+        fprintf(stderr, "usage: route-trace -m model.gguf -p prompts.txt [-o outdir] [-t threads] [-ngl n] [-b batch] [--temp t] [--seed s] [--greedy] [--cmoe] [--no-trace] [--layer-times] [--prefetch-lead N] [--prefetch-min T]\n");
         return 2;
     }
     auto prompts = read_prompts(prompts_path);
@@ -371,6 +381,7 @@ int main(int argc, char ** argv) {
         // prefill in chunks of n_batch
         if (g_pf != nullptr && n_prompt >= prefetch_min) { g_pf->enabled.store(true); }
         const auto t_pp = clk::now();
+        g_lt_t0 = t_pp; g_layer_times.clear(); g_layer_times_on = layer_times;
         int done = 0;
         bool ok = true;
         while (done < n_prompt) {
@@ -386,6 +397,24 @@ int main(int argc, char ** argv) {
             done += n;
         }
         const double pp_ms = ms_since(t_pp);
+        if (g_layer_times_on) {
+            g_layer_times_on = false;
+            // one line per sweep: "il:seconds-since-previous-callback"
+            int sweep = 0;
+            size_t first = 0;
+            std::string line;
+            for (size_t i = 0; i < g_layer_times.size(); ++i) {
+                if (i > 0 && g_layer_times[i].first <= g_layer_times[i - 1].first) {
+                    fprintf(stderr, "[layer-times] sweep %d (first callback at %.1f s): %s\n", sweep++, g_layer_times[first].second / 1000, line.c_str());
+                    line.clear();
+                    first = i;
+                }
+                char b[48];
+                snprintf(b, sizeof(b), "%d:%.2f ", g_layer_times[i].first, (g_layer_times[i].second - (i ? g_layer_times[i - 1].second : 0.0)) / 1000);
+                line += b;
+            }
+            fprintf(stderr, "[layer-times] sweep %d: %s\n", sweep, line.c_str());
+        }
         if (g_pf != nullptr) { g_pf->enabled.store(false); fprintf(stderr, "[%s] prefetch read %.1f GB during the prefill\n", pb.name.c_str(), (double) g_pf->bytes.load()/1e9); }
         fprintf(stderr, "[%s] prefill %d tokens in %.1f s (%.1f tok/s)\n", pb.name.c_str(), n_prompt, pp_ms / 1000, n_prompt / (pp_ms / 1000));
 
