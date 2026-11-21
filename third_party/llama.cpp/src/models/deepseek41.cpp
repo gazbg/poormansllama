@@ -765,6 +765,104 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
     return out;
 }
 
+// One decoder layer of the stock graph, cut out of the constructor without changing an op, a tensor name or an order (T-DV-03): the layer-major pass builds this same body per launch.
+// `inpL` is the HC state [n_embd, hc, n_tokens] entering the layer, the return value the one leaving it. `pre_prev` is the single-pass mHC lag: the previous layer's FFN pre-mix on entry
+// (null for layer 0), this layer's FFN pre-mix on return. `engram_rows` are this layer's gathered Engram rows, null for a layer without Engram.
+ggml_tensor * llama_model_deepseek41::graph::build_layer41(
+        const llama_model_deepseek41 & model,
+        llm_graph_input_dsv4 * inp_dsv4,
+        ggml_tensor * inpL,
+        ggml_tensor *& pre_prev,
+        ggml_tensor * engram_rows,
+        ggml_tensor * engram_keep,
+        ggml_tensor * inp_pos,
+        ggml_tensor * cand_pin,
+        int il) {
+    ggml_tensor * cur;
+    const auto & layer = model.layers[il];
+
+    if (engram_rows != nullptr) {
+        inpL = build_engram(model, inpL, engram_rows, engram_keep, il);
+        cb(inpL, "engram_out", il);
+    }
+
+    // DSpark target features: mean over the hc copies of the layer input
+    if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        res->t_layer_inp[il] = build_hc_mean(inpL);
+        cb(res->t_layer_inp[il], "layer_inp", il);
+        ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+    }
+
+    ggml_tensor * residual = inpL;
+    const hc_mixes attn_mix = build_hc_mixes(inpL, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, il);
+
+    // the first layer's attention collapses with the identity pre-mix: copy 0
+    cur = pre_prev ? build_hc_pre(inpL, pre_prev, il) : ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, n_tokens, inpL->nb[2], 0));
+    cb(cur, "hc_attn_pre", il);
+
+    cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+    cb(cur, "attn_norm", il);
+
+    cur = build_attention41(model, inp_dsv4, cur, inp_pos, cand_pin, il);
+
+    inpL = build_hc_post(cur, residual, attn_mix.post, attn_mix.comb, il);
+    cb(inpL, "hc_attn_post", il);
+
+    residual = inpL;
+    const hc_mixes ffn_mix = build_hc_mixes(inpL, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, il);
+    pre_prev = ffn_mix.pre;
+
+    cur = build_hc_pre(inpL, attn_mix.pre, il);
+    cb(cur, "hc_ffn_pre", il);
+
+    ggml_build_forward_expand(gf, residual);
+    ggml_build_forward_expand(gf, ffn_mix.post);
+    ggml_build_forward_expand(gf, ffn_mix.comb);
+
+    cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+    cb(cur, "ffn_norm", il);
+
+    // F32 router accumulation: expert selection is near-tie sensitive
+    ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur);
+    ggml_prec_set_acc(logits, GGML_PREC_F32);
+    cb(logits, "ffn_moe_logits", il);
+
+    // image (embedding) tokens use the vision router bias, as DeepSeek-V4
+    ggml_tensor * exp_probs_b = layer.ffn_exp_probs_b;
+    if (ubatch.embd != nullptr && layer.ffn_exp_probs_b_vl) {
+        exp_probs_b = layer.ffn_exp_probs_b_vl;
+    }
+
+    // the reference normalizes only when it routes to more than one expert
+    ggml_tensor * moe_out = build_moe_ffn(cur,
+            layer.ffn_gate_inp,
+            layer.ffn_up_exps,
+            layer.ffn_gate_exps,
+            layer.ffn_down_exps,
+            exp_probs_b,
+            n_expert, hparams.n_expert_used(),
+            LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
+            hparams.expert_weights_scale,
+            (llama_expert_gating_func_type) hparams.expert_gating_func,
+            il, logits);
+    cb(moe_out, "ffn_moe_out", il);
+
+    ggml_tensor * ffn_shexp = build_ffn(cur,
+            layer.ffn_up_shexp, nullptr, nullptr,
+            layer.ffn_gate_shexp, nullptr, nullptr,
+            layer.ffn_down_shexp, nullptr, nullptr,
+            nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+    cb(ffn_shexp, "ffn_shexp", il);
+
+    cur = ggml_add(ctx0, moe_out, ffn_shexp);
+    cb(cur, "ffn_out", il);
+
+    inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
+    inpL = build_cvec(inpL, il);
+    cb(inpL, "l_out", il);
+    return inpL;
+}
+
 llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_graph_params & params) :
     llama_model_deepseek4::graph(params) {
     const auto & model = static_cast<const llama_model_deepseek41 &>(model_base);
@@ -831,88 +929,8 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
     ggml_tensor * pre_prev = nullptr;
 
     for (int il = 0; il < n_layer; ++il) {
-        const auto & layer = model.layers[il];
-
         const int e = model.engram_index(il);
-        if (e >= 0 && !engram_rows.empty()) {
-            inpL = build_engram(model, inpL, engram_rows[e], engram_keep, il);
-            cb(inpL, "engram_out", il);
-        }
-
-        // DSpark target features: mean over the hc copies of the layer input
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
-            res->t_layer_inp[il] = build_hc_mean(inpL);
-            cb(res->t_layer_inp[il], "layer_inp", il);
-            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
-        }
-
-        ggml_tensor * residual = inpL;
-        const hc_mixes attn_mix = build_hc_mixes(inpL, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, il);
-
-        // the first layer's attention collapses with the identity pre-mix: copy 0
-        cur = pre_prev ? build_hc_pre(inpL, pre_prev, il) : ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, n_tokens, inpL->nb[2], 0));
-        cb(cur, "hc_attn_pre", il);
-
-        cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
-
-        cur = build_attention41(model, inp_dsv4, cur, inp_pos, cand_pin, il);
-
-        inpL = build_hc_post(cur, residual, attn_mix.post, attn_mix.comb, il);
-        cb(inpL, "hc_attn_post", il);
-
-        residual = inpL;
-        const hc_mixes ffn_mix = build_hc_mixes(inpL, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, il);
-        pre_prev = ffn_mix.pre;
-
-        cur = build_hc_pre(inpL, attn_mix.pre, il);
-        cb(cur, "hc_ffn_pre", il);
-
-        ggml_build_forward_expand(gf, residual);
-        ggml_build_forward_expand(gf, ffn_mix.post);
-        ggml_build_forward_expand(gf, ffn_mix.comb);
-
-        cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
-
-        // F32 router accumulation: expert selection is near-tie sensitive
-        ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur);
-        ggml_prec_set_acc(logits, GGML_PREC_F32);
-        cb(logits, "ffn_moe_logits", il);
-
-        // image (embedding) tokens use the vision router bias, as DeepSeek-V4
-        ggml_tensor * exp_probs_b = layer.ffn_exp_probs_b;
-        if (ubatch.embd != nullptr && layer.ffn_exp_probs_b_vl) {
-            exp_probs_b = layer.ffn_exp_probs_b_vl;
-        }
-
-        // the reference normalizes only when it routes to more than one expert
-        ggml_tensor * moe_out = build_moe_ffn(cur,
-                layer.ffn_gate_inp,
-                layer.ffn_up_exps,
-                layer.ffn_gate_exps,
-                layer.ffn_down_exps,
-                exp_probs_b,
-                n_expert, hparams.n_expert_used(),
-                LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
-                hparams.expert_weights_scale,
-                (llama_expert_gating_func_type) hparams.expert_gating_func,
-                il, logits);
-        cb(moe_out, "ffn_moe_out", il);
-
-        ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, nullptr, nullptr,
-                layer.ffn_gate_shexp, nullptr, nullptr,
-                layer.ffn_down_shexp, nullptr, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
-
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
-        cb(cur, "ffn_out", il);
-
-        inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
-        inpL = build_cvec(inpL, il);
-        cb(inpL, "l_out", il);
+        inpL = build_layer41(model, inp_dsv4, inpL, pre_prev, e >= 0 && !engram_rows.empty() ? engram_rows[e] : nullptr, engram_keep, inp_pos, cand_pin, il);
     }
 
     // no hc_head: collapse with the last FFN's pre-mix

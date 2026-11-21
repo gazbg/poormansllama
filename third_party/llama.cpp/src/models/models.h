@@ -1551,6 +1551,18 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
                 ggml_tensor * cand_pin,
                 int il);
 
+        // one decoder layer (Engram, attention half, MoE half, HC posts), the body of the constructor's loop (T-DV-03)
+        ggml_tensor * build_layer41(
+                const llama_model_deepseek41 & model,
+                llm_graph_input_dsv4 * inp_dsv4,
+                ggml_tensor * inpL,
+                ggml_tensor *& pre_prev,
+                ggml_tensor * engram_rows,
+                ggml_tensor * engram_keep,
+                ggml_tensor * inp_pos,
+                ggml_tensor * cand_pin,
+                int il);
+
         std::vector<ggml_tensor *> topk_of; // top-k of each index source layer
         std::vector<ggml_tensor *> comp_row_of; // [n_layer] new compressed rows of each kv source (for mirrors)
         ggml_tensor * cand_sel    = nullptr; // candidate blocks of the candidate source layer
