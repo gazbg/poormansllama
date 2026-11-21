@@ -914,6 +914,10 @@ struct llama_model {
     // H94: the second GPU's model of the two-GPU prefill: its graphs never take the hybrid expert path (that engine belongs to the first GPU)
     bool no_hybrid = false;
 
+    // T-DV-07: the GGUF file(s) the model was loaded from, in split order (empty when it was loaded from a FILE * or from metadata only); the layer-major pass reads the
+    // DeepSeek V4.1 expert banks from them directly
+    std::vector<std::string> src_paths;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // total number of parameters in the model

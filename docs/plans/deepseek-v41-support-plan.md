@@ -232,9 +232,22 @@ Sizes are the agent's judgement (S = under a day, M = a few days, L = a week or 
 - **Docs.** This file (decision), `docs/currentstate.md`.
 - **Escalation.** Neither replay nor the alternative fits: report the structural blocker with the numbers; Phase 3 continues alone.
 
+#### Acceptance contract of the owner goal "implement the layer major" (written 2026-11-22, before any gate run of the pass; the agent's autonomous contract under the owner's grant)
+
+The owner set the goal `/goal implement the layer major` (2026-11-22). The stricter reading is taken (D-DV-18): the layer-major pass for FILE must exist in the library, run, be equal to the stock path at an equal chunk shape, read its banks without the mmap fault path, and be faster than the best stock arm. Driver: `route-trace --lm-prefill` (the same `llama_lm_prefill_enable` API the server's `--lm-prefill` calls); server wiring and the needle ladder stay T-DV-09.
+
+- **LM-1 runs.** With `--lm-prefill`, a prompt above the minimum is taken by the pass (`[layer-major pass]` in the prefill line, `LLAMA_LM_LOG=1` pass line), 40 streamed layers, no decline, no assert; the 8-token greedy continuation after it decodes on the stock path from the caches the pass wrote.
+- **LM-2 equal at an equal chunk shape.** Same prompt, STOCK `-b 4096 --ub 512` against LM `--lm-prefill --lm-ubatch 512` (chunks 512 / 512 / rest in both): the first generated token is the same token with |logprob difference| <= 0.07 nats, and the 8-token greedy text is identical or first differs at a near tie (the reference's top-2 gap <= 0.25 nats at that position, read from the arm's first-token top-5 when it is the first token). A second prompt (the 2,465-token `pp2k`) at chunk 2,048 against STOCK `--ub 2048` is recorded the same way.
+- **LM-3 no mmap for banks.** The bank reader's log line shows 40 banks per sweep read from the shard files (bytes = the 132.2 GB package total per full sweep), the pass's prefill-time disk counters show reads at >= 2 GB/s (not the 0.45-0.5 GB/s fault pattern).
+- **LM-4 faster.** Prefill rate of LM on `pp2k` (2,465 tokens) >= 3.0x the best STOCK arm measured on this machine for that prompt (410.0 s, 6.0 tok/s at `-b 2048`), i.e. >= 18 tok/s; the rate at a longer prompt is recorded beside it.
+- **LM-5 default off.** Without `--lm-prefill`, the first-token top-5 and the 8-token text of `p1k` through the new binaries equal the pre-change control (`build/dsv4-probe/bin-cuda123-pre-lm/`) bit for bit.
+- **LM-6 builds and host tests.** `build/llama-cuda123` builds every target touched; `ctest -R "test-layer-streaming-(route-topk|host-mem|deepseek41-package)$|test-expert-source$|test-expert-pool$"` passes.
+
+Claims allowed: exactly LM-1..6 on FILE, this machine, mains power, the flags named. NOT claimed: the server path, crowded mode (T-DV-08), needle answers, other files, `-np > 1`.
+
 #### T-DV-06 Piece builder and the slab at HC width (size L)
 
-- **Status:** `blocked` on T-DV-02, T-DV-03, T-DV-05. **Commit:** unfilled.
+- **Status:** `in-progress` 2026-11-22 (implemented: `deepseek41::build_lm_graph`, the dsv4 branch of `llama-lm-prefill.cpp`, per-chunk raw-mask and Engram captures, carries for `pre_prev` / top-k / candidate blocks). **Commit:** unfilled.
 - **Goal.** `--lm-prefill` runs the prefill of FILE layer by layer in UNCROWDED mode (R1), banks fed from the existing mmap source first (isolating the graph work from the reader work).
 - **Scope.** `models/deepseek41.cpp` (`build_lm_graph` with the three kinds of flint: embed / HC init, one layer, head), `llama-lm-prefill.cpp` (the enable gate, the dsv4 memory class of P3, a slab row of 20,480 floats), `llama-graph.h` only if `llm_graph_lm` needs a field.
 - **Non-goals.** The new reader (T-DV-07); crowded mode (T-DV-08).
@@ -247,7 +260,7 @@ Sizes are the agent's judgement (S = under a day, M = a few days, L = a week or 
 
 #### T-DV-07 Feed the pass from the disk reader (size M)
 
-- **Status:** `blocked` on T-DV-04, T-DV-06. **Commit:** unfilled.
+- **Status:** `in-progress` 2026-11-22 (implemented: `llama_layer_streaming::bank_reader` hook used by `stage_members` when the slot has pinned staging; `llama_lm_bank_src` reads every member from the shards with 4 unbuffered readers in 64 MiB file-aligned requests; `llama_model::src_paths`; the per-slot pinned staging is the "ring" of 2 banks, not 3 - D-DV-19). **Commit:** unfilled.
 - **Goal.** The sweep reads banks through `llama_expert_source` into a pinned ring and copies them to the slots; UNCROWDED PP at the DV-3 bar.
 - **Scope.** The feed worker of `llama-layer-streaming.cpp` (a second source kind next to the mmap source), the pass's slot feed; telemetry events for reads and copies.
 - **Design / failure contract.** The existing slot invariants hold unchanged: a slot is readable only after its copy event, reusable only after every consumer finished, a stale generation is a loud failure. The reader's chunks are 64 MiB, the ring holds 3 banks (11 GiB pinned, M7), the lead over the copy is bounded by the ring, never by VRAM. Request order is ascending layer; a layer is requested once per segment. A read error aborts the pass loudly (no silent fallback to mmap).

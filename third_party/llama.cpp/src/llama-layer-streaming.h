@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -303,6 +304,10 @@ struct LLAMA_API llama_layer_streaming {
     // reproducible behind this flag; the default mmap-registered mode registers
     // every executed layer's span ONCE before the timed PP instead.
     bool copy_src_reg_churn = false;
+    // T-DV-07: a reader of a package's member bytes straight from the model files (DeepSeek V4.1: 123 GiB of banks, more than the RAM, read without the mmap fault
+    // path). Set by the layer-major pass; stage_members uses it whenever the slot has a pinned staging buffer: it fills `staging` (`cap` bytes) and returns one source
+    // pointer per member (nullptr for a member without a source), each inside `staging`. A false return fails the copy loudly (no fallback to the mapping).
+    std::function<bool(int il, const llama_ls_package & pkg, char * staging, size_t cap, std::vector<const char *> & srcs, std::string & err)> bank_reader;
     // per-layer registered source spans from register_all_pkg_sources (index =
     // logical layer; nullptr = not registered). Read-only after that call.
     std::vector<const void *> all_reg_base;

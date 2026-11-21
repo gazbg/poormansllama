@@ -25,6 +25,11 @@
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-dsv4.h"
+#include "llama-graph.h"
+#include "llama-expert-source.h"
+#include "gguf.h"
+#include <unordered_map>
 #include "llama-layer-streaming.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
@@ -58,8 +63,101 @@ bool llama_lm_prefill_pending = false;
 
 llama_lm_state::~llama_lm_state() = default;
 
+// T-DV-07: the DeepSeek V4.1 banks read straight from the GGUF shards (unbuffered, a few reader threads, 64 MiB requests) into a slot's pinned staging buffer. The file
+// extent of every tensor comes from the shards' own headers; a bank is never touched through the mapping, so neither the mmap fault path (0.5 GB/s, measured) nor the
+// page cache is involved.
+struct llama_lm_bank_src {
+    llama_expert_source                                       src;
+    std::unordered_map<std::string, std::pair<int, uint64_t>> ext;      // tensor name -> (file index, absolute offset)
+    std::atomic<uint64_t>                                     bytes{0};
+    std::atomic<int64_t>                                      read_us{0};
+    std::atomic<int64_t>                                      n_banks{0};
+};
+
 void llama_lm_state_deleter::operator()(llama_lm_state * s) const {
     delete s;
+}
+
+static bool lm_bank_src_open(const std::vector<std::string> & paths, llama_lm_bank_src & bs, std::string & err) {
+    for (size_t f = 0; f < paths.size(); ++f) {
+        gguf_init_params gp = { true, nullptr };
+        gguf_context * g = gguf_init_from_file(paths[f].c_str(), gp);
+        if (g == nullptr) {
+            err = "cannot read the GGUF header of " + paths[f];
+            return false;
+        }
+        const size_t data0 = gguf_get_data_offset(g);
+        for (int64_t i = 0; i < gguf_get_n_tensors(g); ++i) {
+            bs.ext[gguf_get_tensor_name(g, i)] = { (int) f, (uint64_t) (data0 + gguf_get_tensor_offset(g, i)) };
+        }
+        gguf_free(g);
+    }
+    llama_expert_source::config cfg;
+    const char * e_rd = getenv("LLAMA_LM_BANK_READERS");
+    cfg.n_readers = e_rd != nullptr ? std::max(1, atoi(e_rd)) : 4;
+    cfg.direct    = true;
+    return bs.src.open(paths, cfg, err);
+}
+
+// fill `staging` with the members of one package: each member starts on a 4 KiB boundary (an unbuffered read needs an aligned address), the reader widens its
+// extent to whole sectors, so a member's bytes begin `skew` bytes into its region. Requests are cut at 64 MiB in FILE coordinates (aligned), so neighbouring requests
+// never write over each other's bytes and the reader threads run in parallel.
+static bool lm_bank_read(llama_lm_bank_src & bs, int il, const llama_ls_package & pkg, char * staging, size_t cap, std::vector<const char *> & srcs, std::string & err) {
+    constexpr uint64_t AL = llama_expert_source::ALIGN;
+    constexpr uint64_t CH = (uint64_t) 64 << 20;
+    if (((uintptr_t) staging % AL) != 0) {
+        err = "the staging buffer is not 4 KiB aligned";
+        return false;
+    }
+    srcs.assign(pkg.members.size(), nullptr);
+    std::vector<llama_expert_source::request> reqs;
+    size_t off = 0;
+    for (size_t i = 0; i < pkg.members.size(); ++i) {
+        const ggml_tensor * t = pkg.members[i].src;
+        if (t == nullptr) {
+            continue;
+        }
+        const auto it = bs.ext.find(ggml_get_name(t));
+        if (it == bs.ext.end()) {
+            err = std::string("no file extent for tensor ") + ggml_get_name(t);
+            return false;
+        }
+        const int      f    = it->second.first;
+        const uint64_t o    = it->second.second;
+        const uint64_t n    = ggml_nbytes(t);
+        const uint64_t skew = o % AL;
+        const uint64_t base = o - skew;
+        const uint64_t region = (skew + n + AL - 1) / AL * AL;
+        if (off + region > cap) {
+            err = "the staging buffer (" + std::to_string(cap) + " bytes) is too small for layer " + std::to_string(il) + "'s package";
+            return false;
+        }
+        srcs[i] = staging + off + skew;
+        for (uint64_t k = 0; base + k*CH < o + n; ++k) {
+            const uint64_t a = std::max(o, base + k*CH);
+            const uint64_t b = std::min(o + n, base + (k + 1)*CH);
+            llama_expert_source::request r;
+            r.file    = f;
+            r.offset  = a;
+            r.length  = b - a;
+            r.dst     = staging + off + k*CH;
+            r.dst_cap = llama_expert_source::aligned_len(a, b - a);
+            reqs.push_back(r);
+        }
+        off += region;
+    }
+    const int64_t t0 = ggml_time_us();
+    if (!reqs.empty() && !bs.src.read(reqs.data(), reqs.size(), err)) {
+        return false;
+    }
+    uint64_t sum = 0;
+    for (const auto & r : reqs) {
+        sum += r.length;
+    }
+    bs.bytes.fetch_add(sum);
+    bs.read_us.fetch_add(ggml_time_us() - t0);
+    bs.n_banks.fetch_add(1);
+    return true;
 }
 
 static bool lm_log_on() {
@@ -76,6 +174,11 @@ struct lm_mem_t {
     llama_kv_cache *         attn = nullptr;
     llama_kv_cache *         swa  = nullptr;     // iswa only
     llama_memory_recurrent * recr = nullptr;     // hybrid only
+    // DeepSeek V4.1 (T-DV-06): the dsv4 memory. `attn` is its raw cache's base half (no layer reads it, but its cells are placed at c0 + position like every other pass's), `dsv4_swa` the raw
+    // window ring every layer reads; the compressed caches and the compressor rings are indexed by position and need nothing from the pass (their plans are per chunk). `swa` stays null: the
+    // window mask of a chunk is captured by the dsv4 branch, not by the flint one.
+    llama_kv_cache_dsv4 *    dsv4     = nullptr;
+    llama_kv_cache *         dsv4_swa = nullptr;
 };
 
 static lm_mem_t lm_mem_of(llama_memory_i * m) {
@@ -86,8 +189,19 @@ static lm_mem_t lm_mem_of(llama_memory_i * m) {
     } else if ((r.iswa = dynamic_cast<llama_kv_cache_iswa *>(m)) != nullptr) {
         r.attn = r.iswa->get_base();
         r.swa  = r.iswa->get_swa();
+    } else if ((r.dsv4 = dynamic_cast<llama_kv_cache_dsv4 *>(m)) != nullptr) {
+        r.attn     = r.dsv4->get_raw()->get_base();
+        r.dsv4_swa = r.dsv4->get_raw()->get_swa();
     }
     return r;
+}
+
+// the width of one slab row: the HC state (n_embd x hc floats) for V4.1, the embedding otherwise
+static int64_t lm_row_elems(const llama_model & model) {
+    if (model.arch == LLM_ARCH_DEEPSEEK41) {
+        return (int64_t) model.hparams.n_embd*(int64_t) model.hparams.dsv4_hc_mult;
+    }
+    return model.hparams.n_embd_inp();
 }
 
 // G42: the serializer of a snapshot. llama_memory_recurrent::state_write writes the rows through write_tensor(); this writer serves them from the host copies taken inside the pass, so the blob has the format
@@ -217,6 +331,22 @@ llama_lm_plan llama_context::lm_make_plan(const llama_batch & b) const {
         pl.embd = false;
         return pl;
     }
+    if (mem.dsv4 != nullptr) {
+        // T-DV-06: the V4.1 pass takes plain token batches of one sequence, without rollback snapshots
+        if (pl.embd) {
+            pl.why = "an embedding batch is not taken by the V4.1 pass";
+            pl.embd = false;
+            return pl;
+        }
+        if (cparams.n_rs_seq != 0) {
+            pl.why = "rollback snapshots (MTP) are not taken by the V4.1 pass";
+            return pl;
+        }
+        if (mem.dsv4_swa->get_has_shift()) {
+            pl.why = "a K-shift is pending";
+            return pl;
+        }
+    }
 
     // rollback snapshots (MTP): the pass runs in the plain mode (see lm_run), so the state of the seq must stand in the plain plane
     if (cparams.n_rs_seq != 0 && mem.recr != nullptr && mem.recr->rs_idx[seq] != 0) {
@@ -331,6 +461,20 @@ llama_lm_plan llama_context::lm_make_plan(const llama_batch & b) const {
             return pl;
         }
     }
+    if (mem.dsv4 != nullptr) {
+        if (!pl.snap_cuts.empty()) {
+            pl.why = "checkpoint cuts inside the batch are not taken by the V4.1 pass";
+            return pl;
+        }
+        int32_t wmax = 1;
+        for (const int32_t w : pl.widths) {
+            wmax = std::max(wmax, w);
+        }
+        if ((uint64_t) mem.dsv4_swa->get_size() < (uint64_t) model.hparams.n_swa + (uint64_t) wmax) {
+            pl.why = "the raw window cache is smaller than the window plus a chunk of the pass (raise -ub to the chunk size)";
+            return pl;
+        }
+    }
 
     pl.ok  = true;
     pl.seq = seq;
@@ -410,7 +554,7 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
 
     const int64_t seg_tokens = std::min<int64_t>(n_tokens, P.segment);
     const size_t  elt        = ggml_type_size(S.act_type);
-    const size_t  half       = (size_t) model.hparams.n_embd_inp() * (size_t) seg_tokens * elt;
+    const size_t  half       = (size_t) lm_row_elems(model) * (size_t) seg_tokens * elt;
 
     size_t slot_bytes = 0;
     for (const auto & slot : S.ls->slots) {
@@ -451,7 +595,20 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         const int64_t meas = (int64_t) ((double) S.var_meas*scale) + (int64_t) 16*1048576 + (int64_t) 32*1048576;
         sched_est = dense ? meas : std::max(sched_est, meas);
     }
-    const int64_t need = slot_total + 2*(int64_t) half + swa_total + sched_est + (int64_t) 64*1048576;
+    // DeepSeek V4.1: the carries (FFN pre-mix, indexer top-k, candidate blocks) per row of the segment, and a compute buffer sized for its wide layer (64 heads, HC state of 4 x 5120: the stock
+    // graph reserves 2,282 MiB at ubatch 2048 for all 40 layers, one layer's piece is bounded by that)
+    size_t dsv4_pre_half = 0, dsv4_topk_off = 0, dsv4_cand_off = 0, dsv4_carry_bytes = 0;
+    int32_t dsv4_topk_max = 0, dsv4_cand_max = 0;
+    if (mem_.dsv4 != nullptr) {
+        dsv4_topk_max    = (int32_t) model.hparams.indexer_top_k;
+        dsv4_cand_max    = model.hparams.dsv41_cand_src >= 0 ? (int32_t) model.hparams.dsv41_cand_topk_blocks : 0;
+        dsv4_pre_half    = GGML_PAD((size_t) model.hparams.dsv4_hc_mult*sizeof(float)*(size_t) seg_tokens, (size_t) 256);
+        dsv4_topk_off    = 2*dsv4_pre_half;
+        dsv4_cand_off    = dsv4_topk_off + GGML_PAD((size_t) std::max(dsv4_topk_max, 1)*sizeof(int32_t)*(size_t) seg_tokens, (size_t) 256);
+        dsv4_carry_bytes = dsv4_cand_off + GGML_PAD((size_t) std::max(dsv4_cand_max, 1)*sizeof(int32_t)*(size_t) seg_tokens, (size_t) 256);
+        sched_est = std::max<int64_t>(sched_est, (int64_t) ((double) P.ubatch/2048.0*2300.0*1048576.0));
+    }
+    const int64_t need = slot_total + 2*(int64_t) half + swa_total + (int64_t) dsv4_carry_bytes + sched_est + (int64_t) 64*1048576;
 
     auto * const vram_hook = lm_follower ? nullptr : llama_lm_vram_hook;     // H94: the follower's GPU has no hybrid expert cache
     if (vram_hook != nullptr && !vram_hook(this, need, 1)) {
@@ -508,6 +665,20 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         S.swa_inp_const  = (size_t) swa_mask_total + inp_slot*(size_t) swa_slots;
         S.swa_alloc_bytes = (size_t) swa_total;
     }
+    if (dsv4_carry_bytes > 0) {
+        S.dsv4_carry.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(P.device), dsv4_carry_bytes));
+        if (!S.dsv4_carry) {
+            LLAMA_LOG_WARN("%s: lm-prefill: the V4.1 carries (%.1f MiB) could not be allocated; this batch takes the ordinary path\n", __func__, (double) dsv4_carry_bytes/1048576.0);
+            lm_release();
+            return false;
+        }
+        S.dsv4_carry_bytes = dsv4_carry_bytes;
+        S.dsv4_pre_half    = dsv4_pre_half;
+        S.dsv4_topk_off    = dsv4_topk_off;
+        S.dsv4_cand_off    = dsv4_cand_off;
+        S.dsv4_topk_max    = dsv4_topk_max;
+        S.dsv4_cand_max    = dsv4_cand_max;
+    }
     S.t_acquire_us = ggml_time_us() - t_a0;
 
     // the pass runs on its own scheduler: its compute buffer is allocated by the pass and returned with it, and the context's persistent decode graphs keep the buffer they were planned on.
@@ -562,6 +733,8 @@ void llama_context::lm_release() {
         S.slots_live = false;
     }
     S.slab.reset();
+    S.dsv4_carry.reset();
+    S.dsv4_carry_bytes = 0;
     S.swa_mask.reset();
     S.swa_mask_slot  = 0;
     S.swa_mask_slots = 0;
@@ -826,7 +999,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     const int64_t t_start = ggml_time_us();
 
     const int      n_layer   = (int) hparams.n_layer();
-    const int64_t  n_embd_io = hparams.n_embd_inp();
+    const int64_t  n_embd_io = lm_row_elems(model);
     const size_t   elt       = ggml_type_size(S.act_type);
     const size_t   row_bytes = (size_t) n_embd_io * elt;
     const bool     output_all = cparams.embeddings;
@@ -1036,6 +1209,8 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         int32_t                  n = 0;
         int64_t                  t0 = 0;       // first token of the chunk inside the batch
         int64_t                  slab_row = 0; // first row of the chunk inside the segment's slab half
+        std::vector<uint8_t>     raw_mask;     // V4.1: the raw window mask as the stock graph of this ubatch would see it (captured right after apply)
+        std::vector<llama_token> prev;         // V4.1: the Engram token history of the chunk (captured right after apply)
     };
     std::vector<chunk_t> chunks((size_t) n_chunks);
 
@@ -1113,6 +1288,19 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
 
     auto half_ptr = [&](int which, int64_t row) -> void * {
         return slab_base + (size_t) which*S.slab_half + (size_t) row*row_bytes;
+    };
+
+    // V4.1 (T-DV-06): the carries of a chunk. The FFN pre-mix alternates halves like the slab (layer il reads half il & 1, writes the other); the top-k and the candidate blocks have one region
+    // per row (a source layer overwrites it, its consumers read it; a later source overwrites it again, all in layer order)
+    char * carry_base = S.dsv4_carry ? (char *) ggml_backend_buffer_get_base(S.dsv4_carry.get()) : nullptr;
+    auto dsv4_fill = [&](llm_graph_lm & lmi, int il, int64_t row, int which_pre_in) {
+        lmi.dsv4_carry_buf = S.dsv4_carry.get();
+        lmi.dsv4_pre_in    = il == 0 ? nullptr : carry_base + (size_t) which_pre_in*S.dsv4_pre_half + (size_t) row*hparams.dsv4_hc_mult*sizeof(float);
+        lmi.dsv4_pre_out   = carry_base + (size_t) (which_pre_in ^ 1)*S.dsv4_pre_half + (size_t) row*hparams.dsv4_hc_mult*sizeof(float);
+        lmi.dsv4_topk      = carry_base + S.dsv4_topk_off + (size_t) row*(size_t) std::max(S.dsv4_topk_max, 1)*sizeof(int32_t);
+        lmi.dsv4_topk_max  = S.dsv4_topk_max;
+        lmi.dsv4_cand      = carry_base + S.dsv4_cand_off + (size_t) row*(size_t) std::max(S.dsv4_cand_max, 1)*sizeof(int32_t);
+        lmi.dsv4_cand_max  = S.dsv4_cand_max;
     };
 
     // is layer il computed from the model's own (already device-resident) experts?
@@ -1399,6 +1587,20 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                 }   // persist_inputs
             }
 
+            if (lmem.dsv4 != nullptr) {
+                // T-DV-06: what the stock graph of this ubatch reads from the cell metadata, taken now (this chunk is applied, no later one is): the raw window mask and the Engram history.
+                // Everything else a V4.1 piece needs comes from the chunk's own memory context (the compressed-cache plans are functions of the positions only).
+                const int64_t su_m0 = ggml_time_us();
+                if (!llm_graph_dsv4_capture_raw_mask(vmctx.get(), vmctx->get_ubatch(), cparams, chunks[c].raw_mask)) {
+                    return fail("could not capture the raw window mask of a chunk", -3);
+                }
+                chunks[c].prev.clear();
+                if (hparams.ple_n_heads > 0) {
+                    static_cast<const llama_kv_cache_dsv4_context *>(vmctx.get())->get_raw()->get_prev_tokens(vmctx->get_ubatch(), hparams.ple_ngram_size - 1, chunks[c].prev);
+                }
+                su_mask += (double) (ggml_time_us() - su_m0);
+            }
+
             if (c == 0 && lmem.mh != nullptr) {
                 // the first chunk of the pass: make the recurrent state cell what the in-graph "zero this cell, then gather from src" would have made it, and let every
                 // chunk (this one included) run with the identity gather it will see once all chunks are applied
@@ -1564,6 +1766,12 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                         static const bool no_implicit = getenv("LLAMA_LM_NO_IMPLICIT") != nullptr;
                         lmi.implicit_causal = !no_implicit;
                     }
+                    if (lmem.dsv4 != nullptr) {
+                        lmi.dsv4_raw_mask       = chunks[c].raw_mask.data();
+                        lmi.dsv4_raw_mask_bytes = chunks[c].raw_mask.size();
+                        lmi.dsv4_prev           = &chunks[c].prev;
+                        dsv4_fill(lmi, il, chunks[c].slab_row, il & 1);
+                    }
                     if (lmem.swa != nullptr) {
                         // the chunk's window mask (see the apply loop): slot (c - first chunk of the segment) of the persistent buffer
                         lmi.swa_buf  = S.swa_mask.get();
@@ -1717,6 +1925,9 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             lmi.act_buf  = S.slab.get();
             lmi.act_type = S.act_type;
             lmi.act_in   = half_ptr(n_layer & 1, lc.slab_row + lc.n - 1);
+            if (lmem.dsv4 != nullptr) {
+                dsv4_fill(lmi, n_layer, lc.slab_row + lc.n - 1, n_layer & 1);   // the last layer's FFN pre-mix collapses the HC state
+            }
             double tc = 0.0;
             if (!run_piece(lmi, lc.mctx->get_ubatch(), lc.mctx.get(), tc)) {
                 return fail("head failed", -3);
@@ -1836,6 +2047,11 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         LLAMA_LOG_WARN("lm-prefill: pass %lld: %d tokens at position %d in %d chunks / %d segments: %.3f s (%.0f t/s); embed %.0f ms, slot wait %.0f ms, head %.0f ms, %lld launches: build %.0f ms, alloc %.0f ms, inputs %.0f ms, compute %.0f ms (sum), recurrent prep %lld, hop wait %.0f ms, hop copy %.0f ms, first layer at %.0f ms\n",
                        (long long) S.n_pass, (int) pl.n, (int) pl.p0, n_chunks, n_segs, wall_s, (double) pl.n/wall_s, t_embed/1e3, t_slotwait/1e3, t_head/1e3, (long long) n_launch,
                        t_build/1e3, t_alloc/1e3, t_inputs/1e3, t_compute/1e3, (long long) n_recurrent_prep, t_hopwait/1e3, t_hopcopy/1e3, t_first/1e3);
+        if (S.bank) {
+            const double rd_s = (double) S.bank->read_us.load()/1e6;
+            LLAMA_LOG_WARN("lm-prefill: bank reader (since enable): %lld banks, %.2f GB in %.1f s of reads (%.2f GB/s while reading)\n",
+                           (long long) S.bank->n_banks.load(), (double) S.bank->bytes.load()/1e9, rd_s, rd_s > 0 ? (double) S.bank->bytes.load()/1e9/rd_s : 0.0);
+        }
     }
     return 0;
 }
@@ -2061,14 +2277,33 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
     }
     const bool dense = model.arch == LLM_ARCH_QWEN35;
     const bool flint = model.arch == LLM_ARCH_FLINT;
-    if (model.arch != LLM_ARCH_QWEN35MOE && !dense && !flint) {
-        err = "the layer-major prefill supports the Qwen3.5/3.6 MoE, the dense Qwen3.5/3.8 and the Flint MoE architectures only";
+    const bool dsv41 = model.arch == LLM_ARCH_DEEPSEEK41;
+    if (model.arch != LLM_ARCH_QWEN35MOE && !dense && !flint && !dsv41) {
+        err = "the layer-major prefill supports the Qwen3.5/3.6 MoE, the dense Qwen3.5/3.8, the Flint MoE and the DeepSeek V4.1 architectures only";
         return false;
     }
     const lm_mem_t mem = lm_mem_of(memory.get());
-    if (flint ? mem.iswa == nullptr : mem.mh == nullptr) {
-        err = flint ? "the context has no sliding-window (base + window cache) memory" : "the context has no hybrid (attention + recurrent) memory";
+    if (dsv41 ? mem.dsv4 == nullptr : (flint ? mem.iswa == nullptr : mem.mh == nullptr)) {
+        err = dsv41 ? "the context has no DeepSeek V4 (raw window + compressed) memory" :
+              flint ? "the context has no sliding-window (base + window cache) memory" : "the context has no hybrid (attention + recurrent) memory";
         return false;
+    }
+    if (dsv41) {
+        // T-DV-06: the HC state (4 x 5120 per token) goes through an F32 slab; a bf16 slab is a separate decision once the equality bar holds in F32
+        if (p.act_bf16) {
+            err = "the DeepSeek V4.1 pass keeps the HC state in an F32 slab (drop --lm-prefill-bf16)";
+            return false;
+        }
+        const uint64_t need_cells = (uint64_t) model.hparams.n_swa + (uint64_t) std::max<int32_t>(p.ubatch, 1);
+        if ((uint64_t) mem.dsv4_swa->get_size() < need_cells) {
+            err = "the raw window cache has " + std::to_string(mem.dsv4_swa->get_size()) + " cells, the pass needs " + std::to_string(need_cells) + " (the window " + std::to_string(model.hparams.n_swa) +
+                  " + a chunk of " + std::to_string(p.ubatch) + " tokens): raise -ub to at least the chunk size or lower --lm-prefill-ubatch";
+            return false;
+        }
+        if (cparams.n_rs_seq != 0) {
+            err = "the DeepSeek V4.1 pass does not take a context with rollback snapshots (MTP / --spec)";
+            return false;
+        }
     }
     if (!cparams.flash_attn || !cparams.causal_attn) {
         err = "flash attention is required (the prefill uses its implicit causal mask)";
@@ -2121,7 +2356,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
             err = "layer " + std::to_string(il) + " has no routed-expert bank";
             return false;
         }
-        if (flint) {
+        if (flint || dsv41) {
             // the stock fit may put some tensors of a layer's expert bank on the device and the rest on the host (a partial layer); the pass stages a bank as one package, so a bank must be wholly on one side
             const ggml_tensor * bank[] = { ly.ffn_gate_exps, ly.ffn_up_exps, ly.ffn_down_exps, ly.ffn_gate_up_exps };
             int n_host = 0, n_dev = 0;
@@ -2148,6 +2383,16 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
         return false;
     }
 
+    if (dsv41) {
+        // every cache (raw window, compressed rows, compressor rings) stays on the device: a buffer in host memory would put the attention of every piece on the CPU
+        for (const auto & kv : memory->memory_breakdown()) {
+            if (kv.second > 0 && ggml_backend_buft_is_host(kv.first)) {
+                err = "the DeepSeek V4 cache has " + std::to_string(kv.second/1048576) + " MiB in host memory (" + ggml_backend_buft_name(kv.first) +
+                      "): the layer-major pass needs it on the device for every layer (-ngl 99, no --no-kv-offload, the experts placed by tensor overrides such as --cpu-moe, -fit off)";
+                return false;
+            }
+        }
+    }
     if (flint) {
         // a K cache and a V cache of different types have no device flash-attention kernel (the scheduler would run every attention piece on the CPU): refuse it by name
         if (mem.attn != nullptr && mem.attn->type_k() != mem.attn->type_v()) {
@@ -2181,7 +2426,27 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
 
     S->ls.reset(new llama_layer_streaming());
     llama_layer_streaming & ls = *S->ls;
-    if (!ls.init(model, p.n_slots, p.device, nullptr, 64, 256, LLAMA_PP_SCHEDULE_BATCH_MAJOR, 0, false, 10, false, false, S->act_type, 1, true, model.no_hybrid)) {   // H94: the follower registers a layer's host bank only while it is staged (the leader's hybrid engine holds the pin of the whole file: the driver counts a second pin of the same pages)
+    // T-DV-07: V4.1 reads its banks straight from the GGUF shards into each slot's pinned staging buffer (LLAMA_LM_BANK_READER=0: copy from the pageable mapping instead,
+    // the T-DV-06 feed). Either way the banks are not page-locked (see the registration below), so the slots do not use registered source spans.
+    bool bank_reader_on = false;
+    if (dsv41 && (getenv("LLAMA_LM_BANK_READER") == nullptr || atoi(getenv("LLAMA_LM_BANK_READER")) != 0)) {
+        if (model.src_paths.empty()) {
+            err = "the DeepSeek V4.1 pass reads the expert banks from the model files, but this model was not loaded from files";
+            return false;
+        }
+        S->bank.reset(new llama_lm_bank_src());
+        std::string berr;
+        if (!lm_bank_src_open(model.src_paths, *S->bank, berr)) {
+            err = "the bank reader could not be opened: " + berr;
+            return false;
+        }
+        llama_lm_bank_src * bs = S->bank.get();
+        ls.bank_reader = [bs](int il, const llama_ls_package & pkg, char * staging, size_t cap, std::vector<const char *> & srcs, std::string & e) {
+            return lm_bank_read(*bs, il, pkg, staging, cap, srcs, e);
+        };
+        bank_reader_on = true;
+    }
+    if (!ls.init(model, p.n_slots, p.device, nullptr, 64, 256, LLAMA_PP_SCHEDULE_BATCH_MAJOR, 0, bank_reader_on, 10, false, false, S->act_type, 1, !dsv41, model.no_hybrid)) {   // H94: the follower registers a layer's host bank only while it is staged (the leader's hybrid engine holds the pin of the whole file: the driver counts a second pin of the same pages)
         err = "layer streaming init failed: " + ls.error_msg;
         return false;
     }
@@ -2233,7 +2498,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
         // Order: the parameter (--lm-prefill-copy-piece / --lm-prefill-copy-window), then LLAMA_LM_COPY_PIECE_MIB / LLAMA_LM_COPY_WINDOW, then the default. A piece of 0 turns the pacing off.
         const char * e_piece = getenv("LLAMA_LM_COPY_PIECE_MIB");
         const char * e_win   = getenv("LLAMA_LM_COPY_WINDOW");
-        const int piece_mib  = p.copy_piece_mib >= 0 ? p.copy_piece_mib : (e_piece != nullptr ? atoi(e_piece) : (flint ? 64 : 0));
+        const int piece_mib  = p.copy_piece_mib >= 0 ? p.copy_piece_mib : (e_piece != nullptr ? atoi(e_piece) : ((flint || dsv41) ? 64 : 0));
         const int window     = p.copy_window > 0 ? p.copy_window : (e_win != nullptr ? atoi(e_win) : 2);
         if (piece_mib > 0 && p.n_slots >= 2 && !ls.set_pp_copy_pacing(((size_t) piece_mib) << 20, window)) {
             err = "layer streaming: " + ls.error_msg;
@@ -2244,7 +2509,9 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
     ls.exec_layers = streamed_list;
     int64_t reg_bytes = 0;
     double  reg_us    = 0.0;
-    const bool reg_ok = model.no_hybrid ? true : ls.register_all_pkg_sources(reg_bytes, reg_us);   // H94: the follower registers each bank while it is staged (churn mode)
+    // V4.1: 123 GiB of banks cannot be page-locked in host memory (and the mapping would have to be resident first): the banks are copied from the pageable mapping (T-DV-06) until the
+    // pass's own reader fills a pinned ring (T-DV-07)
+    const bool reg_ok = (model.no_hybrid || dsv41) ? true : ls.register_all_pkg_sources(reg_bytes, reg_us);   // H94: the follower registers each bank while it is staged (churn mode)
     ls.exec_layers.clear();
     if (!reg_ok) {
         err = "page-locking the expert banks failed: " + ls.error_msg;
@@ -2254,7 +2521,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
     ls.lm_release_slots();
 
     LLAMA_LOG_INFO("%s: lm-prefill: %s: %zu streamed layers, %zu with their %s on the device, %d slots, chunks of %d tokens, segments of %d tokens, %s slab, from batches of %d tokens (%.1f MiB page-locked here, %.0f ms)\n",
-                   __func__, dense ? "dense" : (flint ? "Flint MoE" : "MoE"), streamed_list.size(), native_list.size(), dense ? "weights" : "experts", p.n_slots, p.ubatch, p.segment, p.act_bf16 ? "bf16" : "f32", p.min_tokens, (double) reg_bytes/1048576.0, reg_us/1e3);
+                   __func__, dense ? "dense" : (flint ? "Flint MoE" : (dsv41 ? "DeepSeek V4.1" : "MoE")), streamed_list.size(), native_list.size(), dense ? "weights" : "experts", p.n_slots, p.ubatch, p.segment, p.act_bf16 ? "bf16" : "f32", p.min_tokens, (double) reg_bytes/1048576.0, reg_us/1e3);
 
     lm_state = std::move(S);
     if (mem.attn != nullptr) {

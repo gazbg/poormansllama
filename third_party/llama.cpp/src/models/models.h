@@ -1563,6 +1563,11 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
                 ggml_tensor * cand_pin,
                 int il);
 
+#ifdef LLAMA_LAYER_STREAMING
+        // one piece of the layer-major prefill pass (T-DV-06; params.lm != nullptr)
+        void build_lm_graph(const llama_model_deepseek41 & model);
+#endif
+
         std::vector<ggml_tensor *> topk_of; // top-k of each index source layer
         std::vector<ggml_tensor *> comp_row_of; // [n_layer] new compressed rows of each kv source (for mirrors)
         ggml_tensor * cand_sel    = nullptr; // candidate blocks of the candidate source layer

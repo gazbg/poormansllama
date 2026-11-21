@@ -21,6 +21,7 @@
 
 struct llama_layer_streaming;
 struct llama_context;
+struct llama_lm_bank_src;
 class  llama_kv_cache;
 class  llama_memory_recurrent_context;
 
@@ -117,6 +118,17 @@ struct llama_lm_state {
     size_t                 swa_inp_slot = 0;
     size_t                 swa_inp_const = 0;
     size_t                 swa_alloc_bytes = 0;     // the whole buffer (what the footprint accounting subtracts)
+    // DeepSeek V4.1 (T-DV-06): the values a layer hands to a later one, per row of the segment: the FFN pre-mix (two halves of [hc, slab_tokens] F32), the indexer top-k
+    // ([dsv4_topk_max, slab_tokens] I32) and the candidate blocks ([dsv4_cand_max, slab_tokens] I32)
+    // T-DV-07: the banks read straight from the model files into the slots' pinned staging (llama-lm-prefill.cpp)
+    std::unique_ptr<llama_lm_bank_src> bank;
+    ggml_backend_buffer_ptr dsv4_carry;
+    size_t                 dsv4_carry_bytes = 0;
+    size_t                 dsv4_pre_half    = 0;
+    size_t                 dsv4_topk_off    = 0;
+    size_t                 dsv4_cand_off    = 0;
+    int32_t                dsv4_topk_max    = 0;
+    int32_t                dsv4_cand_max    = 0;
     ggml_backend_sched_ptr sched_pp;                // while a pass runs: holds the context's own scheduler (the pass's is swapped in); otherwise empty
     size_t                 sched_est     = 0;       // compute buffer the last pass needed (for the next pass's room estimate)
     int64_t                free_pre      = 0;       // device free memory when the room was made for the running pass

@@ -1077,12 +1077,45 @@ void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch) {
     }
 
     if (self_kq_mask && self_kq_mask->buffer) {
-        mctx->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
+        if (lm_mask != nullptr) {
+            // layer-major pass: the mask of this chunk as it was when the chunk was applied
+            GGML_ASSERT(ggml_backend_buffer_is_host(self_kq_mask->buffer));
+            GGML_ASSERT(lm_mask_bytes == ggml_nbytes(self_kq_mask) && "the captured raw mask has another size than the graph's input");
+            memcpy(self_kq_mask->data, lm_mask, lm_mask_bytes);
+        } else {
+            mctx->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
+        }
     }
 
     if (self_k_rot) {
         mctx->set_input_k_rot(self_k_rot);
     }
+}
+
+bool llm_graph_dsv4_capture_raw_mask(const llama_memory_context_i * mctx_i, const llama_ubatch & ubatch, const llama_cparams & cparams, std::vector<uint8_t> & out) {
+    const auto * mctx = dynamic_cast<const llama_kv_cache_dsv4_context *>(mctx_i);
+    if (mctx == nullptr) {
+        return false;
+    }
+    const auto *  raw      = mctx->get_raw();
+    const int64_t n_stream = mctx->get_csa_plan(ubatch).n_stream;
+
+    ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    if (ctx == nullptr) {
+        return false;
+    }
+    ggml_tensor * t = dsv4_build_raw_kq_mask(ctx, raw, ubatch, cparams, n_stream);
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(t));
+    bool ok = buf != nullptr;
+    if (ok) {
+        ggml_backend_tensor_alloc(buf, t, ggml_backend_buffer_get_base(buf));
+        raw->set_input_kq_mask(t, &ubatch, cparams.causal_attn);
+        out.assign((const uint8_t *) t->data, (const uint8_t *) t->data + ggml_nbytes(t));
+        ggml_backend_buffer_free(buf);
+    }
+    ggml_free(ctx);
+    return ok;
 }
 
 void llm_graph_input_dsv4::set_input(const llama_ubatch * ubatch) {
@@ -4118,6 +4151,10 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     inp_raw->self_k_idxs = raw_ctx->build_input_k_idxs(ctx0, ubatch);
     inp_raw->self_kq_mask = dsv4_build_raw_kq_mask(ctx0, raw_ctx, ubatch, cparams, n_stream);
     inp_raw->self_kq_mask_cnv = inp_raw->self_kq_mask;
+    if (lm != nullptr && lm->dsv4_raw_mask != nullptr) {
+        inp_raw->lm_mask       = lm->dsv4_raw_mask;
+        inp_raw->lm_mask_bytes = lm->dsv4_raw_mask_bytes;
+    }
 
     inp_raw->self_k_rot = raw_ctx->build_input_k_rot(ctx0);
     auto inp = std::make_unique<llm_graph_input_dsv4>(cparams, std::move(inp_raw), mctx_cur);
