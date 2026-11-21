@@ -182,6 +182,11 @@ LLAMA_API const llama_ls_adapter * llama_ls_qwen35moe_adapter();
 // descriptor only (they are never paged).
 LLAMA_API const llama_ls_adapter * llama_ls_flint_adapter();
 
+// The DeepSeek V4.1 adapters (src/models/llama-layer-streaming-deepseek41.cpp, docs/plans/deepseek-v41-support-plan.md P1). `deepseek41` pages the complete
+// routed-expert bank of a layer ("moe-expert-bank", everything else of the layer stays resident); `deepseek41-full` pages the whole layer ("full-layer", the crowded mode).
+LLAMA_API const llama_ls_adapter * llama_ls_deepseek41_adapter();
+LLAMA_API const llama_ls_adapter * llama_ls_deepseek41_full_adapter();
+
 // one decoder-layer weight package bound to one device slot
 struct llama_layer_streaming_slot {
     // meta context owning the bundle tensor objects (freed at destruction)

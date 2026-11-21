@@ -96,5 +96,7 @@ if (LLAMA_LAYER_STREAMING)
     target_sources(llama PRIVATE llama-layer-streaming-host-mem.cpp)
     # T-Q36-AER: opt-in hybrid MoE decode (VRAM expert cache + host miss engine)
     target_sources(llama PRIVATE llama-moe-hybrid.cpp)
+    # T-DV-04: the expert reader (unbuffered, overlapped-free thread pool; no mmap fault path) for models whose experts do not fit in RAM
+    target_sources(llama PRIVATE llama-expert-source.cpp)
     target_compile_definitions(llama PRIVATE LLAMA_LAYER_STREAMING)
 endif()

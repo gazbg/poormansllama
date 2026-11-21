@@ -439,6 +439,14 @@ if (LLAMA_LAYER_STREAMING)
     llama_build_and_test(test-layer-streaming-descriptors.cpp)
     target_compile_definitions(test-layer-streaming-descriptors PRIVATE LLAMA_LAYER_STREAMING)
 
+    # T-DV-02: host-only DeepSeek V4.1 package fixtures; part B (a real file, metadata only) runs when DSV41_GGUF is set
+    llama_build_and_test(test-layer-streaming-deepseek41-package.cpp)
+    target_compile_definitions(test-layer-streaming-deepseek41-package PRIVATE LLAMA_LAYER_STREAMING)
+
+    # T-DV-04: the expert reader; the class is not exported from libllama, so the test compiles it in
+    llama_build_and_test(test-expert-source.cpp)
+    target_sources(test-expert-source PRIVATE ../src/llama-expert-source.cpp)
+
     # T-GPLR-56 A1: host-only proof of the pre-sink telemetry markers (process
     # start, load begin/end) that make Q computable. No CUDA, no model load.
     llama_build_and_test(test-layer-streaming-tel-mark.cpp)
