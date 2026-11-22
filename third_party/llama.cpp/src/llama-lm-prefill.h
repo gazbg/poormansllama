@@ -128,7 +128,25 @@ struct llama_lm_state {
     ggml_backend_buffer_ptr hslab;
     size_t                 hslab_half   = 0;        // bytes of the (single) host slab
     int64_t                hslab_rows   = 0;        // rows of the running pass's host-slab segment
-    bool                   hslab_on     = false;    // the running pass uses it
+    bool                   hslab_on     = false;    // the running pass uses it (the row store: rows [0, drows) on the device, [hrow0, hslab_rows) in the host slab)
+    int64_t                drows        = 0;        // T-DV-08g: rows of the row store held on the device, behind the slab's two chunk buffers
+    int64_t                hrow0        = 0;        // first row the host slab holds (its row 0)
+    size_t                 slab_extra   = 0;        // bytes of the slab beyond its halves (the device rows)
+    int                    slab_halves  = 2;        // T-DV-08i: 1 when the row store runs in place (LLAMA_LM_INPLACE=1)
+    // T-DV-08k: a pure host row store pipelines its copies: the next piece's rows go in and the last piece's result goes out on a second CUDA stream while a piece computes
+    // (pieces in place, alternating between the two chunk buffers). The backend first, so the events go before it.
+    bool                   hs_pipe      = false;
+    ggml_backend_ptr       copy_be;                 // host -> device (rows in, carries in)
+    ggml_backend_ptr       copy_be2;                // device -> host (carries out, rows out): its own stream, so a piece's input never queues behind the previous result
+    ggml_backend_event_ptr pipe_ev[2];              // rows (and carries) of buffer k & 1 are in
+    ggml_backend_event_ptr pipe_ev_out[2];          // buffer k & 1's result is out
+    ggml_backend_event_ptr pipe_ev_cout;            // the last piece's carries are out (the device carry region may be refilled)
+    ggml_backend_event_ptr pipe_ev_cin;             // a device-row piece's carries are in (split row store: those pieces use no chunk buffer)
+    // T-DV-08e host carries: the V4.1 top-k and candidate rows of the segment in pinned host memory (top-k at 0, candidates at hcarry_cand_off); the device carries hold one chunk of them
+    ggml_backend_buffer_ptr hcarry;
+    size_t                 hcarry_bytes    = 0;
+    size_t                 hcarry_cand_off = 0;
+    bool                   hcarry_on       = false;
     int64_t                plan_depth   = 0;        // T-DV-08: position after the batch being acquired (p0 + n); 0 = unknown
     int64_t                var_depth    = 0;        // T-DV-08: plan_depth of the pass that measured var_meas
     ggml_backend_buffer_ptr dsv4_carry;

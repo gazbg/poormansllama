@@ -853,6 +853,7 @@ struct llm_graph_lm {
     int32_t                          dsv4_topk_max       = 0;
     void *                           dsv4_cand           = nullptr;
     int32_t                          dsv4_cand_max       = 0;
+    bool                             dsv4_engram_nopf    = false;     // T-DV-08f: the pass prefetches the Engram rows itself (a background thread); the piece's input does not
 };
 
 // T-DV-06: the raw window mask the stock graph of this ubatch would see, filled from the cell metadata as it stands now (host bytes, the layout of the graph's input tensor)

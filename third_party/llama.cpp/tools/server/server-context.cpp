@@ -2095,8 +2095,15 @@ private:
                 // machine (2026-11-22): 13 tokens stock 15.9 s / pass 63.4 s, 66 tokens 80.9 / 62.1 s, 292 tokens 163.6 / 58.9 s: break-even ~50 tokens. 64 keeps decode steps and small
                 // verify batches on the ordinary path (with a minimum of 1 every decode token swept all banks: 61 s per token).
                 char arch[64] = { 0 };
-                if (!params_base.lm_prefill_min_set && llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 && std::string(arch) == "deepseek41") {
+                const bool is_dsv41 = llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 && std::string(arch) == "deepseek41";
+                if (!params_base.lm_prefill_min_set && is_dsv41) {
                     params_base.lm_prefill_min = 64;
+                }
+                // a pass sweeps every expert bank once per decode call (132 GB for the UD-IQ1_M file), and the server hands a prompt over in calls of at most n_batch tokens: a 51k-token
+                // prompt at -b 32768 took two sweeps (62.6 + 51.1 s, the second 20 s waiting for the disk) where one would do (measured 2026-11-22)
+                if (is_dsv41 && llama_n_batch(ctx_tgt) < llama_n_ctx(ctx_tgt)) {
+                    SRV_WRN("--lm-prefill: DeepSeek V4.1 reads all expert banks once per batch of a prompt; with -b %u a prompt longer than %u tokens takes several sweeps of the disk: use -b %u (the context size) or more\n",
+                            llama_n_batch(ctx_tgt), llama_n_batch(ctx_tgt), llama_n_ctx(ctx_tgt));
                 }
             }
             // before the expert cache is sized: the slot window is allocated once here and freed at once, the cache then takes the rest

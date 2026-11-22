@@ -38,6 +38,7 @@
 #include "llama-lm-prefill.h"
 #include "llama-dense-stream.h"
 #include "llama-io.h"
+#include "models/models.h"
 
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -46,13 +47,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -467,6 +471,12 @@ static int lm_host_slab_mode() {
     static const int m = getenv("LLAMA_LM_HOST_SLAB") != nullptr ? (atoi(getenv("LLAMA_LM_HOST_SLAB")) != 0 ? 1 : 0) : -1;
     return m;
 }
+// T-DV-08i: LLAMA_LM_INPLACE=1: with the row store a piece writes its result over its own input rows (one chunk buffer instead of two, and no device copy back for the
+// device rows). Safe only while every node that reads the piece's input runs before the last node writes its output (one stream, the output copy expanded last)
+static bool lm_inplace_on() {
+    static const bool on = getenv("LLAMA_LM_INPLACE") != nullptr && atoi(getenv("LLAMA_LM_INPLACE")) != 0;
+    return on;
+}
 static size_t lm_host_slab_cap() {
     static const size_t c = (size_t) (getenv("LLAMA_LM_HOST_SLAB_MAX_MIB") != nullptr ? std::max(256, atoi(getenv("LLAMA_LM_HOST_SLAB_MAX_MIB"))) : 24576) << 20;
     return c;
@@ -791,6 +801,17 @@ static int64_t lm_dev_free(int cuda_ordinal = -1) {
     return 0;
 }
 
+void llama_context::lm_sched_restore() {
+    // called from destructors (scope guards): a failed re-reservation (device memory taken meanwhile by another process) must not terminate the process; the next decode retries it
+    sched_need_reserve = true;
+    try {
+        sched_reserve();
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: lm-prefill: re-reserving the context's scheduler failed (%s); the next decode tries again\n", __func__, e.what());
+        sched_need_reserve = true;
+    }
+}
+
 bool llama_context::lm_acquire(const llama_lm_plan & pl) {
     auto & S = *lm_state;
     int32_t wmax = 1;
@@ -803,7 +824,7 @@ bool llama_context::lm_acquire(const llama_lm_plan & pl) {
             S.armed        = false;
             S.armed_batch  = false;
             S.cur_w        = wmax;
-            S.free_pre     = lm_dev_free(lm_follower ? S.p.device : -1) + S.slot_total + 2*(int64_t) S.slab_half + (int64_t) S.swa_alloc_bytes;
+            S.free_pre     = lm_dev_free(lm_follower ? S.p.device : -1) + S.slot_total + (int64_t) S.slab_halves*(int64_t) S.slab_half + (int64_t) S.slab_extra + (int64_t) S.swa_alloc_bytes;
             S.t_acquire_us = 0;
             S.n_arm_used++;
             return true;
@@ -838,6 +859,18 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
             S.ctx_sched_freed = true;
         }
     }
+    // a batch declined from here on takes the ORDINARY path, which needs the context's scheduler back (the paths that call lm_release get it back there; found by review 2026-11-22)
+    struct decline_guard_t {
+        llama_context  * ctx;
+        llama_lm_state * st;
+        bool             ok = false;
+        ~decline_guard_t() {
+            if (!ok && st->ctx_sched_freed) {
+                st->ctx_sched_freed = false;
+                ctx->lm_sched_restore();
+            }
+        }
+    } decline_guard { this, &S };
 
     // T-DV-08 host slab (DeepSeek V4.1, LLAMA_LM_HOST_SLAB=1): the HC state of every row of the batch lives in pinned host memory, the device holds one chunk in and one out;
     // the whole batch is one segment, so a long prompt needs ONE sweep of the banks (a device slab of 16,384 rows forced a second sweep at 25k tokens, 47 s of 121 s)
@@ -849,20 +882,12 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
     const int64_t hs_rows    = hslab ? std::max<int64_t>(std::min<int64_t>(n_tokens, (int64_t) (lm_host_slab_cap() / row_b)), (int64_t) wmax) : 0;
     const int64_t seg_tokens = hslab ? hs_rows : std::min<int64_t>(n_tokens, P.segment);
     const size_t  half       = row_b * (size_t) (hslab ? (int64_t) wmax : seg_tokens);
-    if (hslab) {
-        const size_t hbytes = row_b * (size_t) hs_rows;
-        if (!S.hslab || S.hslab_half < hbytes) {
-            S.hslab.reset();
-            S.hslab.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), hbytes));
-            if (!S.hslab) {
-                LLAMA_LOG_WARN("%s: lm-prefill: the host slab (%.1f MiB pinned) could not be allocated; this batch takes the ordinary path\n", __func__, (double) hbytes/1048576.0);
-                return false;
-            }
-            S.hslab_half = hbytes;
-        }
-        S.hslab_rows = hs_rows;
-    }
-    S.hslab_on = hslab;
+    const int     n_halves   = hslab && lm_inplace_on() ? 1 : 2;
+    // the row store's rows: the first S.drows on the device (T-DV-08g, decided once the room is known), the rest in the pinned host slab (allocated then)
+    S.hslab_rows = hs_rows;
+    S.hslab_on   = hslab;
+    S.drows      = 0;
+    S.hrow0      = 0;
 
     size_t slot_bytes = 0;
     for (const auto & slot : S.ls->slots) {
@@ -911,10 +936,32 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
     if (mem_.dsv4 != nullptr) {
         dsv4_topk_max    = (int32_t) model.hparams.indexer_top_k;
         dsv4_cand_max    = model.hparams.dsv41_cand_src >= 0 ? (int32_t) model.hparams.dsv41_cand_topk_blocks : 0;
+        // T-DV-08e host carries: with the host slab the top-k and candidate rows (2 + 8 KiB per row, 248 MiB at 25k rows) live in pinned host memory as well and the device holds one
+        // chunk of them; a piece copies in the rows its layer reads and copies out the rows it writes (LLAMA_LM_HOST_CARRY=0 keeps them on the device)
+        static const bool host_carry_env = getenv("LLAMA_LM_HOST_CARRY") == nullptr || atoi(getenv("LLAMA_LM_HOST_CARRY")) != 0;
+        const bool    hcarry   = hslab && host_carry_env;
+        const int64_t kc_rows  = hcarry ? (int64_t) wmax : seg_tokens;
+        const size_t  topk_row = (size_t) std::max(dsv4_topk_max, 1)*sizeof(int32_t);
+        const size_t  cand_row = (size_t) std::max(dsv4_cand_max, 1)*sizeof(int32_t);
         dsv4_pre_half    = GGML_PAD((size_t) model.hparams.dsv4_hc_mult*sizeof(float)*(size_t) seg_tokens, (size_t) 256);
         dsv4_topk_off    = 2*dsv4_pre_half;
-        dsv4_cand_off    = dsv4_topk_off + GGML_PAD((size_t) std::max(dsv4_topk_max, 1)*sizeof(int32_t)*(size_t) seg_tokens, (size_t) 256);
-        dsv4_carry_bytes = dsv4_cand_off + GGML_PAD((size_t) std::max(dsv4_cand_max, 1)*sizeof(int32_t)*(size_t) seg_tokens, (size_t) 256);
+        dsv4_cand_off    = dsv4_topk_off + GGML_PAD(topk_row*(size_t) kc_rows, (size_t) 256);
+        dsv4_carry_bytes = dsv4_cand_off + GGML_PAD(cand_row*(size_t) kc_rows, (size_t) 256);
+        if (hcarry) {
+            const size_t hb_cand = GGML_PAD(topk_row*(size_t) seg_tokens, (size_t) 256);
+            const size_t hb      = hb_cand + cand_row*(size_t) seg_tokens;
+            if (!S.hcarry || S.hcarry_bytes < hb) {
+                S.hcarry.reset();
+                S.hcarry.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), hb));
+                if (!S.hcarry) {
+                    LLAMA_LOG_WARN("%s: lm-prefill: the host carries (%.1f MiB pinned) could not be allocated; this batch takes the ordinary path\n", __func__, (double) hb/1048576.0);
+                    return false;
+                }
+                S.hcarry_bytes = hb;
+            }
+            S.hcarry_cand_off = hb_cand;
+        }
+        S.hcarry_on = hcarry;
         // T-DV-08: depth-aware. The masks and the indexer scores of a chunk are n_comp wide, so the buffer grows with the position of the batch's last token: measured 1,292 MiB
         // at depth 2,465 and 1,667 MiB at depth 19,303 (chunk 2,048) = 1,237 + 0.0223 MiB per token of depth for a 2,048-token chunk, scaled by the widest chunk, + 96 MiB margin.
         // A measurement of this context (var_meas at var_depth) is scaled by the same model and wins when it is larger.
@@ -927,12 +974,19 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         }
         sched_est = est;
     }
-    const int64_t need = slot_total + 2*(int64_t) half + swa_total + (int64_t) dsv4_carry_bytes + sched_est + (int64_t) 64*1048576;
+    const int64_t need = slot_total + (int64_t) n_halves*(int64_t) half + swa_total + (int64_t) dsv4_carry_bytes + sched_est + (int64_t) 64*1048576;
 
     auto * const vram_hook = lm_follower ? nullptr : llama_lm_vram_hook;     // H94: the follower's GPU has no hybrid expert cache
-    if (vram_hook != nullptr && !vram_hook(this, need, 1)) {
-        LLAMA_LOG_WARN("%s: lm-prefill: could not make %.0f MiB of device memory available; this batch takes the ordinary path\n", __func__, (double) need/1048576.0);
-        return false;
+    static const int64_t dev_rows_env = getenv("LLAMA_LM_DEV_ROWS") != nullptr ? (int64_t) atoll(getenv("LLAMA_LM_DEV_ROWS")) : -1;
+    if (vram_hook != nullptr) {
+        // T-DV-08g with the hybrid expert cache: the row store's device rows (and their 1 GiB margin) are asked for too, the cache regrows at the first decode; refused, the pass asks for
+        // its own need only and the rows go to the host
+        const int64_t rows_want = (hslab && dev_rows_env != 0) ? (int64_t) row_b*(dev_rows_env > 0 ? std::min<int64_t>(hs_rows, dev_rows_env) : hs_rows) + (int64_t) 1024*1048576 : 0;
+        const bool got = (rows_want > 0 && vram_hook(this, need + rows_want, 1)) || vram_hook(this, need, 1);
+        if (!got) {
+            LLAMA_LOG_WARN("%s: lm-prefill: could not make %.0f MiB of device memory available; this batch takes the ordinary path\n", __func__, (double) need/1048576.0);
+            return false;
+        }
     }
     if (vram_hook == nullptr) {
         // no expert cache to shrink (dense models, MoE without the hybrid engine): the room has to exist already. A pass that runs out of device memory half way has changed the cache, and the
@@ -964,13 +1018,97 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         return false;
     }
 
-    S.slab.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(P.device), 2*half));
+    // T-DV-08g device row store: the rows of the row store that fit in the device memory left beyond the pass's own need (and a margin: LLAMA_LM_KEEP_FREE_MIB, at least 1 GiB) stay on the
+    // device, behind the two chunk buffers of the slab, and a piece reads them in place and copies its result back device to device; only the rest goes through the pinned host slab (a 25k-token
+    // pass spent 12.7 s of 69 s in those host copies). LLAMA_LM_DEV_ROWS: -1 = as many as fit (default), 0 = none (all rows on the host), N = at most N rows
+    int64_t drows = 0;
+    if (hslab) {
+        static const int64_t keep_free_d  = getenv("LLAMA_LM_KEEP_FREE_MIB") != nullptr ? (int64_t) atoll(getenv("LLAMA_LM_KEEP_FREE_MIB"))*1048576 : 0;
+        if (dev_rows_env != 0) {
+            // the slot window is allocated already (lm_alloc_slots above); the slab's chunk buffers, the masks, the carries and the compute buffer are still to come
+            const int64_t avail = lm_dev_free(lm_follower ? P.device : -1) - (int64_t) n_halves*(int64_t) half - swa_total - (int64_t) dsv4_carry_bytes - sched_est
+                                - std::max<int64_t>((int64_t) 1024*1048576, keep_free_d);
+            drows = std::min<int64_t>(hs_rows, std::max<int64_t>(avail, 0)/(int64_t) row_b);
+            if (dev_rows_env > 0) {
+                drows = std::min<int64_t>(drows, dev_rows_env);
+            }
+            if (drows < (int64_t) wmax) {
+                drows = 0;      // not one chunk: all rows on the host
+            }
+            if (S.hcarry_on && drows >= hs_rows && mem_.dsv4 != nullptr) {
+                const size_t topk_row = (size_t) std::max(dsv4_topk_max, 1)*sizeof(int32_t);
+                const size_t cand_row = (size_t) std::max(dsv4_cand_max, 1)*sizeof(int32_t);
+                const size_t full     = 2*dsv4_pre_half + GGML_PAD(topk_row*(size_t) seg_tokens, (size_t) 256) + GGML_PAD(cand_row*(size_t) seg_tokens, (size_t) 256);
+                if ((int64_t) (full - dsv4_carry_bytes) <= avail - (int64_t) drows*(int64_t) row_b) {
+                    S.hcarry_on      = false;
+                    dsv4_topk_off    = 2*dsv4_pre_half;
+                    dsv4_cand_off    = dsv4_topk_off + GGML_PAD(topk_row*(size_t) seg_tokens, (size_t) 256);
+                    dsv4_carry_bytes = full;
+                }
+            }
+        }
+    }
+    if (hslab) {
+        // a chunk is on the device only when all its rows are, so the host slab starts at most one chunk below the device rows' end
+        const int64_t hrow0  = drows >= hs_rows ? hs_rows : std::max<int64_t>(0, drows - (int64_t) wmax);
+        const size_t  hbytes = row_b * (size_t) (hs_rows - hrow0);
+        if (hbytes > 0 && (!S.hslab || S.hslab_half < hbytes)) {
+            S.hslab.reset();
+            S.hslab.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), hbytes));
+            if (!S.hslab) {
+                LLAMA_LOG_WARN("%s: lm-prefill: the host slab (%.1f MiB pinned) could not be allocated; this batch takes the ordinary path\n", __func__, (double) hbytes/1048576.0);
+                S.hslab_half = 0;
+                lm_release();
+                return false;
+            }
+            S.hslab_half = hbytes;
+        }
+        S.drows = drows;
+        S.hrow0 = hrow0;
+    }
+    {
+        // T-DV-08k: LLAMA_LM_HS_ASYNC=0 keeps the synchronous host copies
+        static const bool hs_async_env = getenv("LLAMA_LM_HS_ASYNC") == nullptr || atoi(getenv("LLAMA_LM_HS_ASYNC")) != 0;
+        S.hs_pipe = hslab && drows < hs_rows && n_halves == 2 && hs_async_env;     // device rows (a split store) run in place and leave the chunk buffers to the host pieces
+        if (S.hs_pipe && !S.copy_be) {
+            S.copy_be.reset(ggml_backend_cuda_init(P.device));
+            S.copy_be2.reset(ggml_backend_cuda_init(P.device));
+            if (S.copy_be && S.copy_be2) {
+                ggml_backend_dev_t cdev = ggml_backend_get_device(S.copy_be.get());
+                for (auto & e : S.pipe_ev) {
+                    e.reset(ggml_backend_event_new(cdev));
+                }
+                for (auto & e : S.pipe_ev_out) {
+                    e.reset(ggml_backend_event_new(cdev));
+                }
+                S.pipe_ev_cout.reset(ggml_backend_event_new(cdev));
+                S.pipe_ev_cin.reset(ggml_backend_event_new(cdev));
+            }
+            if (!S.copy_be || !S.copy_be2 || !S.pipe_ev[0] || !S.pipe_ev[1] || !S.pipe_ev_out[0] || !S.pipe_ev_out[1] || !S.pipe_ev_cout || !S.pipe_ev_cin) {
+                LLAMA_LOG_WARN("%s: lm-prefill: the copy streams of the host row store could not be created; its copies stay synchronous\n", __func__);
+                for (auto & e : S.pipe_ev) {
+                    e.reset();
+                }
+                for (auto & e : S.pipe_ev_out) {
+                    e.reset();
+                }
+                S.pipe_ev_cout.reset();
+                S.pipe_ev_cin.reset();
+                S.copy_be.reset();
+                S.copy_be2.reset();
+            }
+        }
+        S.hs_pipe = S.hs_pipe && S.copy_be != nullptr;
+    }
+    S.slab.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(P.device), (size_t) n_halves*half + (size_t) drows*row_b));
     if (!S.slab) {
-        LLAMA_LOG_WARN("%s: lm-prefill: the activation slab (%.1f MiB) could not be allocated; this batch takes the ordinary path\n", __func__, 2*(double) half/1048576.0);
+        LLAMA_LOG_WARN("%s: lm-prefill: the activation slab (%.1f MiB) could not be allocated; this batch takes the ordinary path\n", __func__, (2*(double) half + (double) drows*(double) row_b)/1048576.0);
         lm_release();
         return false;
     }
     S.slab_half   = half;
+    S.slab_halves = n_halves;
+    S.slab_extra  = (size_t) drows*row_b;
     S.slab_tokens = seg_tokens;
     if (swa_total > 0) {
         S.swa_mask.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(P.device), (size_t) swa_total));
@@ -1015,6 +1153,7 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
     }
 
     S.live = true;
+    decline_guard.ok = true;
     return true;
 }
 
@@ -1024,7 +1163,7 @@ void llama_context::lm_release() {
 
     // G40: what this pass really took on the device besides the slot window and the slab (the next pass asks for it)
     if (S.live && S.free_pre > 0) {
-        const int64_t var = S.free_pre - lm_dev_free(lm_follower ? S.p.device : -1) - S.slot_total - 2*(int64_t) S.slab_half - (int64_t) S.swa_alloc_bytes;
+        const int64_t var = S.free_pre - lm_dev_free(lm_follower ? S.p.device : -1) - S.slot_total - (int64_t) S.slab_halves*(int64_t) S.slab_half - (int64_t) S.slab_extra - (int64_t) S.swa_alloc_bytes;
         // a pass of a few tokens (the 4-token tail behind a checkpoint) measures only the fixed cost; scaled by the width ratio it asked for 2 GB and starved the next pass (found 2026-10-20)
         if (var > 0 && S.cur_w >= 256) {
             S.var_meas  = var;
@@ -1055,6 +1194,10 @@ void llama_context::lm_release() {
         S.slots_live = false;
     }
     S.slab.reset();
+    S.slab_halves = 2;
+    S.slab_extra = 0;
+    S.drows      = 0;
+    S.hrow0      = 0;
     S.dsv4_carry.reset();
     S.dsv4_carry_bytes = 0;
     S.swa_mask.reset();
@@ -1064,8 +1207,7 @@ void llama_context::lm_release() {
     if (S.ctx_sched_freed) {
         // T-DV-08: the context's scheduler comes back (after the slots and the slab are gone) before anything outside the pass can use it
         S.ctx_sched_freed  = false;
-        sched_need_reserve = true;
-        sched_reserve();
+        lm_sched_restore();
     }
     S.live = false;
     S.armed = false;
@@ -1549,6 +1691,8 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     std::vector<std::array<int, 5>> ilv_tl;      // layer, start, slot ready, hop done, end (ms since the pass began)
     int64_t n_launch = 0;
     int64_t n_recurrent_prep = 0;
+    static const bool input_prof = getenv("LLAMA_LM_INPUT_PROF") != nullptr && atoi(getenv("LLAMA_LM_INPUT_PROF")) != 0;
+    std::map<std::string, double> input_us;
 
     struct chunk_t {
         llama_memory_context_ptr mctx;
@@ -1606,7 +1750,16 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             return false;
         }
         const int64_t t2 = ggml_time_us();
-        res->set_inputs(&ub);
+        if (input_prof) {
+            // LLAMA_LM_INPUT_PROF=1: the time of every input class, summed over the pass (printed with the pass line)
+            for (auto & input : res->inputs) {
+                const int64_t ti = ggml_time_us();
+                input->set_input(&ub);
+                input_us[typeid(*input).name()] += (double) (ggml_time_us() - ti);
+            }
+        } else {
+            res->set_inputs(&ub);
+        }
         const int64_t t3 = ggml_time_us();
         const ggml_status st = graph_compute(gf, true);
         if (st != GGML_STATUS_SUCCESS) {
@@ -1637,16 +1790,43 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     };
 
     // T-DV-08 host slab: the device slab holds one chunk in (half 0) and one out (half 1); the rows of the batch live in the pinned host slab and move per piece
-    char * hslab_base = S.hslab_on ? (char *) ggml_backend_buffer_get_base(S.hslab.get()) : nullptr;
+    char * hslab_base = S.hslab_on && S.hslab && S.hrow0 < S.hslab_rows ? (char *) ggml_backend_buffer_get_base(S.hslab.get()) : nullptr;   // null: every row on the device
     auto host_row = [&](int which, int64_t row) -> char * {
         GGML_UNUSED(which);     // one half, written in place (see lm_acquire_n)
-        return hslab_base + (size_t) row*row_bytes;
+        GGML_ASSERT(hslab_base != nullptr && row >= S.hrow0 && row < S.hslab_rows);
+        return hslab_base + (size_t) (row - S.hrow0)*row_bytes;
+    };
+    // T-DV-08g: the device rows of the row store sit behind the slab's two chunk buffers; a chunk is on the device when all its rows are
+    auto dev_row = [&](int64_t row) -> char * {
+        return slab_base + (size_t) S.slab_halves*S.slab_half + (size_t) row*row_bytes;
+    };
+    auto chunk_on_dev = [&](int64_t row, int64_t n) -> bool {
+        return S.hslab_on && row + n <= S.drows;
+    };
+    double t_d2d = 0.0;
+    auto d2d = [&](void * dst, void * src, size_t bytes) {
+        const int64_t t0 = ggml_time_us();
+        ggml_tensor ts = {};
+        ts.buffer = S.slab.get();
+        ts.data   = src;
+        ts.type   = GGML_TYPE_I8;
+        ts.ne[0]  = (int64_t) bytes;
+        ts.ne[1]  = ts.ne[2] = ts.ne[3] = 1;
+        ts.nb[0]  = 1;
+        ts.nb[1]  = ts.nb[2] = ts.nb[3] = bytes;
+        ggml_tensor td = ts;
+        td.data = dst;
+        ggml_backend_tensor_copy(&ts, &td);
+        t_d2d += (double) (ggml_time_us() - t0);
     };
     double t_hslab = 0.0;
-    auto hs_copy = [&](bool to_dev, void * dev, char * host, size_t bytes) {
+    auto hs_copy_buf = [&](bool to_dev, ggml_backend_buffer_t buf, void * dev, char * host, size_t bytes) {
+        if (bytes == 0) {
+            return;
+        }
         const int64_t t0 = ggml_time_us();
         ggml_tensor tmp = {};
-        tmp.buffer = S.slab.get();
+        tmp.buffer = buf;
         tmp.data   = dev;
         tmp.type   = GGML_TYPE_I8;
         tmp.ne[0] = (int64_t) bytes;
@@ -1660,8 +1840,58 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         }
         t_hslab += (double) (ggml_time_us() - t0);
     };
+    auto hs_copy = [&](bool to_dev, void * dev, char * host, size_t bytes) {
+        hs_copy_buf(to_dev, S.slab.get(), dev, host, bytes);
+    };
     void * const dev_in  = slab_base;
-    void * const dev_out = slab_base + S.slab_half;
+    void * const dev_out = S.slab_halves == 1 ? slab_base : slab_base + S.slab_half;     // T-DV-08i in place: one chunk buffer
+    const bool   inplace = S.hslab_on && S.slab_halves == 1;
+    // T-DV-08k: piece k (counted over the host pieces of the pass) computes in place in chunk buffer k & 1; its input went in on the copy stream during piece k - 1 (unless the two
+    // pieces read the same chunk, one chunk per layer: then it goes in after the previous result came out, in stream order), its result goes out on the copy stream during piece k + 1
+    const bool pipe = S.hs_pipe && S.copy_be != nullptr && S.hslab_on && !ilv_run && role == 0;
+    int64_t pipe_k      = 0;
+    int     pipe_pend_c = -1;     // the chunk / layer whose rows are in flight to buffer (pipe_k & 1)
+    int     pipe_pend_l = -1;
+    double  t_pipewait  = 0.0;
+    auto pipe_buf = [&](int64_t k) -> void * {
+        return (k & 1) ? (void *) (slab_base + S.slab_half) : (void *) slab_base;
+    };
+    auto pipe_copy_buf = [&](ggml_backend_buffer_t buf, bool to_dev, void * dev, char * host, size_t bytes, int ev) {
+        ggml_tensor tmp = {};
+        tmp.buffer = buf;
+        tmp.data   = dev;
+        tmp.type   = GGML_TYPE_I8;
+        tmp.ne[0]  = (int64_t) bytes;
+        tmp.ne[1]  = tmp.ne[2] = tmp.ne[3] = 1;
+        tmp.nb[0]  = 1;
+        tmp.nb[1]  = tmp.nb[2] = tmp.nb[3] = bytes;
+        if (to_dev) {
+            ggml_backend_tensor_set_async(S.copy_be.get(), &tmp, host, 0, bytes);
+            if (ev >= 0) {
+                ggml_backend_event_record(S.pipe_ev[ev].get(), S.copy_be.get());
+            }
+        } else {
+            ggml_backend_tensor_get_async(S.copy_be2.get(), &tmp, host, 0, bytes);
+            if (ev >= 0) {
+                ggml_backend_event_record(S.pipe_ev_out[ev].get(), S.copy_be2.get());
+            }
+        }
+    };
+    auto pipe_copy = [&](bool to_dev, void * dev, char * host, size_t bytes, int ev) {
+        pipe_copy_buf(S.slab.get(), to_dev, dev, host, bytes, ev);
+    };
+    struct pipe_sync_t {
+        ggml_backend_t be  = nullptr;
+        ggml_backend_t be2 = nullptr;
+        ~pipe_sync_t() {
+            if (be2 != nullptr) {
+                ggml_backend_synchronize(be2);
+            }
+            if (be != nullptr) {
+                ggml_backend_synchronize(be);
+            }
+        }
+    } pipe_sync { pipe ? S.copy_be.get() : nullptr, pipe ? S.copy_be2.get() : nullptr };
 
     // V4.1 (T-DV-06): the carries of a chunk. The FFN pre-mix alternates halves like the slab (layer il reads half il & 1, writes the other); the top-k and the candidate blocks have one region
     // per row (a source layer overwrites it, its consumers read it; a later source overwrites it again, all in layer order)
@@ -1670,10 +1900,47 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         lmi.dsv4_carry_buf = S.dsv4_carry.get();
         lmi.dsv4_pre_in    = il == 0 ? nullptr : carry_base + (size_t) which_pre_in*S.dsv4_pre_half + (size_t) row*hparams.dsv4_hc_mult*sizeof(float);
         lmi.dsv4_pre_out   = carry_base + (size_t) (which_pre_in ^ 1)*S.dsv4_pre_half + (size_t) row*hparams.dsv4_hc_mult*sizeof(float);
-        lmi.dsv4_topk      = carry_base + S.dsv4_topk_off + (size_t) row*(size_t) std::max(S.dsv4_topk_max, 1)*sizeof(int32_t);
+        const int64_t krow = S.hcarry_on ? 0 : row;     // host carries: the device holds the running chunk's rows only
+        lmi.dsv4_topk      = carry_base + S.dsv4_topk_off + (size_t) krow*(size_t) std::max(S.dsv4_topk_max, 1)*sizeof(int32_t);
         lmi.dsv4_topk_max  = S.dsv4_topk_max;
-        lmi.dsv4_cand      = carry_base + S.dsv4_cand_off + (size_t) row*(size_t) std::max(S.dsv4_cand_max, 1)*sizeof(int32_t);
+        lmi.dsv4_cand      = carry_base + S.dsv4_cand_off + (size_t) krow*(size_t) std::max(S.dsv4_cand_max, 1)*sizeof(int32_t);
         lmi.dsv4_cand_max  = S.dsv4_cand_max;
+    };
+    // T-DV-08e host carries: which carries layer il reads and writes (the graph builds the same rules, deepseek41.cpp build_lm_graph; a chunk without compressed rows touches none, and its
+    // rows are then copied without being read)
+    char * hcarry_base = S.hcarry_on ? (char *) ggml_backend_buffer_get_base(S.hcarry.get()) : nullptr;
+    const size_t topk_row_b = (size_t) std::max(S.dsv4_topk_max, 1)*sizeof(int32_t);
+    const size_t cand_row_b = (size_t) std::max(S.dsv4_cand_max, 1)*sizeof(int32_t);
+    // async: on the pipeline's copy stream, in order with the chunk copies (a synchronous copy waited behind the 160 MB chunk prefetch on the copy engine); ev >= 0 is recorded after it
+    auto carry_io = [&](bool before, int il, int64_t row, int64_t n, bool async, int ev) {
+        if (!S.hcarry_on || hparams.dsv4_compress_ratios[il] == 0) {
+            return;
+        }
+        const int32_t tsrc = hparams.dsv41_topk_src[il];
+        const int32_t csrc = hparams.dsv41_cand_src;
+        const bool topk_rd = tsrc >= 0 && tsrc != il;
+        const bool topk_wr = tsrc == il;
+        const bool cand_rd = tsrc == il && csrc >= 0 && csrc < il;
+        const bool cand_wr = csrc == il;
+        auto cp = [&](void * dev, char * host, size_t bytes) {
+            if (async) {
+                pipe_copy_buf(S.dsv4_carry.get(), before, dev, host, bytes, -1);
+            } else {
+                hs_copy_buf(before, S.dsv4_carry.get(), dev, host, bytes);
+            }
+        };
+        if (before ? topk_rd : topk_wr) {
+            cp(carry_base + S.dsv4_topk_off, hcarry_base + (size_t) row*topk_row_b, (size_t) n*topk_row_b);
+        }
+        if (before ? cand_rd : cand_wr) {
+            cp(carry_base + S.dsv4_cand_off, hcarry_base + S.hcarry_cand_off + (size_t) row*cand_row_b, (size_t) n*cand_row_b);
+        }
+        if (async && before && ev >= 0) {
+            ggml_backend_event_record(S.pipe_ev[ev].get(), S.copy_be.get());
+        }
+        if (async && !before) {
+            ggml_backend_event_record(S.pipe_ev_cout.get(), S.copy_be2.get());
+        }
     };
 
     // is layer il computed from the model's own (already device-resident) experts?
@@ -1793,9 +2060,66 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         ring_guard.bs = S.bank.get();
     }
 
+    // T-DV-08f: the Engram rows (a 105 GB lazily read table, 24 random rows per token in each Engram layer) are prefetched by a background thread, in the order the layers read them, instead of
+    // inside the piece's input, where the prefetch held the GPU idle for ~350 ms per 2,048-token chunk (9 s of a 25k-token pass). LLAMA_LM_ENGRAM_PF: 0 = no prefetch, 1 = inline (the stock
+    // input's own), 2 = background thread (default); a piece of an Engram layer waits until its chunk's rows were issued
+    static const int engram_pf_mode = getenv("LLAMA_LM_ENGRAM_PF") != nullptr ? atoi(getenv("LLAMA_LM_ENGRAM_PF")) : 2;
+    const llama_model_deepseek41 * m41 = (model.arch == LLM_ARCH_DEEPSEEK41 && hparams.ple_n_heads > 0 && model.per_layer_tok_embd != nullptr && model.can_prefetch.count(model.per_layer_tok_embd) != 0)
+        ? static_cast<const llama_model_deepseek41 *>(&model) : nullptr;
+    struct engram_pf_t {
+        std::thread       th;
+        std::atomic<int>  done{0};
+        std::atomic<bool> stop{false};
+        bool              on = false;
+        int               ca = 0;
+        int               cb = 0;
+        void join() {
+            stop = true;
+            if (th.joinable()) {
+                th.join();
+            }
+            on = false;
+        }
+        ~engram_pf_t() { join(); }
+    } epf;
+    double t_epfwait = 0.0;
+    double t_pc_first = 0.0, t_pc_rest = 0.0;     // compute of each layer's first piece (a slot copy that is still running waits inside it) and of the others
+    int64_t n_pc_first = 0, n_pc_rest = 0;
+    double t_embed_first = -1.0;
+
+    // T-DV-08h: the token-embedding rows of the batch (a mapped host tensor) are faulted in BEFORE the bank reader starts its sweep: behind its 64 MiB reads every page fault of the first
+    // embed piece waited ~4 ms (the piece took 4.9 s for 2,465 tokens). One prefetch of the unique rows, then one touch per page. LLAMA_LM_EMBED_WARM=0 skips it.
+    double t_embwarm = -1.0;
+    {
+        static const bool embed_warm = getenv("LLAMA_LM_EMBED_WARM") == nullptr || atoi(getenv("LLAMA_LM_EMBED_WARM")) != 0;
+        const ggml_tensor * te = model.tok_embd;
+        if (embed_warm && S.bank && B.token != nullptr && te != nullptr && te->buffer != nullptr && te->data != nullptr && ggml_backend_buffer_is_host(te->buffer) && ggml_is_matrix(te)) {
+            const int64_t t_w0 = ggml_time_us();
+            std::vector<int32_t> rows(B.token, B.token + B.n_tokens);
+            std::sort(rows.begin(), rows.end());
+            rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+            rows.erase(std::remove_if(rows.begin(), rows.end(), [&](int32_t r) { return r < 0 || r >= te->ne[1]; }), rows.end());
+            llama_prefetch_rows(te, rows.data(), rows.size());
+            const size_t rb = ggml_row_size(te->type, te->ne[0]);
+            uint8_t acc = 0;
+            for (const int32_t r : rows) {
+                const volatile uint8_t * p = (const volatile uint8_t *) te->data + (size_t) r*te->nb[1];
+                for (size_t off = 0; off < rb; off += 4096) {
+                    acc ^= p[off];
+                }
+                acc ^= p[rb - 1];
+            }
+            static volatile uint8_t sink;
+            sink = acc;
+            t_embwarm = (double) (ggml_time_us() - t_w0);
+        }
+    }
+
     for (int seg = 0; seg < n_segs; ++seg) {
         const int c0 = seg_first[(size_t) seg];
         const int c1 = seg_first[(size_t) seg + 1];
+
+        epf.join();     // the previous segment's prefetch reads its chunks' contexts: it stops before they go
 
         // the previous segment is complete for every layer: its memory contexts go, the next chunks are applied behind it (KV cells and recurrent state continue where it left them)
         for (int c = 0; c < c0; ++c) {
@@ -2056,12 +2380,21 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                     lmi.kind     = 0;
                     lmi.act_buf  = S.slab.get();
                     lmi.act_type = S.act_type;
-                    lmi.act_out  = S.hslab_on ? dev_out : half_ptr(0, chunks[c].slab_row);
+                    const bool e_on_dev = chunk_on_dev(chunks[c].slab_row, chunks[c].n);
+                    lmi.act_out  = S.hslab_on ? (e_on_dev && (inplace || pipe) ? (void *) dev_row(chunks[c].slab_row) : dev_out) : half_ptr(0, chunks[c].slab_row);
                     double tc = 0.0;
+                    const int64_t t_ep0 = ggml_time_us();
                     if (!run_piece(lmi, chunks[c].mctx->get_ubatch(), chunks[c].mctx.get(), tc)) {
                         return fail("embedding failed", -3);
                     }
-                    if (S.hslab_on) {
+                    if (t_embed_first < 0.0) {
+                        t_embed_first = (double) (ggml_time_us() - t_ep0);
+                    }
+                    if (e_on_dev) {
+                        if (!inplace && !pipe) {
+                            d2d(dev_row(chunks[c].slab_row), dev_out, (size_t) chunks[c].n*row_bytes);
+                        }
+                    } else if (S.hslab_on) {
                         hs_copy(false, dev_out, host_row(0, chunks[c].slab_row), (size_t) chunks[c].n*row_bytes);
                     }
                 }
@@ -2157,8 +2490,9 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                     lmi.layer      = &layer_of(il);
                     lmi.act_buf    = S.slab.get();
                     lmi.act_type   = S.act_type;
-                    lmi.act_in     = S.hslab_on ? dev_in  : half_ptr(il & 1, chunks[c].slab_row);
-                    lmi.act_out    = S.hslab_on ? dev_out : half_ptr((il + 1) & 1, chunks[c].slab_row);
+                    const bool on_dev = chunk_on_dev(chunks[c].slab_row, chunks[c].n);     // T-DV-08g: read the device rows in place, write the chunk buffer, copy back
+                    lmi.act_in     = S.hslab_on ? (on_dev ? (void *) dev_row(chunks[c].slab_row) : dev_in) : half_ptr(il & 1, chunks[c].slab_row);
+                    lmi.act_out    = S.hslab_on ? (on_dev && (inplace || pipe) ? (void *) dev_row(chunks[c].slab_row) : dev_out) : half_ptr((il + 1) & 1, chunks[c].slab_row);
                     lmi.q_pos_base = (int32_t) (pl.n_old + chunks[c].t0);     // the cell index of the chunk's first row relative to the sequence's first cell (VOD-4: not the position, behind image rows)
                     lmi.n_kv_valid = lmi.q_pos_base + chunks[c].n;
                     lmi.kv_cell0   = (int32_t) pl.c0;
@@ -2172,6 +2506,20 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                         lmi.dsv4_raw_mask_bytes = chunks[c].raw_mask.size();
                         lmi.dsv4_prev           = &chunks[c].prev;
                         dsv4_fill(lmi, il, chunks[c].slab_row, il & 1);
+                        if (m41 != nullptr) {
+                            lmi.dsv4_engram_nopf = engram_pf_mode != 1;
+                            const int e = m41->engram_index(il);
+                            if (e >= 0 && epf.on && c >= epf.ca && c < epf.cb) {
+                                const int u = e*(epf.cb - epf.ca) + (c - epf.ca);
+                                if (epf.done.load(std::memory_order_acquire) <= u) {
+                                    const int64_t t_w0 = ggml_time_us();
+                                    while (epf.done.load(std::memory_order_acquire) <= u && epf.th.joinable()) {
+                                        std::this_thread::sleep_for(std::chrono::microseconds(200));
+                                    }
+                                    t_epfwait += (double) (ggml_time_us() - t_w0);
+                                }
+                            }
+                        }
                     }
                     if (lmem.swa != nullptr) {
                         // the chunk's window mask (see the apply loop): slot (c - first chunk of the segment) of the persistent buffer
@@ -2194,14 +2542,84 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                         }
                     }
                     double tc = 0.0;
-                    if (S.hslab_on) {
+                    const bool piped = pipe && !on_dev;
+                    if (piped) {
+                        void * const cur = pipe_buf(pipe_k);
+                        const int    ev  = (int) (pipe_k & 1);
+                        // the in-stream waits for the out-stream: the device carry region is refilled only after the last piece's carries went out
+                        ggml_backend_event_wait(S.copy_be.get(), S.pipe_ev_cout.get());
+                        if (pipe_pend_c != c || pipe_pend_l != il) {
+                            // not prefetched (the first piece, or the previous piece read this chunk): every earlier result is out before these rows are read
+                            ggml_backend_event_wait(S.copy_be.get(), S.pipe_ev_out[0].get());
+                            ggml_backend_event_wait(S.copy_be.get(), S.pipe_ev_out[1].get());
+                            pipe_copy(true, cur, host_row(il & 1, chunks[c].slab_row), (size_t) chunks[c].n*row_bytes, ev);
+                        }
+                        carry_io(true, il, chunks[c].slab_row, chunks[c].n, true, ev);     // in stream order: the wait on ev below covers it
+                        // recorded again after the waits above: a prefetched piece's event predates the wait for the last carries out, and this piece writes the device carry region
+                        ggml_backend_event_record(S.pipe_ev[ev].get(), S.copy_be.get());
+                        // the next host piece: the next chunk of this layer, else the first chunk of the next layer; its rows go in now unless it reads this chunk's rows
+                        int c_host0 = ca;
+                        while (c_host0 < cb && chunk_on_dev(chunks[c_host0].slab_row, chunks[c_host0].n)) {
+                            ++c_host0;
+                        }
+                        const int nc = c + 1 < cb ? c + 1 : c_host0;
+                        const int nl = c + 1 < cb ? il : il + 1;
+                        pipe_pend_c = -1;
+                        pipe_pend_l = -1;
+                        if (nl < n_layer && nc != c) {
+                            // buffer ev ^ 1 held the previous piece's result: it is out first (and, the out-stream being in order, every earlier result, so the rows read here are final)
+                            ggml_backend_event_wait(S.copy_be.get(), S.pipe_ev_out[ev ^ 1].get());
+                            pipe_copy(true, pipe_buf(pipe_k + 1), host_row(nl & 1, chunks[nc].slab_row), (size_t) chunks[nc].n*row_bytes, ev ^ 1);
+                            pipe_pend_c = nc;
+                            pipe_pend_l = nl;
+                        }
+                        const int64_t t_pw0 = ggml_time_us();
+                        ggml_backend_event_synchronize(S.pipe_ev[ev].get());
+                        t_pipewait += (double) (ggml_time_us() - t_pw0);
+                        lmi.act_in  = cur;
+                        lmi.act_out = cur;
+                    } else if (S.hslab_on && !on_dev) {
                         hs_copy(true, dev_in, host_row(il & 1, chunks[c].slab_row), (size_t) chunks[c].n*row_bytes);
+                    }
+                    // a device-row piece of a pipelined pass: no rows move, but its carries go through the copy streams too (a synchronous copy queues behind the chunk copies)
+                    const bool pcarry_dev = pipe && on_dev;
+                    if (pcarry_dev && S.hcarry_on) {
+                        ggml_backend_event_wait(S.copy_be.get(), S.pipe_ev_cout.get());
+                        carry_io(true, il, chunks[c].slab_row, chunks[c].n, true, -1);
+                        ggml_backend_event_record(S.pipe_ev_cin.get(), S.copy_be.get());
+                        const int64_t t_pw0 = ggml_time_us();
+                        ggml_backend_event_synchronize(S.pipe_ev_cin.get());
+                        t_pipewait += (double) (ggml_time_us() - t_pw0);
+                    }
+                    if (!piped && !pcarry_dev) {
+                        carry_io(true, il, chunks[c].slab_row, chunks[c].n, false, -1);
                     }
                     if (!run_piece(lmi, chunks[c].mctx->get_ubatch(), chunks[c].mctx.get(), tc)) {
                         return fail("layer failed", -3);
                     }
-                    if (S.hslab_on) {
+                    if (c == ca) {
+                        t_pc_first += tc;
+                        n_pc_first++;
+                    } else {
+                        t_pc_rest += tc;
+                        n_pc_rest++;
+                    }
+                    if (piped) {
+                        carry_io(false, il, chunks[c].slab_row, chunks[c].n, true, -1);
+                        pipe_copy(false, pipe_buf(pipe_k), host_row((il + 1) & 1, chunks[c].slab_row), (size_t) chunks[c].n*row_bytes, (int) (pipe_k & 1));
+                        pipe_k++;
+                    } else if (on_dev) {
+                        if (!inplace && !pipe) {
+                            d2d(dev_row(chunks[c].slab_row), dev_out, (size_t) chunks[c].n*row_bytes);
+                        }
+                        if (pcarry_dev && S.hcarry_on) {
+                            carry_io(false, il, chunks[c].slab_row, chunks[c].n, true, -1);
+                        }
+                    } else if (S.hslab_on) {
                         hs_copy(false, dev_out, host_row((il + 1) & 1, chunks[c].slab_row), (size_t) chunks[c].n*row_bytes);
+                    }
+                    if (!piped && !pcarry_dev) {
+                        carry_io(false, il, chunks[c].slab_row, chunks[c].n, false, -1);
                     }
                     if (snap_of_chunk[(size_t) c] >= 0 && hparams.is_recr(il)) {
                         // G42: the layer's state now is the state at the end of this chunk (the piece is synchronised)
@@ -2288,6 +2706,14 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                 }
             }
 
+            if (pipe) {
+                const int64_t t_pw0 = ggml_time_us();
+                ggml_backend_synchronize(S.copy_be2.get());
+                ggml_backend_synchronize(S.copy_be.get());
+                t_pipewait += (double) (ggml_time_us() - t_pw0);
+                pipe_pend_c = -1;
+                pipe_pend_l = -1;
+            }
             return 0;
         };
         {
@@ -2296,6 +2722,32 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             const int cb = (role == 1 && !ilv_run) ? std::min(kc, c1) : c1;
             if (role == 1) {
                 link->lead_rc = static_cast<const llama_memory_hybrid_context *>(chunks[(size_t) kc - 1].mctx.get())->get_recr();
+            }
+            if (m41 != nullptr && engram_pf_mode == 2 && cb > ca) {
+                epf.join();
+                epf.done = 0;
+                epf.stop = false;
+                epf.ca   = ca;
+                epf.cb   = cb;
+                epf.on   = true;
+                epf.th   = std::thread([&epf, &chunks, m41, n_layer, ca, cb]() {
+                    std::vector<int32_t> ids;
+                    int u = 0;
+                    for (int il = 0; il < n_layer; ++il) {
+                        const int e = m41->engram_index(il);
+                        if (e < 0) {
+                            continue;
+                        }
+                        for (int c = ca; c < cb; ++c, ++u) {
+                            if (epf.stop.load()) {
+                                return;
+                            }
+                            m41->engram_hash(e, chunks[(size_t) c].mctx->get_ubatch(), chunks[(size_t) c].prev, ids);
+                            llama_prefetch_rows(m41->per_layer_tok_embd, ids.data(), ids.size());
+                            epf.done.store(u + 1, std::memory_order_release);
+                        }
+                    }
+                });
             }
             const int rc_sw = sweep(ca, cb);
             if (rc_sw != 0) {
@@ -2331,8 +2783,9 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             lmi.kind     = 2;
             lmi.act_buf  = S.slab.get();
             lmi.act_type = S.act_type;
-            lmi.act_in   = S.hslab_on ? dev_in : half_ptr(n_layer & 1, lc.slab_row + lc.n - 1);
-            if (S.hslab_on) {
+            const bool last_on_dev = chunk_on_dev(lc.slab_row, lc.n);
+            lmi.act_in   = S.hslab_on ? (last_on_dev ? (void *) dev_row(lc.slab_row + lc.n - 1) : dev_in) : half_ptr(n_layer & 1, lc.slab_row + lc.n - 1);
+            if (S.hslab_on && !last_on_dev) {
                 hs_copy(true, dev_in, host_row(n_layer & 1, lc.slab_row + lc.n - 1), row_bytes);
             }
             if (lmem.dsv4 != nullptr) {
@@ -2458,8 +2911,20 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                        (long long) S.n_pass, (int) pl.n, (int) pl.p0, n_chunks, n_segs, wall_s, (double) pl.n/wall_s, t_embed/1e3, t_loadwait/1e3, t_slotwait/1e3, t_head/1e3, (long long) n_launch,
                        t_build/1e3, t_alloc/1e3, t_inputs/1e3, t_compute/1e3, (long long) n_recurrent_prep, t_hopwait/1e3, t_hopcopy/1e3, t_first/1e3);
         if (S.hslab_on) {
-            LLAMA_LOG_WARN("lm-prefill: host slab: %.1f MiB pinned (%lld rows), row copies %.0f ms\n", (double) S.hslab_half/1048576.0, (long long) S.hslab_rows, t_hslab/1e3);
+            LLAMA_LOG_WARN("lm-prefill: row store: %lld rows, %lld on the device (%.1f MiB, copies %.0f ms), from row %lld in the host slab (%.1f MiB pinned), host copies %.0f ms; pipelined %s (%lld pieces, waited %.0f ms)\n",
+                           (long long) S.hslab_rows, (long long) S.drows, (double) S.slab_extra/1048576.0, t_d2d/1e3, (long long) S.hrow0,
+                           (double) S.hslab_half/1048576.0, t_hslab/1e3, pipe ? "on" : "off", (long long) pipe_k, t_pipewait/1e3);
         }
+        for (const auto & kv : input_us) {
+            LLAMA_LOG_WARN("lm-prefill: inputs: %s %.0f ms\n", kv.first.c_str(), kv.second/1e3);
+        }
+        if (m41 != nullptr) {
+            LLAMA_LOG_WARN("lm-prefill: engram prefetch mode %d, pieces waited %.0f ms; embedding rows warmed in %.0f ms, first embed piece %.0f ms; host carries %s\n",
+                           engram_pf_mode, t_epfwait/1e3, t_embwarm/1e3, t_embed_first/1e3, S.hcarry_on ? "on" : "off");
+        }
+        LLAMA_LOG_WARN("lm-prefill: layer pieces: first of each layer %.0f ms over %lld (%.1f ms each), the others %.0f ms over %lld (%.1f ms each)\n",
+                       t_pc_first/1e3, (long long) n_pc_first, n_pc_first > 0 ? t_pc_first/1e3/(double) n_pc_first : 0.0,
+                       t_pc_rest/1e3, (long long) n_pc_rest, n_pc_rest > 0 ? t_pc_rest/1e3/(double) n_pc_rest : 0.0);
         if (S.bank) {
             const double rd_s = (double) S.bank->read_us.load()/1e6;
             if (!S.bank->ring.empty()) {
@@ -2895,6 +3360,27 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
     if (dsv41_full) {
         ls.adapter_override = llama_ls_deepseek41_full_adapter();
     }
+    // T-DV-08j: init allocates the whole slot window once to bind the bundles (the pass allocates it again per pass and it is released below); with the context's compute buffer still
+    // held (~2.9 GB at -ub 2048 and a 26k context) that moment was the run's device-memory peak: 7,679 MiB for ~1.2 s at start-up in the crowded runs, against 6,507 MiB for the pass itself.
+    // V4.1 drops the context's scheduler around init and reserves it again once the window is gone (on every way out). LLAMA_LM_FREE_CTX_SCHED=0 keeps it.
+    struct sched_back_t {
+        llama_context * ctx     = nullptr;
+        bool            dropped = false;
+        void restore() {
+            if (dropped) {
+                dropped = false;
+                ctx->lm_sched_restore();
+            }
+        }
+        ~sched_back_t() { restore(); }
+    } sched_back { this, false };
+    {
+        static const bool free_ctx_sched_init = getenv("LLAMA_LM_FREE_CTX_SCHED") == nullptr || atoi(getenv("LLAMA_LM_FREE_CTX_SCHED")) != 0;
+        if (dsv41 && free_ctx_sched_init && sched) {
+            sched.reset();
+            sched_back.dropped = true;
+        }
+    }
     if (!ls.init(model, p.n_slots, p.device, nullptr, 64, 256, LLAMA_PP_SCHEDULE_BATCH_MAJOR, 0, bank_reader_on && bank_ring == 0, 10, false, false, S->act_type, 1, !dsv41, model.no_hybrid)) {   // H94: the follower registers a layer's host bank only while it is staged (the leader's hybrid engine holds the pin of the whole file: the driver counts a second pin of the same pages)
         err = "layer streaming init failed: " + ls.error_msg;
         return false;
@@ -2989,6 +3475,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
     }
     // the window is held only while a pass runs
     ls.lm_release_slots();
+    sched_back.restore();       // T-DV-08j: the context's scheduler comes back once the window is gone
 
     LLAMA_LOG_INFO("%s: lm-prefill: %s: %zu streamed layers, %zu with their %s on the device, %d slots, chunks of %d tokens, segments of %d tokens, %s slab, from batches of %d tokens (%.1f MiB page-locked here, %.0f ms)\n",
                    __func__, dense ? "dense" : (flint ? "Flint MoE" : (dsv41 ? (dsv41_full ? "DeepSeek V4.1 (whole layers streamed)" : "DeepSeek V4.1") : "MoE")), streamed_list.size(), native_list.size(), dense ? "weights" : "experts", p.n_slots, p.ubatch, p.segment, p.act_bf16 ? "bf16" : "f32", p.min_tokens, (double) reg_bytes/1048576.0, reg_us/1e3);

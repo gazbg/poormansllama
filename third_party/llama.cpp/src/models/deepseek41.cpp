@@ -293,6 +293,7 @@ public:
     ggml_tensor * cand_pin = nullptr;
     bool cand_csa = false;
     const std::vector<llama_token> * lm_prev = nullptr;   // layer-major pass: the token history captured when the chunk was applied
+    bool skip_prefetch = false;                            // layer-major pass: the rows were prefetched by the pass (T-DV-08f)
 
     const llama_model_deepseek41 & model;
     const llama_kv_cache_dsv4_context * mctx;
@@ -319,7 +320,7 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
             model.engram_hash(engram_e.empty() ? (int) e : engram_e[e], *ubatch, prev, ids[e]);
             all.insert(all.end(), ids[e].begin(), ids[e].end());
         }
-        if (model.can_prefetch.count(model.per_layer_tok_embd)) {
+        if (!skip_prefetch && model.can_prefetch.count(model.per_layer_tok_embd)) {
             llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
         }
         for (size_t e = 0; e < engram_ids.size(); ++e) {
@@ -1060,7 +1061,8 @@ void llama_model_deepseek41::graph::build_lm_graph(const llama_model_deepseek41 
     GGML_ASSERT(!(rd == il && kv_src >= 0 && kv_src != il) && "the V4.1 layer-major pass needs one device (a compressed-KV mirror reads the source's rows of the same graph)");
 
     auto inp41 = std::make_unique<llm_graph_input_dsv41>(model, inp_dsv4->mctx);
-    inp41->lm_prev = lm->dsv4_prev;
+    inp41->lm_prev       = lm->dsv4_prev;
+    inp41->skip_prefetch = lm->dsv4_engram_nopf;
 
     // Engram rows of this layer (layers with an Engram module only)
     ggml_tensor * engram_rows = nullptr;

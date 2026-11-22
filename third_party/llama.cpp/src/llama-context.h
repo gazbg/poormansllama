@@ -375,6 +375,7 @@ public:
     bool lm_stage_first();                                           // G42: copy the banks of the first streamed layers into the slot window
     bool lm_decode_begin(const llama_batch & b, llama_lm_plan & plan);   // G42: what decode() does about the pass: plan, acquire (true: the resources are held for this decode), or give an armed pass back
     void lm_release_if_live();                                       // G42: the destructor's release of an armed pass
+    void lm_sched_restore();                                         // T-DV-08j: recreate and reserve the context's scheduler after the pass dropped it
     bool lm_prearm(llama_seq_id seq, int64_t n_tokens);              // G42: see llama_lm_prefill_arm
     void lm_disarm();
     void lm_snap_request(const int32_t * cuts, int32_t n_cuts);
