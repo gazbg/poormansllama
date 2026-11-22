@@ -83,11 +83,13 @@ struct llama_lm_bank_src {
     // to the slot and releases it once the copy completed. The disk then never waits for a slot to free or for a copy to finish.
     struct ring_slot {
         ggml_backend_buffer_ptr   buf;
-        size_t                    cap   = 0;
-        int                       layer = -1;
-        int                       state = 0;      // 0 free, 1 being read, 2 ready, 3 taken (its copy is in flight)
+        size_t                    cap    = 0;
+        int                       layer  = -1;
+        int                       state  = 0;      // 0 free, 1 being read, 2 ready, 3 taken (its copy is in flight)
+        bool                      sticky = false;  // T-DV-13a: a cache buffer: it keeps its layer across sweeps (released back to ready, never reset), and later sweeps skip that layer's read
         std::vector<const char *> srcs;
     };
+    std::atomic<int64_t>                      n_cached{0};    // T-DV-13a: banks a sweep took from the cache instead of the disk
     std::vector<ring_slot>                    ring;
     std::mutex                                rm;
     std::condition_variable                   rcv;
@@ -99,7 +101,7 @@ struct llama_lm_bank_src {
     const std::vector<llama_ls_package> *     pkgs     = nullptr;
     std::thread                               th;
 
-    bool start_ring(int n_ring, size_t cap, const std::vector<llama_ls_package> * pk, std::string & err);
+    bool start_ring(int n_ring, size_t cap, const std::vector<llama_ls_package> * pk, std::string & err, int n_sticky = 0);
     void reader_loop();
     void begin_sweep(const std::vector<int> & layers);
     void end_sweep();
@@ -213,7 +215,7 @@ static bool lm_bank_read(llama_lm_bank_src & bs, int il, const llama_ls_package 
     return true;
 }
 
-bool llama_lm_bank_src::start_ring(int n_ring, size_t cap, const std::vector<llama_ls_package> * pk, std::string & err) {
+bool llama_lm_bank_src::start_ring(int n_ring, size_t cap, const std::vector<llama_ls_package> * pk, std::string & err, int n_sticky) {
     pkgs = pk;
     ring.resize((size_t) n_ring);
     for (auto & r : ring) {
@@ -224,6 +226,18 @@ bool llama_lm_bank_src::start_ring(int n_ring, size_t cap, const std::vector<lla
             return false;
         }
         r.cap = cap;
+    }
+    // T-DV-13a: the cache buffers (pinned like the ring); one that cannot be allocated ends the cache there (the pass works without it)
+    for (int k = 0; k < n_sticky; ++k) {
+        ring_slot r;
+        r.buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), cap));
+        if (!r.buf || ggml_backend_buffer_get_type(r.buf.get()) != ggml_backend_cuda_host_buffer_type()) {
+            LLAMA_LOG_WARN("%s: lm-prefill: bank cache: %d of %d buffers of %zu MiB could be page-locked\n", __func__, k, n_sticky, cap >> 20);
+            break;
+        }
+        r.cap    = cap;
+        r.sticky = true;
+        ring.push_back(std::move(r));
     }
     th = std::thread([this] { reader_loop(); });
     return true;
@@ -243,16 +257,37 @@ void llama_lm_bank_src::reader_loop() {
     std::deque<job> q;
     // measured 2026-11-22: two in flight (ring 3) 48.2 s against 48.0 s with one (ring 2) on pp2k: the device is at its ceiling inside the pass, so the default is one
     static const size_t max_inflight = getenv("LLAMA_LM_BANK_INFLIGHT") != nullptr ? (size_t) std::max(1, atoi(getenv("LLAMA_LM_BANK_INFLIGHT"))) : 1;
-    auto can_claim = [&]() {
-        if (!sweep_on || next >= order.size() || !ring_err.empty()) {
-            return false;
-        }
+    auto cached = [&](int il) {
         for (const auto & r : ring) {
-            if (r.state == 0) {
+            if (r.sticky && r.layer == il && (r.state == 2 || r.state == 3)) {
                 return true;
             }
         }
         return false;
+    };
+    // the buffer layer il is read into: a free cache buffer first (the first layers of a sweep: needed first, and the next sweep's reads start right behind them), else a free ring buffer
+    auto pick = [&]() -> int {
+        for (size_t k = 0; k < ring.size(); ++k) {
+            if (ring[k].sticky && ring[k].state == 0 && ring[k].layer < 0) {
+                return (int) k;
+            }
+        }
+        for (size_t k = 0; k < ring.size(); ++k) {
+            if (!ring[k].sticky && ring[k].state == 0) {
+                return (int) k;
+            }
+        }
+        return -1;
+    };
+    auto can_claim = [&]() {
+        if (!sweep_on || !ring_err.empty()) {
+            return false;
+        }
+        while (next < order.size() && cached(order[next])) {
+            next++;
+            n_cached.fetch_add(1);
+        }
+        return next < order.size() && pick() >= 0;
     };
     for (;;) {
         // 1. claim free buffers and submit their packages, while fewer than max_inflight are in flight
@@ -276,12 +311,7 @@ void llama_lm_bank_src::reader_loop() {
                 if (q.size() >= max_inflight || !can_claim()) {
                     break;
                 }
-                for (size_t k = 0; k < ring.size(); ++k) {
-                    if (ring[k].state == 0) {
-                        j = (int) k;
-                        break;
-                    }
-                }
+                j  = pick();
                 il = order[next++];
                 ring[(size_t) j].state = 1;
                 ring[(size_t) j].layer = il;
@@ -351,7 +381,7 @@ void llama_lm_bank_src::begin_sweep(const std::vector<int> & layers) {
         return true;
     });
     for (auto & r : ring) {
-        if (r.state != 3) {     // a taken buffer is released by its copy; a ready one the previous sweep never used is dropped
+        if (r.state != 3 && !(r.sticky && r.state == 2)) {     // a taken buffer is released by its copy; a ready one the previous sweep never used is dropped (a cache buffer keeps it)
             r.state = 0;
             r.layer = -1;
         }
@@ -377,7 +407,7 @@ void llama_lm_bank_src::end_sweep() {
         return true;
     });
     for (auto & r : ring) {
-        if (r.state != 3) {
+        if (r.state != 3 && !(r.sticky && r.state == 2)) {
             r.state = 0;
             r.layer = -1;
         }
@@ -420,8 +450,12 @@ void llama_lm_bank_src::release(int il) {
         std::lock_guard<std::mutex> lk(rm);
         for (auto & r : ring) {
             if (r.layer == il && r.state == 3) {
-                r.state = 0;
-                r.layer = -1;
+                if (r.sticky) {
+                    r.state = 2;        // T-DV-13a: the cache keeps it for the next sweep
+                } else {
+                    r.state = 0;
+                    r.layer = -1;
+                }
                 break;
             }
         }
@@ -856,7 +890,9 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         static const bool free_ctx_sched = getenv("LLAMA_LM_FREE_CTX_SCHED") == nullptr || atoi(getenv("LLAMA_LM_FREE_CTX_SCHED")) != 0;
         if (free_ctx_sched && model.arch == LLM_ARCH_DEEPSEEK41 && !S.ctx_sched_freed && sched) {
             sched.reset();
-            S.ctx_sched_freed = true;
+            S.ctx_sched_freed  = true;
+            sched_need_reserve = false;     // review 2026-11-22: decode() reserves after this call; a pending reservation (sampler or embeddings change, a failed restore) would ask for
+                                            // the whole compute buffer while the pass holds the memory. lm_release (or a decline) reserves again with the current parameters
         }
     }
     // a batch declined from here on takes the ORDINARY path, which needs the context's scheduler back (the paths that call lm_release get it back there; found by review 2026-11-22)
@@ -962,10 +998,12 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
             S.hcarry_cand_off = hb_cand;
         }
         S.hcarry_on = hcarry;
-        // T-DV-08: depth-aware. The masks and the indexer scores of a chunk are n_comp wide, so the buffer grows with the position of the batch's last token: measured 1,292 MiB
-        // at depth 2,465 and 1,667 MiB at depth 19,303 (chunk 2,048) = 1,237 + 0.0223 MiB per token of depth for a 2,048-token chunk, scaled by the widest chunk, + 96 MiB margin.
-        // A measurement of this context (var_meas at var_depth) is scaled by the same model and wins when it is larger.
-        const auto dsv4_model = [&](double depth, double w) { return (1237.0 + 0.0223*depth)*w/2048.0; };
+        // T-DV-08: depth-aware. The masks and the indexer scores of a chunk are n_comp wide, so the buffer grows with the position of the batch's last token. Recalibrated 2026-11-22 on
+        // the compute-only footprint (the carries are counted apart) of the current pass (device masks, freed context scheduler): chunk 2,048: 1,330 MiB at depth 25,290 and 1,732 at
+        // 51,311; chunk 4,096: 2,542 and 3,840 (the old 1,237 + 0.0223 / token model was ~1 GB high at chunk 4,096 and kept half of a 50k batch's rows off the device). Model
+        // (939 + 0.0175 MiB / token) x chunk / 2,048, never below 1,300 MiB per 2,048-token chunk (2,465 tokens measured 1,268), + 96 MiB margin. A measurement of this context
+        // (var_meas at var_depth, compute only) is scaled by the same model and wins when it is larger.
+        const auto dsv4_model = [&](double depth, double w) { return std::max(939.0 + 0.0175*depth, 1300.0)*w/2048.0; };
         const double depth = (double) std::max<int64_t>(S.plan_depth, n_tokens);
         int64_t est = (int64_t) ((dsv4_model(depth, (double) wmax) + 96.0)*1048576.0);
         if (S.var_meas > 0 && S.var_w > 0 && S.var_depth > 0) {
@@ -978,15 +1016,11 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
 
     auto * const vram_hook = lm_follower ? nullptr : llama_lm_vram_hook;     // H94: the follower's GPU has no hybrid expert cache
     static const int64_t dev_rows_env = getenv("LLAMA_LM_DEV_ROWS") != nullptr ? (int64_t) atoll(getenv("LLAMA_LM_DEV_ROWS")) : -1;
-    if (vram_hook != nullptr) {
-        // T-DV-08g with the hybrid expert cache: the row store's device rows (and their 1 GiB margin) are asked for too, the cache regrows at the first decode; refused, the pass asks for
-        // its own need only and the rows go to the host
-        const int64_t rows_want = (hslab && dev_rows_env != 0) ? (int64_t) row_b*(dev_rows_env > 0 ? std::min<int64_t>(hs_rows, dev_rows_env) : hs_rows) + (int64_t) 1024*1048576 : 0;
-        const bool got = (rows_want > 0 && vram_hook(this, need + rows_want, 1)) || vram_hook(this, need, 1);
-        if (!got) {
-            LLAMA_LOG_WARN("%s: lm-prefill: could not make %.0f MiB of device memory available; this batch takes the ordinary path\n", __func__, (double) need/1048576.0);
-            return false;
-        }
+    if (vram_hook != nullptr && !vram_hook(this, need, 1)) {
+        // review 2026-11-22: device rows through the hybrid hook (ask for need + rows, fall back to need) sized the rows from all free memory after a refusal (inside the server's keep-free
+        // margin) and cost a shrink, a regrow and a second shrink per pass; with the hook the rows stay on the host until that path can be validated
+        LLAMA_LOG_WARN("%s: lm-prefill: could not make %.0f MiB of device memory available; this batch takes the ordinary path\n", __func__, (double) need/1048576.0);
+        return false;
     }
     if (vram_hook == nullptr) {
         // no expert cache to shrink (dense models, MoE without the hybrid engine): the room has to exist already. A pass that runs out of device memory half way has changed the cache, and the
@@ -1022,7 +1056,7 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
     // device, behind the two chunk buffers of the slab, and a piece reads them in place and copies its result back device to device; only the rest goes through the pinned host slab (a 25k-token
     // pass spent 12.7 s of 69 s in those host copies). LLAMA_LM_DEV_ROWS: -1 = as many as fit (default), 0 = none (all rows on the host), N = at most N rows
     int64_t drows = 0;
-    if (hslab) {
+    if (hslab && vram_hook == nullptr) {
         static const int64_t keep_free_d  = getenv("LLAMA_LM_KEEP_FREE_MIB") != nullptr ? (int64_t) atoll(getenv("LLAMA_LM_KEEP_FREE_MIB"))*1048576 : 0;
         if (dev_rows_env != 0) {
             // the slot window is allocated already (lm_alloc_slots above); the slab's chunk buffers, the masks, the carries and the compute buffer are still to come
@@ -1041,6 +1075,8 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
                 const size_t full     = 2*dsv4_pre_half + GGML_PAD(topk_row*(size_t) seg_tokens, (size_t) 256) + GGML_PAD(cand_row*(size_t) seg_tokens, (size_t) 256);
                 if ((int64_t) (full - dsv4_carry_bytes) <= avail - (int64_t) drows*(int64_t) row_b) {
                     S.hcarry_on      = false;
+                    S.hcarry.reset();           // not held while unused (reallocated by a pass that needs it)
+                    S.hcarry_bytes   = 0;
                     dsv4_topk_off    = 2*dsv4_pre_half;
                     dsv4_cand_off    = dsv4_topk_off + GGML_PAD(topk_row*(size_t) seg_tokens, (size_t) 256);
                     dsv4_carry_bytes = full;
@@ -1067,8 +1103,10 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         S.hrow0 = hrow0;
     }
     {
-        // T-DV-08k: LLAMA_LM_HS_ASYNC=0 keeps the synchronous host copies
-        static const bool hs_async_env = getenv("LLAMA_LM_HS_ASYNC") == nullptr || atoi(getenv("LLAMA_LM_HS_ASYNC")) != 0;
+        // T-DV-08k: opt-in (LLAMA_LM_HS_ASYNC=1). Measured 2026-11-22: crowded 24k 67.1 s against 67.9 s synchronous (the single slot's package copy is the bound there), two slots with
+        // host rows 61.1 s against 61.8 s: the hidden row copies (13.2 s) come back as slower pieces (+12 ms each: the pieces' own small input uploads queue behind the 160 MB prefetch on
+        // the copy engine, the G23 effect). It pays only once the prefetch is paced in small pieces and where host-row copies are a large share of the pass.
+        static const bool hs_async_env = getenv("LLAMA_LM_HS_ASYNC") != nullptr && atoi(getenv("LLAMA_LM_HS_ASYNC")) != 0;
         S.hs_pipe = hslab && drows < hs_rows && n_halves == 2 && hs_async_env;     // device rows (a split store) run in place and leave the chunk buffers to the host pieces
         if (S.hs_pipe && !S.copy_be) {
             S.copy_be.reset(ggml_backend_cuda_init(P.device));
@@ -1163,7 +1201,9 @@ void llama_context::lm_release() {
 
     // G40: what this pass really took on the device besides the slot window and the slab (the next pass asks for it)
     if (S.live && S.free_pre > 0) {
-        const int64_t var = S.free_pre - lm_dev_free(lm_follower ? S.p.device : -1) - S.slot_total - (int64_t) S.slab_halves*(int64_t) S.slab_half - (int64_t) S.slab_extra - (int64_t) S.swa_alloc_bytes;
+        // the V4.1 carries are part of the footprint here but are asked for apart (need), so they are taken out of the measurement (review 2026-11-22: counted twice before)
+        const int64_t var = S.free_pre - lm_dev_free(lm_follower ? S.p.device : -1) - S.slot_total - (int64_t) S.slab_halves*(int64_t) S.slab_half - (int64_t) S.slab_extra - (int64_t) S.swa_alloc_bytes
+                          - (int64_t) S.dsv4_carry_bytes;
         // a pass of a few tokens (the 4-token tail behind a checkpoint) measures only the fixed cost; scaled by the width ratio it asked for 2 GB and starved the next pass (found 2026-10-20)
         if (var > 0 && S.cur_w >= 256) {
             S.var_meas  = var;
@@ -2085,6 +2125,9 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     double t_epfwait = 0.0;
     double t_pc_first = 0.0, t_pc_rest = 0.0;     // compute of each layer's first piece (a slot copy that is still running waits inside it) and of the others
     int64_t n_pc_first = 0, n_pc_rest = 0;
+    // LLAMA_LM_LAYER_TRACE=1: per layer the load wait, the slot wait, the first piece's compute and the other pieces' mean compute (ms), printed with the pass line
+    static const bool layer_trace = getenv("LLAMA_LM_LAYER_TRACE") != nullptr && atoi(getenv("LLAMA_LM_LAYER_TRACE")) != 0;
+    std::vector<std::array<double, 5>> ltr(layer_trace ? (size_t) n_layer : 0, std::array<double, 5>{ 0.0, 0.0, 0.0, 0.0, 0.0 });   // load, slot, first, rest sum, rest count
     double t_embed_first = -1.0;
 
     // T-DV-08h: the token-embedding rows of the batch (a mapped host tensor) are faulted in BEFORE the bank reader starts its sweep: behind its 64 MiB reads every page fault of the first
@@ -2423,11 +2466,17 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                         return fail(ls.error_msg.c_str(), -3);
                     }
                     t_loadwait += (double) (ggml_time_us() - t_lw0);
+                    if (layer_trace) {
+                        ltr[(size_t) il][0] += (double) (ggml_time_us() - t_lw0);
+                    }
                     double wait_us = 0.0, host_submit_us = 0.0, ready_latency_us = 0.0;
                     if (!ls.wait_slot_ready(il, wait_us, host_submit_us, ready_latency_us)) {
                         return fail(ls.error_msg.c_str(), -3);
                     }
                     t_slotwait += wait_us;
+                    if (layer_trace) {
+                        ltr[(size_t) il][1] += wait_us;
+                    }
                     {
                         // one layer ahead; with paced copies (the queue is de-duplicated and served in layer order) as many as there are free slots, so the copy stream does not wait for this thread to see a bank arrive
                         const int ahead = ls.pp_copy_piece_bytes > 0 ? std::max(1, ls.n_slots - 1) : 1;
@@ -2603,6 +2652,14 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                     } else {
                         t_pc_rest += tc;
                         n_pc_rest++;
+                    }
+                    if (layer_trace) {
+                        if (c == ca) {
+                            ltr[(size_t) il][2] += tc;
+                        } else {
+                            ltr[(size_t) il][3] += tc;
+                            ltr[(size_t) il][4] += 1.0;
+                        }
                     }
                     if (piped) {
                         carry_io(false, il, chunks[c].slab_row, chunks[c].n, true, -1);
@@ -2895,6 +2952,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         }
         LLAMA_LOG_WARN("lm-prefill: STATE p0 %d n %d bytes %zu blocks:%s\n", (int) pl.p0, (int) pl.n, blob.size(), hs.c_str());
     }
+    epf.join();     // review 2026-11-22: the Engram prefetch thread is done before anything below can touch the chunks
     const double wall_s = (double) (ggml_time_us() - t_start) / 1e6;
     S.n_pass++;
     S.n_tok   += pl.n;
@@ -2922,6 +2980,16 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             LLAMA_LOG_WARN("lm-prefill: engram prefetch mode %d, pieces waited %.0f ms; embedding rows warmed in %.0f ms, first embed piece %.0f ms; host carries %s\n",
                            engram_pf_mode, t_epfwait/1e3, t_embwarm/1e3, t_embed_first/1e3, S.hcarry_on ? "on" : "off");
         }
+        if (layer_trace) {
+            std::string tl;
+            for (int il = 0; il < (int) ltr.size(); ++il) {
+                char b[96];
+                snprintf(b, sizeof(b), " %d:%.0f/%.0f/%.0f/%.0f", il, ltr[(size_t) il][0]/1e3, ltr[(size_t) il][1]/1e3, ltr[(size_t) il][2]/1e3,
+                         ltr[(size_t) il][4] > 0 ? ltr[(size_t) il][3]/1e3/ltr[(size_t) il][4] : 0.0);
+                tl += b;
+            }
+            LLAMA_LOG_WARN("lm-prefill: layer trace (layer:load/slot-wait/first-piece/other-pieces-mean ms):%s\n", tl.c_str());
+        }
         LLAMA_LOG_WARN("lm-prefill: layer pieces: first of each layer %.0f ms over %lld (%.1f ms each), the others %.0f ms over %lld (%.1f ms each)\n",
                        t_pc_first/1e3, (long long) n_pc_first, n_pc_first > 0 ? t_pc_first/1e3/(double) n_pc_first : 0.0,
                        t_pc_rest/1e3, (long long) n_pc_rest, n_pc_rest > 0 ? t_pc_rest/1e3/(double) n_pc_rest : 0.0);
@@ -2932,6 +3000,9 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             }
             LLAMA_LOG_WARN("lm-prefill: bank reader (since enable): %lld banks, %.2f GB in %.1f s of reads (%.2f GB/s while reading)\n",
                            (long long) S.bank->n_banks.load(), (double) S.bank->bytes.load()/1e9, rd_s, rd_s > 0 ? (double) S.bank->bytes.load()/1e9/rd_s : 0.0);
+            if (S.bank->n_cached.load() > 0) {
+                LLAMA_LOG_WARN("lm-prefill: bank cache (since enable): %lld banks taken from pinned memory instead of the disk\n", (long long) S.bank->n_cached.load());
+            }
         }
     }
     return 0;
@@ -3398,7 +3469,9 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
             cap = std::max(cap, c);
         }
         std::string rerr;
-        if (!S->bank->start_ring(bank_ring, cap, &ls.pkg_cache, rerr)) {
+        // T-DV-13a: LLAMA_LM_BANK_CACHE = number of banks kept in pinned host memory across sweeps (default 0): the first layers of a sweep, read once, then copied from memory
+        const int bank_cache = getenv("LLAMA_LM_BANK_CACHE") != nullptr ? std::max(0, atoi(getenv("LLAMA_LM_BANK_CACHE"))) : 0;
+        if (!S->bank->start_ring(bank_ring, cap, &ls.pkg_cache, rerr, bank_cache)) {
             err = rerr;
             return false;
         }

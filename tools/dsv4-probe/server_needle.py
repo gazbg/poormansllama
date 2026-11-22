@@ -69,6 +69,7 @@ def main():
     ap.add_argument("--out", required=True, help="output base path (.log server log, .json request result)")
     ap.add_argument("--load-timeout", type=int, default=900)
     ap.add_argument("--request-timeout", type=int, default=3600)
+    ap.add_argument("--repeat", type=int, default=1, help="send the request N times to the same server (cache_prompt off: every request prefills in full); the result is the first, all are listed")
     a = ap.parse_args()
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -99,13 +100,18 @@ def main():
         res["load_s"] = round(time.time() - t0, 1)
         prompt = build_prompt(a.tokens, a.depth)
         body = {"prompt": prompt, "n_predict": a.n_predict, "temperature": 0, "cache_prompt": False}
-        t1 = time.time()
-        st, d = http(base + "/completion", body, timeout=a.request_timeout)
-        res["wall_s"] = round(time.time() - t1, 2)
-        t = d.get("timings", {})
-        res.update({"prompt_n": t.get("prompt_n"), "prompt_ms": t.get("prompt_ms"), "prompt_per_second": t.get("prompt_per_second"),
-                    "predicted_n": t.get("predicted_n"), "predicted_per_second": t.get("predicted_per_second"), "content": d.get("content", "")})
-        res["needle"] = "7391" in res["content"]
+        res["requests"] = []
+        for k in range(max(1, a.repeat)):
+            t1 = time.time()
+            st, d = http(base + "/completion", body, timeout=a.request_timeout)
+            t = d.get("timings", {})
+            r = {"wall_s": round(time.time() - t1, 2), "prompt_n": t.get("prompt_n"), "prompt_ms": t.get("prompt_ms"), "prompt_per_second": t.get("prompt_per_second"),
+                 "predicted_n": t.get("predicted_n"), "predicted_per_second": t.get("predicted_per_second"), "content": d.get("content", "")}
+            res["requests"].append(r)
+            if k > 0:
+                print(f"needle {a.tokens} request {k + 1}: prefill {r['prompt_ms'] / 1000:.1f} s ({r['prompt_per_second']:.1f} tok/s) | answer {r['content'].strip()[:40].encode('ascii', 'replace').decode()!r}")
+        res.update(res["requests"][0])
+        res["needle"] = all("7391" in r["content"] for r in res["requests"])
         rc = 0 if res["needle"] else 1
     except Exception as e:
         res["error"] = str(e)

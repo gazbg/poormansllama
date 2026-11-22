@@ -2101,6 +2101,11 @@ private:
                 }
                 // a pass sweeps every expert bank once per decode call (132 GB for the UD-IQ1_M file), and the server hands a prompt over in calls of at most n_batch tokens: a 51k-token
                 // prompt at -b 32768 took two sweeps (62.6 + 51.1 s, the second 20 s waiting for the disk) where one would do (measured 2026-11-22)
+                if (is_dsv41 && params_base.n_ctx_checkpoints > 0) {
+                    // D-DV-24: the prompt's tail batch behind a checkpoint runs on the ordinary path (or a second pass), i.e. a second sweep of the banks per request (measured 86.7 s against
+                    // 57.2 s at 4k with the tail on the CPU); append-only conversations keep their prefix without checkpoints, a rollback re-prefills
+                    SRV_WRN("--lm-prefill: DeepSeek V4.1 with context checkpoints (%d) costs a second sweep of the expert banks per prompt; --ctx-checkpoints 0 is recommended\n", params_base.n_ctx_checkpoints);
+                }
                 if (is_dsv41 && llama_n_batch(ctx_tgt) < llama_n_ctx(ctx_tgt)) {
                     SRV_WRN("--lm-prefill: DeepSeek V4.1 reads all expert banks once per batch of a prompt; with -b %u a prompt longer than %u tokens takes several sweeps of the disk: use -b %u (the context size) or more\n",
                             llama_n_batch(ctx_tgt), llama_n_batch(ctx_tgt), llama_n_ctx(ctx_tgt));
