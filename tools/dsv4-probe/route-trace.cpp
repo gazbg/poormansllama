@@ -498,6 +498,8 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "decode failed\n");
                 break;
             }
+            // the step's whole time: a hybrid decode returns once the graph is queued (the GPU then waits on the host leg), so without this the step measured only the launch
+            llama_synchronize(ctx);
             step_ms.push_back(ms_since(t0));
             if ((i + 1) % 16 == 0) {
                 double s = 0;
