@@ -72,6 +72,45 @@ struct llama_lm_bank_src {
     std::atomic<uint64_t>                                     bytes{0};
     std::atomic<int64_t>                                      read_us{0};
     std::atomic<int64_t>                                      n_banks{0};
+    std::atomic<int64_t>                                      take_wait_us{0};   // T-DV-07b: time the feed waited for a bank still being read (the disk bound, measured)
+
+    // T-DV-07b read-ahead ring: a reader thread reads the packages of a sweep in layer order into R pinned buffers, ahead of the slots; the slot feed takes a buffer, copies it
+    // to the slot and releases it once the copy completed. The disk then never waits for a slot to free or for a copy to finish.
+    struct ring_slot {
+        ggml_backend_buffer_ptr   buf;
+        size_t                    cap   = 0;
+        int                       layer = -1;
+        int                       state = 0;      // 0 free, 1 being read, 2 ready, 3 taken (its copy is in flight)
+        std::vector<const char *> srcs;
+    };
+    std::vector<ring_slot>                    ring;
+    std::mutex                                rm;
+    std::condition_variable                   rcv;
+    std::vector<int>                          order;          // the sweep's layers, ascending
+    size_t                                    next     = 0;   // index into order of the next layer to read
+    bool                                      sweep_on = false;
+    bool                                      stop     = false;
+    std::string                               ring_err;
+    const std::vector<llama_ls_package> *     pkgs     = nullptr;
+    std::thread                               th;
+
+    bool start_ring(int n_ring, size_t cap, const std::vector<llama_ls_package> * pk, std::string & err);
+    void reader_loop();
+    void begin_sweep(const std::vector<int> & layers);
+    void end_sweep();
+    bool take(int il, std::vector<const char *> & out, std::string & err);
+    void release(int il);
+
+    ~llama_lm_bank_src() {
+        {
+            std::lock_guard<std::mutex> lk(rm);
+            stop = true;
+        }
+        rcv.notify_all();
+        if (th.joinable()) {
+            th.join();
+        }
+    }
 };
 
 void llama_lm_state_deleter::operator()(llama_lm_state * s) const {
@@ -158,6 +197,160 @@ static bool lm_bank_read(llama_lm_bank_src & bs, int il, const llama_ls_package 
     bs.read_us.fetch_add(ggml_time_us() - t0);
     bs.n_banks.fetch_add(1);
     return true;
+}
+
+bool llama_lm_bank_src::start_ring(int n_ring, size_t cap, const std::vector<llama_ls_package> * pk, std::string & err) {
+    pkgs = pk;
+    ring.resize((size_t) n_ring);
+    for (auto & r : ring) {
+        r.buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), cap));
+        if (!r.buf) {
+            err = "the bank read-ahead ring (" + std::to_string(n_ring) + " x " + std::to_string(cap >> 20) + " MiB pinned) could not be allocated";
+            ring.clear();
+            return false;
+        }
+        r.cap = cap;
+    }
+    th = std::thread([this] { reader_loop(); });
+    return true;
+}
+
+void llama_lm_bank_src::reader_loop() {
+    for (;;) {
+        int j = -1, il = -1;
+        {
+            std::unique_lock<std::mutex> lk(rm);
+            rcv.wait(lk, [&] {
+                if (stop) {
+                    return true;
+                }
+                if (!sweep_on || next >= order.size() || !ring_err.empty()) {
+                    return false;
+                }
+                for (const auto & r : ring) {
+                    if (r.state == 0) {
+                        return true;
+                    }
+                }
+                return false;
+            });
+            if (stop) {
+                return;
+            }
+            for (size_t k = 0; k < ring.size(); ++k) {
+                if (ring[k].state == 0) {
+                    j = (int) k;
+                    break;
+                }
+            }
+            il = order[next++];
+            ring[(size_t) j].state = 1;
+            ring[(size_t) j].layer = il;
+        }
+        std::vector<const char *> srcs;
+        std::string err;
+        const bool ok = lm_bank_read(*this, il, (*pkgs)[(size_t) il], (char *) ggml_backend_buffer_get_base(ring[(size_t) j].buf.get()), ring[(size_t) j].cap, srcs, err);
+        {
+            std::lock_guard<std::mutex> lk(rm);
+            if (ok) {
+                ring[(size_t) j].srcs  = std::move(srcs);
+                ring[(size_t) j].state = 2;
+            } else {
+                ring_err = err.empty() ? std::string("bank read failed") : err;
+                ring[(size_t) j].state = 0;
+                ring[(size_t) j].layer = -1;
+            }
+        }
+        rcv.notify_all();
+    }
+}
+
+void llama_lm_bank_src::begin_sweep(const std::vector<int> & layers) {
+    std::unique_lock<std::mutex> lk(rm);
+    rcv.wait(lk, [&] {      // a read of the previous sweep finishes first
+        for (const auto & r : ring) {
+            if (r.state == 1) {
+                return false;
+            }
+        }
+        return true;
+    });
+    for (auto & r : ring) {
+        if (r.state != 3) {     // a taken buffer is released by its copy; a ready one the previous sweep never used is dropped
+            r.state = 0;
+            r.layer = -1;
+        }
+    }
+    order    = layers;
+    next     = 0;
+    sweep_on = true;
+    ring_err.clear();
+    lk.unlock();
+    rcv.notify_all();
+}
+
+void llama_lm_bank_src::end_sweep() {
+    std::unique_lock<std::mutex> lk(rm);
+    sweep_on = false;
+    rcv.wait(lk, [&] {
+        for (const auto & r : ring) {
+            if (r.state == 1) {
+                return false;
+            }
+        }
+        return true;
+    });
+    for (auto & r : ring) {
+        if (r.state != 3) {
+            r.state = 0;
+            r.layer = -1;
+        }
+    }
+}
+
+bool llama_lm_bank_src::take(int il, std::vector<const char *> & out, std::string & err) {
+    const int64_t t0 = ggml_time_us();
+    std::unique_lock<std::mutex> lk(rm);
+    for (;;) {
+        for (auto & r : ring) {
+            if (r.layer == il && r.state == 2) {
+                r.state = 3;
+                out = r.srcs;
+                take_wait_us.fetch_add(ggml_time_us() - t0);
+                return true;
+            }
+        }
+        if (!ring_err.empty()) {
+            err = ring_err;
+            return false;
+        }
+        bool coming = false;
+        for (const auto & r : ring) {
+            coming = coming || (r.layer == il && r.state == 1);
+        }
+        for (size_t k = next; k < order.size() && !coming; ++k) {
+            coming = order[k] == il;
+        }
+        if (!sweep_on || !coming) {
+            err = "layer " + std::to_string(il) + " was asked for outside the read-ahead order of the sweep";
+            return false;
+        }
+        rcv.wait(lk);
+    }
+}
+
+void llama_lm_bank_src::release(int il) {
+    {
+        std::lock_guard<std::mutex> lk(rm);
+        for (auto & r : ring) {
+            if (r.layer == il && r.state == 3) {
+                r.state = 0;
+                r.layer = -1;
+                break;
+            }
+        }
+    }
+    rcv.notify_all();
 }
 
 static bool lm_log_on() {
@@ -1068,6 +1261,23 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     // A context with rollback snapshots (MTP, n_rs_seq > 0) keeps the state in (1 + n_rs_seq) planes and builds the snapshot-writing graph. The pass writes plane 0 with the plain graph
     // and splits its chunks without the keep-tail rule, so the graphs and the memory see n_rs_seq == 0 until the pass is over (the plan checked that the seq stands in plane 0).
     const lm_mem_t lmem = lm_mem_of(memory.get());
+
+    // T-DV-08: the context resolved V4.1's fused HC ops against the stock placement. With every layer in host memory (crowded mode) the reserve put them on the CPU and turned
+    // HC comb / HC post off, so the pass's pieces - which run every layer on the device, on the slot's weights - would take the unfused path: a different computation, and a first token
+    // that differed from the stock (fused) one by 0.6 nats in the first crowded run. The pass uses the device's fused ops (CUDA has them: the bank-mode context enables all three)
+    // and gives the context its own values back on every way out.
+    struct fused_guard_t {
+        llama_cparams * cp = nullptr;
+        bool pre = false, comb = false, post = false;
+        ~fused_guard_t() { if (cp != nullptr) { cp->fused_dsv4_hc_pre = pre; cp->fused_dsv4_hc_comb = comb; cp->fused_dsv4_hc_post = post; } }
+    } fused_guard;
+    if (lmem.dsv4 != nullptr) {
+        fused_guard.cp   = &cparams;
+        fused_guard.pre  = cparams.fused_dsv4_hc_pre;
+        fused_guard.comb = cparams.fused_dsv4_hc_comb;
+        fused_guard.post = cparams.fused_dsv4_hc_post;
+        cparams.fused_dsv4_hc_pre = cparams.fused_dsv4_hc_comb = cparams.fused_dsv4_hc_post = true;
+    }
     uint32_t       rs_dummy = 0;      // a memory without a recurrent cache (flint) has no snapshot count to make plain
     struct rs_plain_t {
         uint32_t * cp;
@@ -1473,6 +1683,16 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         }
     }
 
+    // T-DV-07b: the read-ahead ring sweeps the streamed layers once per segment; whatever way the pass ends, the ring's reader stops before the slots go
+    struct ring_guard_t {
+        llama_lm_bank_src * bs = nullptr;
+        ~ring_guard_t() { if (bs != nullptr) { bs->end_sweep(); } }
+    } ring_guard;
+    const bool ring_on = S.bank && !S.bank->ring.empty();
+    if (ring_on) {
+        ring_guard.bs = S.bank.get();
+    }
+
     for (int seg = 0; seg < n_segs; ++seg) {
         const int c0 = seg_first[(size_t) seg];
         const int c1 = seg_first[(size_t) seg + 1];
@@ -1480,6 +1700,19 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         // the previous segment is complete for every layer: its memory contexts go, the next chunks are applied behind it (KV cells and recurrent state continue where it left them)
         for (int c = 0; c < c0; ++c) {
             chunks[c].mctx.reset();
+        }
+        if (ring_on) {
+            std::vector<int> sweep_layers;
+            for (int il = 0; il < n_layer; ++il) {
+                if (!is_native(il)) {
+                    sweep_layers.push_back(il);
+                }
+            }
+            if (seg > 0) {
+                ls.af_wait_idle();     // the previous sweep's last banks are staged before the ring starts over
+                S.bank->end_sweep();
+            }
+            S.bank->begin_sweep(sweep_layers);
         }
 
         // 0. preload the first n_slots streamed layers, seed the async feed
@@ -2129,6 +2362,9 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         }
         if (S.bank) {
             const double rd_s = (double) S.bank->read_us.load()/1e6;
+            if (!S.bank->ring.empty()) {
+                LLAMA_LOG_WARN("lm-prefill: bank ring: the feed waited %.0f ms for banks still being read (since enable)\n", (double) S.bank->take_wait_us.load()/1e3);
+            }
             LLAMA_LOG_WARN("lm-prefill: bank reader (since enable): %lld banks, %.2f GB in %.1f s of reads (%.2f GB/s while reading)\n",
                            (long long) S.bank->n_banks.load(), (double) S.bank->bytes.load()/1e9, rd_s, rd_s > 0 ? (double) S.bank->bytes.load()/1e9/rd_s : 0.0);
         }
@@ -2542,16 +2778,42 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
         }
         llama_lm_bank_src * bs = S->bank.get();
         ls.bank_reader = [bs](int il, const llama_ls_package & pkg, char * staging, size_t cap, std::vector<const char *> & srcs, std::string & e) {
+            if (!bs->ring.empty()) {
+                return bs->take(il, srcs, e);       // T-DV-07b: read ahead by the ring's thread
+            }
             return lm_bank_read(*bs, il, pkg, staging, cap, srcs, e);
         };
         bank_reader_on = true;
     }
+    // T-DV-07b: LLAMA_LM_BANK_RING = number of pinned read-ahead buffers (default 2; 0 = read each bank into its slot's staging buffer, the T-DV-07 feed)
+    const int bank_ring = bank_reader_on ? (getenv("LLAMA_LM_BANK_RING") != nullptr ? std::max(0, atoi(getenv("LLAMA_LM_BANK_RING"))) : 2) : 0;
     if (dsv41_full) {
         ls.adapter_override = llama_ls_deepseek41_full_adapter();
     }
-    if (!ls.init(model, p.n_slots, p.device, nullptr, 64, 256, LLAMA_PP_SCHEDULE_BATCH_MAJOR, 0, bank_reader_on, 10, false, false, S->act_type, 1, !dsv41, model.no_hybrid)) {   // H94: the follower registers a layer's host bank only while it is staged (the leader's hybrid engine holds the pin of the whole file: the driver counts a second pin of the same pages)
+    if (!ls.init(model, p.n_slots, p.device, nullptr, 64, 256, LLAMA_PP_SCHEDULE_BATCH_MAJOR, 0, bank_reader_on && bank_ring == 0, 10, false, false, S->act_type, 1, !dsv41, model.no_hybrid)) {   // H94: the follower registers a layer's host bank only while it is staged (the leader's hybrid engine holds the pin of the whole file: the driver counts a second pin of the same pages)
         err = "layer streaming init failed: " + ls.error_msg;
         return false;
+    }
+    if (bank_ring > 0) {
+        // one buffer holds the largest package, every member on its own 4 KiB boundary with a sector of widening
+        size_t cap = 0;
+        for (const auto & pkg : ls.pkg_cache) {
+            size_t c = 4096;
+            for (const auto & m : pkg.members) {
+                if (m.src != nullptr) {
+                    c += GGML_PAD(ggml_nbytes(m.src), (size_t) 4096) + 2*4096;
+                }
+            }
+            cap = std::max(cap, c);
+        }
+        std::string rerr;
+        if (!S->bank->start_ring(bank_ring, cap, &ls.pkg_cache, rerr)) {
+            err = rerr;
+            return false;
+        }
+        llama_lm_bank_src * bs = S->bank.get();
+        ls.bank_release = [bs](int il) { bs->release(il); };
+        LLAMA_LOG_INFO("%s: lm-prefill: bank read-ahead ring: %d x %.0f MiB pinned\n", __func__, bank_ring, (double) cap/1048576.0);
     }
 
     if (dense) {

@@ -2173,13 +2173,13 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
 
     // T-DV-07: the bank straight from the model files into the pinned staging buffer (the reader lays the members out itself; staging_off still counts the bytes)
     std::vector<const char *> rd_src;
-    if (bank_reader && !copy_src_registered && pool_base == nullptr && staging == nullptr) {
+    if (bank_reader && !bank_release && !copy_src_registered && pool_base == nullptr && staging == nullptr) {
         // never fall back to the mapping silently: that path is the 0.5 GB/s fault path the reader exists to avoid
         error_msg = "bank reader set but logical layer " + std::to_string(il) + "'s slot has no pinned staging buffer";
         *staged_out = 0;
         return false;
     }
-    const bool pre_read = bank_reader && staging != nullptr && !copy_src_registered && pool_base == nullptr;
+    const bool pre_read = bank_reader && (staging != nullptr || bank_release) && !copy_src_registered && pool_base == nullptr;
     if (pre_read) {
         const size_t cap = slot.buf_staging ? ggml_backend_buffer_get_size(slot.buf_staging.get()) : 0;
         std::string rerr;
@@ -2261,6 +2261,11 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
     if (span_src33 != nullptr) {
         if (!submit(span33, span_src33, span_staged33)) { *staged_out = staging_off; return false; }
         span_src33 = nullptr;
+    }
+    if (pre_read && bank_release) {
+        // T-DV-07b: the bytes came from the reader's ring: it may refill that buffer only once these copies have completed
+        ls_stage_drain();
+        bank_release(il);
     }
     recon_end_bank();
     *staged_out = staging_off;

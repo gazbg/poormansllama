@@ -308,6 +308,9 @@ struct LLAMA_API llama_layer_streaming {
     // path). Set by the layer-major pass; stage_members uses it whenever the slot has a pinned staging buffer: it fills `staging` (`cap` bytes) and returns one source
     // pointer per member (nullptr for a member without a source), each inside `staging`. A false return fails the copy loudly (no fallback to the mapping).
     std::function<bool(int il, const llama_ls_package & pkg, char * staging, size_t cap, std::vector<const char *> & srcs, std::string & err)> bank_reader;
+    // T-DV-07b: set when the bank reader serves the bytes out of its own read-ahead ring (staging is then not used): stage_members drains the copy stream after a bank's copies
+    // and calls it, so the ring buffer can take the next bank while this slot's layer computes
+    std::function<void(int il)> bank_release;
     // per-layer registered source spans from register_all_pkg_sources (index =
     // logical layer; nullptr = not registered). Read-only after that call.
     std::vector<const void *> all_reg_base;
