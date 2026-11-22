@@ -968,6 +968,7 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
     // pass of a context has no measurement of its own yet: 1,292 MiB beyond the slot window and the slab were measured at chunk 2048 (2,465 tokens, 2026-11-22), so 1,400 MiB per 2,048-token
     // chunk is asked for (the stock graph's 2,282 MiB at ubatch 2048 holds all 40 layers and declined a 19k-token prompt that fits)
     size_t dsv4_pre_half = 0, dsv4_topk_off = 0, dsv4_cand_off = 0, dsv4_carry_bytes = 0;
+    size_t hcarry_hb = 0, hcarry_hb_cand = 0;
     int32_t dsv4_topk_max = 0, dsv4_cand_max = 0;
     if (mem_.dsv4 != nullptr) {
         dsv4_topk_max    = (int32_t) model.hparams.indexer_top_k;
@@ -984,34 +985,38 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         dsv4_cand_off    = dsv4_topk_off + GGML_PAD(topk_row*(size_t) kc_rows, (size_t) 256);
         dsv4_carry_bytes = dsv4_cand_off + GGML_PAD(cand_row*(size_t) kc_rows, (size_t) 256);
         if (hcarry) {
-            const size_t hb_cand = GGML_PAD(topk_row*(size_t) seg_tokens, (size_t) 256);
-            const size_t hb      = hb_cand + cand_row*(size_t) seg_tokens;
-            if (!S.hcarry || S.hcarry_bytes < hb) {
-                S.hcarry.reset();
-                S.hcarry.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), hb));
-                if (!S.hcarry) {
-                    LLAMA_LOG_WARN("%s: lm-prefill: the host carries (%.1f MiB pinned) could not be allocated; this batch takes the ordinary path\n", __func__, (double) hb/1048576.0);
-                    return false;
-                }
-                S.hcarry_bytes = hb;
-            }
-            S.hcarry_cand_off = hb_cand;
+            hcarry_hb_cand = GGML_PAD(topk_row*(size_t) seg_tokens, (size_t) 256);
+            hcarry_hb      = hcarry_hb_cand + cand_row*(size_t) seg_tokens;     // allocated below, once the device rows are known
         }
         S.hcarry_on = hcarry;
-        // T-DV-08: depth-aware. The masks and the indexer scores of a chunk are n_comp wide, so the buffer grows with the position of the batch's last token. Recalibrated 2026-11-22 on
-        // the compute-only footprint (the carries are counted apart) of the current pass (device masks, freed context scheduler): chunk 2,048: 1,330 MiB at depth 25,290 and 1,732 at
-        // 51,311; chunk 4,096: 2,542 and 3,840 (the old 1,237 + 0.0223 / token model was ~1 GB high at chunk 4,096 and kept half of a 50k batch's rows off the device). Model
-        // (939 + 0.0175 MiB / token) x chunk / 2,048, never below 1,300 MiB per 2,048-token chunk (2,465 tokens measured 1,268), + 96 MiB margin. A measurement of this context
-        // (var_meas at var_depth, compute only) is scaled by the same model and wins when it is larger.
-        const auto dsv4_model = [&](double depth, double w) { return std::max(939.0 + 0.0175*depth, 1300.0)*w/2048.0; };
+        // T-DV-08: depth-aware. The masks and the indexer scores of a chunk are n_comp wide, so the buffer grows with the position of the batch's last token. Fitted 2026-11-22 (review
+        // round 6 corrected the points: a 51k run had its carries on the host, so its compute-only footprint was 2,213 MiB, not 1,732) on the compute-only footprint of the current
+        // pass (device masks, freed context scheduler; the carries are asked for apart): chunk 2,048: 1,268 MiB at depth 2,465, 1,330 at 25,290, 1,562 at 32,768, 2,213 at 51,311
+        // and 2,214 at 51,311; chunk 4,096: 2,542 at 25,290, 3,838 at 51,311, 7,006 at 99,988. The growth is faster than linear (round 27: a linear chunk-4,096 model was 431 MiB low
+        // at 100k), so each width gets a quadratic through its points: chunk 2,048 max(1,275, 677 + 0.0218 d + 1.59e-7 d^2), chunk 4,096 max(2,540, 1,548 + 0.0341 d + 2.05e-7 d^2)
+        // (17 / 24 GB at 262k: very long contexts need narrower chunks). Narrower chunks keep the ~190 MiB fixed part and scale the rest by the width (not measured below 2,048),
+        // widths in between interpolate, wider ones scale the 4,096 model by the width (not measured); x 1.05 + 96 MiB margin.
+        // A measurement of this context (var_meas at var_depth, compute only) is scaled by the same model and wins when it is larger.
+        const auto dsv4_model = [&](double depth, double w) {
+            const double f2 = std::max(190.0 + 0.53*2048.0, 677.0 + 0.0218*depth + 1.59e-7*depth*depth);
+            const double f4 = std::max(2540.0, 1548.0 + 0.0341*depth + 2.05e-7*depth*depth);
+            if (w <= 2048.0) {
+                return std::max(190.0 + 0.53*w, 190.0 + (f2 - 190.0)*w/2048.0);
+            }
+            if (w <= 4096.0) {
+                return f2 + (f4 - f2)*(w - 2048.0)/2048.0;
+            }
+            return f4*w/4096.0;
+        };
         const double depth = (double) std::max<int64_t>(S.plan_depth, n_tokens);
-        int64_t est = (int64_t) ((dsv4_model(depth, (double) wmax) + 96.0)*1048576.0);
+        int64_t est = (int64_t) ((1.05*dsv4_model(depth, (double) wmax) + 96.0)*1048576.0);
         if (S.var_meas > 0 && S.var_w > 0 && S.var_depth > 0) {
             const double ratio = dsv4_model(depth, (double) wmax)/dsv4_model((double) S.var_depth, (double) S.var_w);
             est = std::max<int64_t>(est, (int64_t) ((double) S.var_meas*ratio) + (int64_t) 48*1048576);
         }
         sched_est = est;
     }
+    S.est_pass = mem_.dsv4 != nullptr ? sched_est : 0;
     const int64_t need = slot_total + (int64_t) n_halves*(int64_t) half + swa_total + (int64_t) dsv4_carry_bytes + sched_est + (int64_t) 64*1048576;
 
     auto * const vram_hook = lm_follower ? nullptr : llama_lm_vram_hook;     // H94: the follower's GPU has no hybrid expert cache
@@ -1075,8 +1080,6 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
                 const size_t full     = 2*dsv4_pre_half + GGML_PAD(topk_row*(size_t) seg_tokens, (size_t) 256) + GGML_PAD(cand_row*(size_t) seg_tokens, (size_t) 256);
                 if ((int64_t) (full - dsv4_carry_bytes) <= avail - (int64_t) drows*(int64_t) row_b) {
                     S.hcarry_on      = false;
-                    S.hcarry.reset();           // not held while unused (reallocated by a pass that needs it)
-                    S.hcarry_bytes   = 0;
                     dsv4_topk_off    = 2*dsv4_pre_half;
                     dsv4_cand_off    = dsv4_topk_off + GGML_PAD(topk_row*(size_t) seg_tokens, (size_t) 256);
                     dsv4_carry_bytes = full;
@@ -1101,6 +1104,20 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         }
         S.drows = drows;
         S.hrow0 = hrow0;
+    }
+    if (S.hcarry_on) {
+        if (!S.hcarry || S.hcarry_bytes < hcarry_hb) {
+            S.hcarry.reset();
+            S.hcarry.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), hcarry_hb));
+            if (!S.hcarry) {
+                LLAMA_LOG_WARN("%s: lm-prefill: the host carries (%.1f MiB pinned) could not be allocated; this batch takes the ordinary path\n", __func__, (double) hcarry_hb/1048576.0);
+                S.hcarry_bytes = 0;
+                lm_release();
+                return false;
+            }
+            S.hcarry_bytes = hcarry_hb;
+        }
+        S.hcarry_cand_off = hcarry_hb_cand;
     }
     {
         // T-DV-08k: opt-in (LLAMA_LM_HS_ASYNC=1). Measured 2026-11-22: crowded 24k 67.1 s against 67.9 s synchronous (the single slot's package copy is the bound there), two slots with
@@ -1213,8 +1230,13 @@ void llama_context::lm_release() {
         if (lm_log_on()) {
             LLAMA_LOG_WARN("lm-prefill: footprint beyond the slot window and the slab: %.0f MiB (widest chunk %d)\n", (double) var/1048576.0, (int) S.cur_w);
         }
+        if (S.est_pass > 0 && var > S.est_pass) {
+            LLAMA_LOG_WARN("lm-prefill: the pass took %.0f MiB beyond its compute-buffer estimate of %.0f MiB (widest chunk %d, depth %lld): the device rows and a keep-free margin were sized on the estimate\n",
+                           (double) (var - S.est_pass)/1048576.0, (double) S.est_pass/1048576.0, (int) S.cur_w, (long long) S.plan_depth);
+        }
     }
     S.free_pre = 0;
+    S.est_pass = 0;
 
     if (S.sched_swapped) {
         ggml_backend_sched_synchronize(sched.get());

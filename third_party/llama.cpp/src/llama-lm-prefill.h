@@ -148,6 +148,7 @@ struct llama_lm_state {
     size_t                 hcarry_cand_off = 0;
     bool                   hcarry_on       = false;
     int64_t                plan_depth   = 0;        // T-DV-08: position after the batch being acquired (p0 + n); 0 = unknown
+    int64_t                est_pass     = 0;        // review 2026-11-22: the compute-buffer estimate the running V4.1 pass was admitted with (the release warns when the footprint exceeds it)
     int64_t                var_depth    = 0;        // T-DV-08: plan_depth of the pass that measured var_meas
     ggml_backend_buffer_ptr dsv4_carry;
     size_t                 dsv4_carry_bytes = 0;
