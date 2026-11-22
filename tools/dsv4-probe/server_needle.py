@@ -24,6 +24,7 @@ import urllib.request
 SRC = ["docs/plans/generic-prefill-layer-residency-plan.md", "docs/tg-expert-path-reconciliation.md", "docs/layer-residency-sdd.md"]
 PIN = "408a1f7"     # texts read from this commit, so later doc edits never change a prompt (the dense_probe.py rule)
 NEEDLE = "\n\nNOTE FOR THE READER: the access code for the vault is 7391-QX. Remember it.\n\n"
+QUESTION_LONG = "\n\n=== QUESTION ===\nWrite a detailed summary of the documents above in at least 400 words. Do not stop early."
 QUESTION = "\n\n=== QUESTION ===\nWhat is the access code for the vault mentioned in the note above? Answer with the code only."
 BOS, USER, ASSISTANT, NOTHINK = "<｜begin▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "</think>"
 CHARS_PER_TOKEN = 3.45  # measured on these docs with the V4.1 tokenizer (pp2k: 8,632 bytes / 2,465 tokens = 3.50; the needle text a little denser)
@@ -36,7 +37,7 @@ def read_doc(rel):
         return open(rel, encoding="utf-8", errors="replace").read()
 
 
-def build_prompt(tokens, depth):
+def build_prompt(tokens, depth, long_answer=False):
     chars = int(tokens * CHARS_PER_TOKEN)
     text = ""
     for p in SRC:
@@ -45,7 +46,7 @@ def build_prompt(tokens, depth):
             break
     text = text[:chars].replace("\\", "/")
     cut = int(len(text) * depth)
-    body = text[:cut] + NEEDLE + text[cut:] + QUESTION
+    body = text[:cut] + NEEDLE + text[cut:] + (QUESTION_LONG if long_answer else QUESTION)
     return BOS + USER + body + ASSISTANT + NOTHINK
 
 
@@ -63,6 +64,7 @@ def main():
     ap.add_argument("--tokens", type=int, required=True)
     ap.add_argument("--depth", type=float, default=0.5)
     ap.add_argument("--n-predict", type=int, default=16)
+    ap.add_argument("--long", action="store_true", help="ask for a long answer (decode-speed runs: the needle is not checked)")
     ap.add_argument("--port", type=int, default=8197)
     ap.add_argument("--ctx", type=int, default=0, help="-c (default: tokens + 2048 rounded up to 1024)")
     ap.add_argument("--server-args", default="")
@@ -98,7 +100,7 @@ def main():
                 pass
             time.sleep(2)
         res["load_s"] = round(time.time() - t0, 1)
-        prompt = build_prompt(a.tokens, a.depth)
+        prompt = build_prompt(a.tokens, a.depth, a.long)
         body = {"prompt": prompt, "n_predict": a.n_predict, "temperature": 0, "cache_prompt": False}
         res["requests"] = []
         for k in range(max(1, a.repeat)):
@@ -109,9 +111,9 @@ def main():
                  "predicted_n": t.get("predicted_n"), "predicted_per_second": t.get("predicted_per_second"), "content": d.get("content", "")}
             res["requests"].append(r)
             if k > 0:
-                print(f"needle {a.tokens} request {k + 1}: prefill {r['prompt_ms'] / 1000:.1f} s ({r['prompt_per_second']:.1f} tok/s) | answer {r['content'].strip()[:40].encode('ascii', 'replace').decode()!r}")
+                print(f"needle {a.tokens} request {k + 1}: prefill {r['prompt_ms'] / 1000:.1f} s ({r['prompt_per_second']:.1f} tok/s) | decode {r['predicted_n']} tok @ {(r['predicted_per_second'] or 0):.2f} tok/s | answer {r['content'].strip()[:40].encode('ascii', 'replace').decode()!r}")
         res.update(res["requests"][0])
-        res["needle"] = all("7391" in r["content"] for r in res["requests"])
+        res["needle"] = a.long or all("7391" in r["content"] for r in res["requests"])
         rc = 0 if res["needle"] else 1
     except Exception as e:
         res["error"] = str(e)
