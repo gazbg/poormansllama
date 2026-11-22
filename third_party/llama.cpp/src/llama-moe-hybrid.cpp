@@ -6,6 +6,8 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-lean.h"
+#include "llama-expert-pool.h"
+#include "gguf.h"
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -13,6 +15,8 @@
 #include "ggml-cuda.h"
 
 #include <algorithm>
+#include <array>
+#include <unordered_map>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -289,6 +293,37 @@ struct moe_hybrid_engine {
 
     // model host expert tensors per layer
     std::vector<ggml_tensor *> h_up, h_gate, h_down;
+    // T-DV-11 (LLAMA_MOE_HYBRID_POOL_MIB > 0): the host banks come from llama_expert_pool, a RAM tier of expert slices read from the model files on demand (no mmap fault path);
+    // h_up / h_gate / h_down are then engine-owned views over the pool's reserved ranges (same type and strides as the model's tensors). A slice is acquired before any host access
+    // (a host-leg request, a promotion copy) and released after it; an unpinned slice may be evicted.
+    std::unique_ptr<llama_expert_pool> pool;
+    ggml_context *                     pool_ctx = nullptr;
+    std::vector<ggml_backend_buffer_t> pool_bufs;
+    std::vector<std::pair<int, int>>   pool_pins;        // (layer, expert) pinned for queued promotion copies, released when those copies are known complete
+    double                             pool_wait_us = 0.0;
+    int64_t                            pool_n_req   = 0;
+
+    void pool_pin(int l, int e) {
+        if (!pool) {
+            return;
+        }
+        std::string perr;
+        const int32_t id = e;
+        if (!pool->acquire(l, &id, 1, perr)) {
+            GGML_ABORT("moe_hybrid: expert pool: %s", perr.c_str());
+        }
+        pool_pins.emplace_back(l, e);
+    }
+    void pool_release_pins() {
+        if (!pool) {
+            return;
+        }
+        for (const auto & le : pool_pins) {
+            const int32_t id = le.second;
+            pool->release(le.first, &id, 1);
+        }
+        pool_pins.clear();
+    }
     std::vector<float>         swiglu_lim;   // [n_layer] > 0: the layer's clamped SwiGLU limit (DeepSeek V4.1), 0 = plain SwiGLU; every host path applies the same function as the device
     std::vector<const void *>  registered;
 
@@ -585,6 +620,7 @@ struct moe_hybrid_engine {
     }
 
     void queue_expert(int l, int e, int s) {
+        pool_pin(l, e);
         const ggml_tensor * src[3] = { h_up[l], h_gate[l], h_down[l] };
         const ggml_tensor * dst[3] = { c_up[l], c_gate[l], c_down[l] };
         for (int k = 0; k < 3; ++k) {
@@ -595,6 +631,7 @@ struct moe_hybrid_engine {
     }
 
     void queue_expert1(int l, int e, int s) {
+        pool_pin(l, e);
         const ggml_tensor * src[3] = { h_up[l], h_gate[l], h_down[l] };
         const ggml_tensor * dst[3] = { g1_up[l], g1_gate[l], g1_down[l] };
         for (int k = 0; k < 3; ++k) {
@@ -830,6 +867,76 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
         }
     }
 
+    {
+        // T-DV-11: the RAM pool of expert slices
+        const int pool_mib = moe_hybrid_env_int("LLAMA_MOE_HYBRID_POOL_MIB", 0);
+        if (pool_mib > 0) {
+            if (mdl.src_paths.empty()) {
+                GGML_ABORT("moe_hybrid: LLAMA_MOE_HYBRID_POOL_MIB needs a model loaded from files");
+            }
+            std::unordered_map<std::string, std::pair<int, uint64_t>> ext;
+            for (size_t f = 0; f < mdl.src_paths.size(); ++f) {
+                gguf_init_params gp = { true, nullptr };
+                gguf_context * gg = gguf_init_from_file(mdl.src_paths[f].c_str(), gp);
+                if (gg == nullptr) {
+                    GGML_ABORT("moe_hybrid: expert pool: cannot read the GGUF header of %s", mdl.src_paths[f].c_str());
+                }
+                const size_t data0 = gguf_get_data_offset(gg);
+                for (int64_t i = 0; i < gguf_get_n_tensors(gg); ++i) {
+                    ext[gguf_get_tensor_name(gg, i)] = { (int) f, (uint64_t) (data0 + gguf_get_tensor_offset(gg, i)) };
+                }
+                gguf_free(gg);
+            }
+            std::vector<std::array<llama_expert_pool::bank_desc, 3>> banks((size_t) n_layer);
+            for (int il = 0; il < n_layer; ++il) {
+                const ggml_tensor * ts[3] = { h_up[il], h_gate[il], h_down[il] };
+                for (int k = 0; k < 3; ++k) {
+                    const auto it = ext.find(ggml_get_name(ts[k]));
+                    if (it == ext.end()) {
+                        GGML_ABORT("moe_hybrid: expert pool: no file extent for %s", ggml_get_name(ts[k]));
+                    }
+                    banks[(size_t) il][(size_t) k].file        = it->second.first;
+                    banks[(size_t) il][(size_t) k].offset      = it->second.second;
+                    banks[(size_t) il][(size_t) k].slice_bytes = ts[k]->nb[2];
+                }
+            }
+            llama_expert_pool::config pc;
+            pc.capacity_bytes = (uint64_t) pool_mib << 20;
+            pc.n_readers      = std::max(1, moe_hybrid_env_int("LLAMA_MOE_HYBRID_POOL_READERS", 4));
+            pc.direct         = true;
+            pool.reset(new llama_expert_pool());
+            std::string perr;
+            if (!pool->open(mdl.src_paths, n_layer, n_expert, banks, pc, perr)) {
+                GGML_ABORT("moe_hybrid: expert pool: %s", perr.c_str());
+            }
+            ggml_init_params ip = { (size_t) (3*n_layer + 8)*ggml_tensor_overhead(), nullptr, true };
+            pool_ctx = ggml_init(ip);
+            for (int il = 0; il < n_layer; ++il) {
+                std::vector<ggml_tensor *> * hv[3] = { &h_up, &h_gate, &h_down };
+                for (int k = 0; k < 3; ++k) {
+                    const ggml_tensor * t = (*hv[k])[(size_t) il];
+                    ggml_tensor * v = ggml_new_tensor(pool_ctx, t->type, GGML_MAX_DIMS, t->ne);
+                    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+                        v->nb[d] = t->nb[d];
+                    }
+                    ggml_set_name(v, ggml_get_name(t));
+                    ggml_backend_buffer_t b = ggml_backend_cpu_buffer_from_ptr(pool->base(il, k), ggml_nbytes(t));
+                    if (b == nullptr) {
+                        GGML_ABORT("moe_hybrid: expert pool: cannot wrap the range of %s", ggml_get_name(t));
+                    }
+                    ggml_backend_buffer_set_usage(b, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    v->buffer = b;
+                    v->data   = pool->base(il, k);
+                    pool_bufs.push_back(b);
+                    (*hv[k])[(size_t) il] = v;
+                }
+            }
+            lean_batch = 0;     // one request at a time: each acquires and releases its own experts
+            LLAMA_LOG_INFO("%s: moe_hybrid: expert pool of %d MiB (%d readers): the host banks are read from the model files on demand, nothing from the mapping\n",
+                           __func__, pool_mib, pc.n_readers);
+        }
+    }
+
     if (lean_mode > 0) {
         lean_lb.resize((size_t) n_layer);
         lean_n_ff = h_up[0]->ne[1];
@@ -848,6 +955,10 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
                 break;
             }
         }
+    }
+    if (lean_mode > 0 && lean_pf_k > 0 && pool) {
+        LLAMA_LOG_WARN("%s: moe_hybrid: the lean prefetch is off with the expert pool (it would touch slices that are not resident)\n", __func__);
+        lean_pf_k = 0;
     }
     if (lean_mode > 0 && lean_pf_k > 0) {
         if (n_embd % 32 != 0) {
@@ -959,7 +1070,7 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
             merged_bytes += r.hi - r.lo;
         }
         const size_t pin_budget = (size_t) moe_hybrid_env_int("LLAMA_MOE_HYBRID_PIN_MIB", 24*1024) << 20;
-        const bool   pin_all    = merged_bytes <= pin_budget;
+        const bool   pin_all    = merged_bytes <= pin_budget && !pool;     // T-DV-11: the pool's ranges are reserved, not committed: nothing to page-lock
         host_unpinned = !pin_all;
         if (!pin_all) {
             LLAMA_LOG_WARN("%s: moe_hybrid: the host expert ranges are %.1f GiB, above the pin budget of %.1f GiB (LLAMA_MOE_HYBRID_PIN_MIB): nothing is page-locked, "
@@ -1076,6 +1187,7 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
         submit_dma();
     }
     ggml_backend_cuda_aux_synchronize(cuda);
+    pool_release_pins();
     const double fill_ms = moe_hybrid_us(t_fill)/1e3;
 
     ev = ggml_backend_event_new(ggml_backend_get_device(cuda));
@@ -1323,6 +1435,9 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
     }
     const auto t_loop_end = moe_clock::now();
     ggml_backend_cuda_aux_synchronize(cuda);
+    if (!async) {
+        pool_release_pins();
+    }
     const double us_loop = moe_hybrid_us(t0), us_sync = moe_hybrid_us(t_loop_end);
     if (async) {
         pending = std::move(async_pend);   // on_token publishes them when the event has completed
@@ -1995,6 +2110,24 @@ void moe_hybrid_engine::serve() {
                 }
             }
         }
+        // T-DV-11: the requested experts' slices must be resident before any host access
+        int32_t pool_ids[GGML_MOE_HYBRID_MAX_USED];
+        int     pool_n = 0;
+        if (err == 0 && pool) {
+            for (int i = 0; i < nmiss; ++i) {
+                pool_ids[i] = m->ids[i];
+            }
+            std::string perr;
+            const auto tp = moe_clock::now();
+            if (!pool->acquire(il, pool_ids, nmiss, perr)) {
+                LLAMA_LOG_ERROR("moe_hybrid: expert pool: layer %d: %s\n", il, perr.c_str());
+                err = 2;
+            } else {
+                pool_n = nmiss;
+            }
+            pool_wait_us += moe_hybrid_us(tp);
+            pool_n_req++;
+        }
         bool pf_job = false;
         if (err == 0 && lean_mode == 1 && g1_slots > 0) {
             // G1: the experts that sit in tier 1 go to device 1 (one request per row), the lean team computes the rest meanwhile, and the two partial sums are added
@@ -2267,6 +2400,9 @@ void moe_hybrid_engine::serve() {
         std::atomic_thread_fence(std::memory_order_release);
         m->res_seq = seq;
         served[j] = seq;
+        if (pool_n > 0) {
+            pool->release(il, pool_ids, pool_n);
+        }
         for (int g = 0; g < ng; ++g) {
             ggml_moe_hybrid_mailbox * mk = mbs[grp[g]];
             mk->prof[il][3] = m->prof[il][3];
@@ -2955,6 +3091,7 @@ void moe_hybrid_engine::on_token(int n_new) {
                 map[(size_t) p.l*n_expert + p.e] = p.s;
             }
             pending.clear();
+            pool_release_pins();
         }
     }
 
@@ -3279,6 +3416,22 @@ void moe_hybrid_engine::shutdown() {
         ggml_backend_cuda_unregister_host_range(p);
     }
     registered.clear();
+    if (pool) {
+        const auto ps = pool->get_stats();
+        LLAMA_LOG_INFO("moe_hybrid: expert pool: %lld host requests waited %.1f ms in total; slices: %llu hits, %llu loads (%.2f GB in %.1f s), %llu evictions, %.2f GB resident\n",
+                       (long long) pool_n_req, pool_wait_us/1e3, (unsigned long long) ps.hits, (unsigned long long) ps.loads, (double) ps.bytes_read/1e9, ps.read_s,
+                       (unsigned long long) ps.evictions, (double) ps.resident_bytes/1e9);
+        pool_pins.clear();
+        pool.reset();
+    }
+    for (ggml_backend_buffer_t b : pool_bufs) {
+        ggml_backend_buffer_free(b);
+    }
+    pool_bufs.clear();
+    if (pool_ctx != nullptr) {
+        ggml_free(pool_ctx);
+        pool_ctx = nullptr;
+    }
     cuda = nullptr;
 }
 
