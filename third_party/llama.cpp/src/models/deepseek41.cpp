@@ -1119,10 +1119,13 @@ void llama_model_deepseek41::graph::build_lm_graph(const llama_model_deepseek41 
 
     // what a later layer reads from this one
     if (topk_src == il && topk_of[il] != nullptr) {
+        // the consumers rebuild the width from their own n_comp with the same formula (and assert the same ratio): the producer must have used exactly it
+        GGML_ASSERT(topk_of[il]->ne[0] == std::min<int64_t>(n_comp, hparams.indexer_top_k) && "the top-k carry width differs from the consumers' formula");
         GGML_ASSERT(topk_of[il]->ne[0] <= lm->dsv4_topk_max && topk_of[il]->ne[1] == n_tokens);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, topk_of[il], carry(lm->dsv4_topk, GGML_TYPE_I32, topk_of[il]->ne[0], n_tokens, "lm_topk_out")));
     }
     if (cand_src == il && cand_sel != nullptr) {
+        GGML_ASSERT(cand_sel->ne[0] == std::min<int64_t>(hparams.dsv41_cand_topk_blocks, (n_comp + bs - 1)/bs) && "the candidate carry width differs from the consumers' formula");
         GGML_ASSERT(cand_sel->ne[0] <= lm->dsv4_cand_max && cand_sel->ne[1] == n_tokens);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, cand_sel, carry(lm->dsv4_cand, GGML_TYPE_I32, cand_sel->ne[0], n_tokens, "lm_cand_out")));
     }

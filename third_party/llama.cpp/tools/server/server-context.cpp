@@ -2090,6 +2090,15 @@ private:
             if (params_base.lm_prefill_peer_gpu >= 0 && !params_base.lm_prefill_min_set) {
                 params_base.lm_prefill_min = 256;   // the layer interleave makes even the 512-token tail of a prompt cheaper in a pass than on the ordinary path (H102)
             }
+            {
+                // T-DV-09: DeepSeek V4.1 keeps its 123 GiB of banks out of memory, so the ordinary path faults them through the mapping for any batch of 32+ tokens; measured on this
+                // machine (2026-11-22): 13 tokens stock 15.9 s / pass 63.4 s, 66 tokens 80.9 / 62.1 s, 292 tokens 163.6 / 58.9 s: break-even ~50 tokens. 64 keeps decode steps and small
+                // verify batches on the ordinary path (with a minimum of 1 every decode token swept all banks: 61 s per token).
+                char arch[64] = { 0 };
+                if (!params_base.lm_prefill_min_set && llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 && std::string(arch) == "deepseek41") {
+                    params_base.lm_prefill_min = 64;
+                }
+            }
             // before the expert cache is sized: the slot window is allocated once here and freed at once, the cache then takes the rest
             llama_lm_prefill_params lp = llama_lm_prefill_default_params();
             lp.n_slots    = params_base.lm_prefill_slots;

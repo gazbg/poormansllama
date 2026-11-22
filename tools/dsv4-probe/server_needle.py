@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""One needle request against a llama-server it starts itself (DeepSeek V4.1, T-DV-09). Run it under tools/with-gpu-lock.ps1: it initialises CUDA through the server.
+
+Starts `llama-server` with the given arguments, waits for /health, sends ONE cold /completion request (greedy, cache_prompt false) whose prompt is
+~N tokens of repo text with a needle at --depth, wrapped in the V4.1 chat template (chat mode: `<｜User｜>...<｜Assistant｜></think>`), checks the
+answer by substring, reads the server log for the layer-major pass lines (needs LLAMA_LM_LOG=1, set here), stops the server and prints one line.
+
+  python -I tools/dsv4-probe/server_needle.py --exe build/llama-cuda123/bin/Release/llama-server.exe --model <shard1> --tokens 4000 \
+      --out build/dsv4-probe/srv/n4k --server-args "-ngl 99 --cpu-moe -fit off -fa on -np 1 -ub 2048 -b 32768 --lm-prefill --ctx-checkpoints 0 -t 16"
+
+One length per invocation (the ladder rule of AGENTS.md). Exit 0 = the needle was answered and the request finished; 1 = wrong answer; 2 = the server or
+the request failed. It measures and claims nothing beyond the printed line.
+"""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+SRC = ["docs/plans/generic-prefill-layer-residency-plan.md", "docs/tg-expert-path-reconciliation.md", "docs/layer-residency-sdd.md"]
+PIN = "408a1f7"     # texts read from this commit, so later doc edits never change a prompt (the dense_probe.py rule)
+NEEDLE = "\n\nNOTE FOR THE READER: the access code for the vault is 7391-QX. Remember it.\n\n"
+QUESTION = "\n\n=== QUESTION ===\nWhat is the access code for the vault mentioned in the note above? Answer with the code only."
+BOS, USER, ASSISTANT, NOTHINK = "<｜begin▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "</think>"
+CHARS_PER_TOKEN = 3.45  # measured on these docs with the V4.1 tokenizer (pp2k: 8,632 bytes / 2,465 tokens = 3.50; the needle text a little denser)
+
+
+def read_doc(rel):
+    try:
+        return subprocess.run(["git", "show", f"{PIN}:{rel}"], check=True, capture_output=True).stdout.decode("utf-8", errors="replace")
+    except Exception:
+        return open(rel, encoding="utf-8", errors="replace").read()
+
+
+def build_prompt(tokens, depth):
+    chars = int(tokens * CHARS_PER_TOKEN)
+    text = ""
+    for p in SRC:
+        text += read_doc(p)
+        if len(text) >= chars:
+            break
+    text = text[:chars].replace("\\", "/")
+    cut = int(len(text) * depth)
+    body = text[:cut] + NEEDLE + text[cut:] + QUESTION
+    return BOS + USER + body + ASSISTANT + NOTHINK
+
+
+def http(url, body=None, timeout=10):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, json.loads(r.read().decode("utf-8") or "{}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--exe", required=True)
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--tokens", type=int, required=True)
+    ap.add_argument("--depth", type=float, default=0.5)
+    ap.add_argument("--n-predict", type=int, default=16)
+    ap.add_argument("--port", type=int, default=8197)
+    ap.add_argument("--ctx", type=int, default=0, help="-c (default: tokens + 2048 rounded up to 1024)")
+    ap.add_argument("--server-args", default="")
+    ap.add_argument("--out", required=True, help="output base path (.log server log, .json request result)")
+    ap.add_argument("--load-timeout", type=int, default=900)
+    ap.add_argument("--request-timeout", type=int, default=3600)
+    a = ap.parse_args()
+
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    ctx = a.ctx if a.ctx > 0 else (a.tokens + 2048 + 1023) // 1024 * 1024
+    cmd = [a.exe, "-m", a.model, "--port", str(a.port), "-c", str(ctx)] + shlex.split(a.server_args, posix=False)
+    env = dict(os.environ)
+    env["LLAMA_LM_LOG"] = "1"
+    log_path = a.out + ".log"
+    logf = open(log_path, "wb")
+    t0 = time.time()
+    srv = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
+    rc = 2
+    res = {"cmd": cmd, "tokens_target": a.tokens, "depth": a.depth}
+    try:
+        base = f"http://127.0.0.1:{a.port}"
+        while True:
+            if srv.poll() is not None:
+                raise RuntimeError(f"server exited with {srv.returncode} while loading (see {log_path})")
+            if time.time() - t0 > a.load_timeout:
+                raise RuntimeError("server did not become healthy in time")
+            try:
+                st, _ = http(base + "/health", timeout=5)
+                if st == 200:
+                    break
+            except (urllib.error.URLError, ConnectionError, TimeoutError, json.JSONDecodeError):
+                pass
+            time.sleep(2)
+        res["load_s"] = round(time.time() - t0, 1)
+        prompt = build_prompt(a.tokens, a.depth)
+        body = {"prompt": prompt, "n_predict": a.n_predict, "temperature": 0, "cache_prompt": False}
+        t1 = time.time()
+        st, d = http(base + "/completion", body, timeout=a.request_timeout)
+        res["wall_s"] = round(time.time() - t1, 2)
+        t = d.get("timings", {})
+        res.update({"prompt_n": t.get("prompt_n"), "prompt_ms": t.get("prompt_ms"), "prompt_per_second": t.get("prompt_per_second"),
+                    "predicted_n": t.get("predicted_n"), "predicted_per_second": t.get("predicted_per_second"), "content": d.get("content", "")})
+        res["needle"] = "7391" in res["content"]
+        rc = 0 if res["needle"] else 1
+    except Exception as e:
+        res["error"] = str(e)
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+            srv.wait()
+        logf.close()
+    log = open(log_path, "rb").read().decode("utf-8", errors="replace")
+    res["lm_pass_lines"] = [l for l in log.splitlines() if "lm-prefill: pass" in l or "bank reader" in l or "takes the ordinary path" in l][-6:]
+    res["lm_ran"] = any("lm-prefill: pass" in l for l in res["lm_pass_lines"])
+    json.dump(res, open(a.out + ".json", "w", encoding="utf-8"), indent=1, ensure_ascii=True)
+    if "error" in res:
+        print(f"needle {a.tokens}: FAILED: {res['error']}")
+        return 2
+    print(f"needle {a.tokens}: prompt_n {res['prompt_n']} prefill {res['prompt_ms'] / 1000:.1f} s ({res['prompt_per_second']:.1f} tok/s) | "
+          f"decode {res['predicted_n']} tok @ {res['predicted_per_second']:.2f} tok/s | pass {'YES' if res['lm_ran'] else 'NO'} | needle {'OK' if res['needle'] else '--'} | "
+          f"answer {res['content'].strip()[:60].encode('ascii', 'replace').decode()!r}")
+    for l in res["lm_pass_lines"]:
+        print("   ", l.strip()[:220])
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

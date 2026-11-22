@@ -246,6 +246,8 @@ int main(int argc, char ** argv) {
     int lm_ubatch = 2048, lm_segment = 16384, lm_min = 1024, lm_slots = 2;
     bool layer_times = false;   // --layer-times: print the seconds between router callbacks (one value per layer) of every prefill sweep
     bool no_trace = false;     // no cb_eval: the library installs its own debug callbacks (LLAMA_MOE_HYBRID_ROUTE_CHECK, LLAMA_DEBUG_LAYER_HASH)
+    int fa_on = 0;            // --fa-on: flash attention ENABLED instead of auto (crowded mode: the stock fit puts FA on the CPU when the layer weights are host-resident)
+    bool cpu_layers = false;  // --cpu-layers: every blk.* tensor in host memory (the V4.1 crowded mode of the pass streams whole layers), the statics follow -ngl
     bool cmoe = false;        // keep every routed-expert bank in host memory (stock -cmoe), the rest follows -ngl
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -260,6 +262,8 @@ int main(int argc, char ** argv) {
         else if (a == "--seed") seed = (uint32_t) atoi(next().c_str());
         else if (a == "--greedy") greedy = true;
         else if (a == "--cmoe") cmoe = true;
+        else if (a == "--cpu-layers") cpu_layers = true;
+        else if (a == "--fa-on") fa_on = 1;
         else if (a == "--no-trace") no_trace = true;
         else if (a == "--layer-times") layer_times = true;
         else if (a == "--ub") n_ubatch = atoi(next().c_str());
@@ -273,7 +277,7 @@ int main(int argc, char ** argv) {
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     if (model_path.empty() || prompts_path.empty()) {
-        fprintf(stderr, "usage: route-trace -m model.gguf -p prompts.txt [-o outdir] [-t threads] [-ngl n] [-b batch] [--temp t] [--seed s] [--greedy] [--cmoe] [--no-trace] [--layer-times] [--ub N] [--lm-prefill [--lm-ubatch N] [--lm-segment N] [--lm-min N] [--lm-slots N]] [--prefetch-lead N] [--prefetch-min T]\n");
+        fprintf(stderr, "usage: route-trace -m model.gguf -p prompts.txt [-o outdir] [-t threads] [-ngl n] [-b batch] [--temp t] [--seed s] [--greedy] [--cmoe] [--cpu-layers] [--fa-on] [--no-trace] [--layer-times] [--ub N] [--lm-prefill [--lm-ubatch N] [--lm-segment N] [--lm-min N] [--lm-slots N]] [--prefetch-lead N] [--prefetch-min T]\n");
         return 2;
     }
     auto prompts = read_prompts(prompts_path);
@@ -286,6 +290,10 @@ int main(int argc, char ** argv) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
     llama_model_tensor_buft_override cmoe_ov[2] = { { "\\.ffn_(up|down|gate)_exps", nullptr }, { nullptr, nullptr } };
+    if (cpu_layers) {
+        cmoe_ov[0].pattern = "^blk\\.";
+        cmoe = true;
+    }
     if (cmoe) {
         ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         cmoe_ov[0].buft = cpu_dev ? ggml_backend_dev_buffer_type(cpu_dev) : nullptr;
@@ -365,6 +373,7 @@ int main(int argc, char ** argv) {
         cp.n_threads = n_threads;
         cp.n_threads_batch = n_threads;
         cp.no_perf = true;
+        if (fa_on) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         cp.cb_eval = no_trace ? nullptr : route_cb;
         cp.cb_eval_user_data = no_trace ? nullptr : &st;
         llama_context * ctx = llama_init_from_model(model, cp);

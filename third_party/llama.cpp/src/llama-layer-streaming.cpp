@@ -3451,7 +3451,7 @@ bool llama_layer_streaming::init(const llama_model & model, int n_slots_, int de
     // trunk-layer package descriptor before any device allocation or copy.
     {
         std::string reason;
-        adapter = llama_ls_select_adapter(model.arch, reason);
+        adapter = adapter_override != nullptr ? adapter_override : llama_ls_select_adapter(model.arch, reason);
         model_ref = &model;
         if (adapter == nullptr || adapter->package == nullptr) {
             error_msg = "layer-streaming: " + (reason.empty() ? "no adapter selected" : reason);

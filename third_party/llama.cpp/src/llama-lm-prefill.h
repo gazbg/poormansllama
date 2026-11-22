@@ -122,6 +122,12 @@ struct llama_lm_state {
     // ([dsv4_topk_max, slab_tokens] I32) and the candidate blocks ([dsv4_cand_max, slab_tokens] I32)
     // T-DV-07: the banks read straight from the model files into the slots' pinned staging (llama-lm-prefill.cpp)
     std::unique_ptr<llama_lm_bank_src> bank;
+    // T-DV-08 host slab: two halves of [row, n_tokens] in pinned host memory (kept between passes, grown when a batch is bigger); the device slab then holds one chunk in, one out
+    ggml_backend_buffer_ptr hslab;
+    size_t                 hslab_half   = 0;
+    bool                   hslab_on     = false;    // the running pass uses it
+    int64_t                plan_depth   = 0;        // T-DV-08: position after the batch being acquired (p0 + n); 0 = unknown
+    int64_t                var_depth    = 0;        // T-DV-08: plan_depth of the pass that measured var_meas
     ggml_backend_buffer_ptr dsv4_carry;
     size_t                 dsv4_carry_bytes = 0;
     size_t                 dsv4_pre_half    = 0;

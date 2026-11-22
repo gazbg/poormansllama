@@ -619,6 +619,9 @@ struct LLAMA_API llama_layer_streaming {
     // T-GPLR-01: architecture adapter (package enumeration) + model reference
     // selected in init(); null before init.
     const llama_ls_adapter * adapter = nullptr;
+    // T-DV-08: an adapter chosen by the caller instead of the architecture's registered one (DeepSeek V4.1 crowded mode: the full-layer packages when every layer's weights are in
+    // host memory). Set before init(); nullptr = llama_ls_select_adapter(arch).
+    const llama_ls_adapter * adapter_override = nullptr;
     const llama_model *      model_ref = nullptr;
 
     // validated per-logical-layer package descriptors (index = il, il <
