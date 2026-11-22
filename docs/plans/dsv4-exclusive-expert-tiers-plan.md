@@ -1,0 +1,154 @@
+# DeepSeek V4.1 decode: hybrid MoE fix and exclusive expert tiers (VRAM + RAM + disk)
+
+Status: DRAFT (written 2026-11-22 from the owner's instructions; nothing implemented yet except the crash triage under T-HX-1).
+Related: `docs/plans/deepseek-v41-support-plan.md` (the prefill pass, T-DV-10 hybrid hook, T-DV-11 pool, decisions D-DV-1..33), `docs/layer-residency-sdd.md`.
+Autonomous mode is in effect (owner grant, AGENTS.md): decisions below are the agent's, recorded, reversible; acceptance will be the agent's own.
+
+## 1. Owner instructions this plan answers (2026-11-22)
+
+1. For DeepSeek the fit target is ignored: the full GPU is used. No lower GPUs are targeted. (The crowded-mode bar of the V4.1 plan is withdrawn for DeepSeek: D-DV-34.)
+2. Fix the hybrid MoE mode: `llama-server --hybrid-moe` must not crash with V4.1.
+3. The V4.1 experts (132 GB) are far bigger than VRAM and RAM. Today the VRAM expert cache and the host copy of the same experts overlap (the host side is the OS page cache or the pool). Make the tiers **exclusive**: when an expert leaves VRAM it is copied DOWN into system RAM instead of being freed; what RAM holds and what VRAM holds are different experts, so the capacities add up (about 16 GB of VRAM weights + 50-55 GB of RAM = ~70 GB of the 132 GB of experts). Eviction from RAM goes to disk (the data is immutable, so dropping a RAM copy needs no write). Work out the fastest way to swap (spare slot on one side so a copy down and a copy up run at the same time). Plan first, with the experiments that have to be done.
+
+## 2. Goal and observable outcome
+
+Decode (TG) of DeepSeek V4.1 with `llama-server --hybrid-moe` (and after a layer-major prefill by `--lm-prefill`), on this 24 GB GPU + 61.7 GiB RAM + NVMe machine: starts reliably, produces the same routing and (within hybrid numerics) the same text as stock, and generates faster than the arms that exist today, because a larger share of every token's 240 expert activations (40 layers x 6) is served from VRAM or RAM instead of the disk.
+
+Observable: `moe_hybrid` statistics (per-tier hit counts, swaps per token, disk reads and bytes per token), token anatomy (the engine's timeline line), tokens per second on the fixed decode shape (section 8).
+
+## 3. Facts this plan stands on (all measured or read from the tree; sources named)
+
+| Fact | Value | Source |
+|---|---|---|
+| Routed experts of the file | 132.2 GB = 15,360 experts (40 layers x 384), 8.6 MB average (6.9-10.2 MB by layer: IQ1_S layers 0-19, IQ2_XXS / IQ2_S / IQ2_XS after) | plan section 2, `gguf_extents.py` |
+| An expert = three slices (up, gate, down), contiguous in the engine's cache layout (`nb[2]` stride per expert), NOT adjacent in the file (three reads of ~3 MB) | | `llama-moe-hybrid.cpp:583-631` (`alloc_cache_layer`, `queue_expert`), plan T-DV-04 |
+| VRAM cache today: per layer `slots_l[il] + 1` slots (the last is a zero slot a miss points at), same slice layout as the model's banks | | `llama-moe-hybrid.cpp:583-598` |
+| Promotion = a batched DMA on an auxiliary stream (`submit_dma0`), published only after the copy completed; the victim leaves the published map at once and its slot is overwritten (nothing is kept) | | `llama-moe-hybrid.cpp:100-125, 622-667` |
+| Policy: per expert an EMA score; per token the up to 8 best uncached experts of a layer are paired with the 8 worst cached ones; the B largest gains over all layers are promoted (B = 16 measured) | | header comment `:100-125` |
+| The engine already has a second, disjoint tier (G1: a second GPU): "swaps for tier 1; candidates are the best experts held by neither tier, victims the worst tier-1 experts; an expert the main cache also holds goes first" | precedent for N disjoint tiers | `llama-moe-hybrid.cpp:528, 2735` |
+| Host leg (CPU computes the experts that missed VRAM): the lean leg reads a bank as `data + expert * expert_bytes` (base + stride), so a bank may be any contiguous array of expert slots if the ids it gets are slot indices | | `llama-moe-lean.h:73-96` |
+| `llama_expert_pool` (T-DV-11) is a RAM tier of slices read from the files (unbuffered, 3 readers), addressed like the model tensor through reserved virtual ranges, commit / decommit per page, LRU, NOT page-locked, blocking `acquire` | | `llama-expert-pool.h` |
+| Measured decode (route-trace, 3 short prompts x 96 tokens, steps 9-96, synchronised timer): STOCK 220 ms/token (4.53 tok/s); hybrid 47 slots + lean leg on the OS page cache 160 ms (6.27 tok/s); the same with a 24 GiB pool 182-238 ms (the pool loaded 41-53 GB per prompt, host requests waited 17-59 s in total) | the pool loses to the page cache | plan, rounds 3 / 7 |
+| Hit rate of the VRAM cache: 0.54-0.64 at 47 slots per layer (12% of the experts), short runs | | plan round 7 |
+| Routing replay on V4.1 (5 prompts x 128 tokens, cold-start capped at ~90%): LRU hit 56 / 71 / 80 / 87.5 / 89.8 / 90% at 5 / 10 / 15 / 25 / 40 / 60% of the experts per layer; locality 35% (an expert reused from the previous token); a static hot set from other prompts is weak | | `v41-replay1.txt`, memory `project-dsv4-disk-tier-probe` |
+| Disk: unbuffered NVMe 4.2 ms per expert at queue depth 1, 2.6-2.75 ms at depth 2-8 (3.5-3.7 GB/s); inside a pass only ~2.5-2.85 GB/s | | plan T-DV-04, round 2 |
+| PCIe H2D: 14.4 GB/s pinned (one 3.4 GB bank in ~240 ms); an extra promotion costs ~24 us of GPU / PCIe time through contention with the GPU's small mailbox transactions; a pageable `cudaMemcpyAsync` can take the driver lock while the GPU spins (the G5 deadlock) | the RAM tier must be page-locked | AGENTS.md (G17c, G5, G23) |
+| Pinned memory verified: 28 GiB (M7). RAM: 61.7 GiB total, 32.1 GiB free right now with the owner's applications open (28.7 GiB at plan time). The prefill pass keeps 7.3 GiB of pinned ring while enabled plus a host slab (2-8 GiB) during a pass | 50-55 GiB pinned is NOT proven possible | PowerShell memory query 2026-11-22, plan M7 |
+| The Engram table (105 GB) is read through the mapping with random row reads (24 rows per token in each of 2 layers) and lives in the page cache | competes with a big pinned tier | plan round 8 |
+| A resize of the VRAM cache re-uploads the experts it lost: 13-15 s for 35 slots x 40 layers from pageable host memory; the pass shrinks the cache and regrows it every request | the RAM tier can make this ~1 s (D2H / H2D at 14 GB/s) | server logs `resize:` lines |
+| The `--hybrid-moe` V4.1 server dies ~4 s after the expert cache is sized: `CUDA error: illegal memory access`, reported in `ggml_cuda_flash_attn_ext_mma_f16_case` (an asynchronous error from an earlier kernel). Reproduced with a fixed 8-slot cache (no resize), with `LLAMA_LM_FREE_CTX_SCHED=0`, without `--lm-prefill`, with the round-8 build | pre-existing; route-trace with the same engine works | plan D-DV-33, rounds 21-22, 30 |
+
+## 4. Design (PROPOSED; each point is a decision the agent takes and records, reversible)
+
+### 4.1 Tiers
+
+- **T0 VRAM** (exists): per layer `V_l` expert slots; compute on the GPU.
+- **T1 RAM** (new): per layer `R_l` expert slots in ONE page-locked slab, laid out like the VRAM cache tensors (`r_up[l]`, `r_gate[l]`, `r_down[l]` : `[ne0, ne1, R_l + 1]`, same strides). The host leg computes a RAM-resident expert **in place**, using the slot index as the id (the lean leg needs no change: it is base + stride, the engine remaps ids to slot indices before the request, as it already does for the GPU cache). No transfer is needed to compute an expert that sits in RAM.
+- **T2 disk** (the GGUF shards): read by `llama_expert_source` (unbuffered) into a free T1 slot.
+
+### 4.2 Exclusive (victim-cache) rules
+
+For every (layer, expert) exactly one of: in T0, in T1, on disk only. Immutable weights make a "drop" free; only a T0 -> T1 demotion moves bytes.
+
+- **Miss that sits in T1** (CPU computes it in place now). If the policy promotes it: a SWAP with the T0 victim: victim -> T1 (D2H into a spare T1 slot), newcomer -> T0 (H2D from its T1 slot), the newcomer's old T1 slot becomes the new spare. T1 occupancy is unchanged; no disk, no drop.
+- **Miss that is on disk only.** Read into a free T1 slot (if none is free, the T1 victim, the worst by the T1 score, is dropped: its slot is reused, no write), the CPU computes it from there; promotion to T0 is a separate decision (below) and then a swap as above.
+- **T0 eviction without a promotion partner** (cache shrink for a pass, resize): the evicted experts are demoted into free T1 slots (or dropped if T1 is full and they are the worst).
+- **Drop vs demote.** A T0 victim whose T1 score is worse than the worst T1 resident is dropped instead of demoted (the demotion would only displace a better expert): that is the only case where the D2H copy is skipped.
+
+### 4.3 Swap mechanics (what to measure, E1 / E5)
+
+Per swap one spare slot on one side is enough: take a free T1 slot X; `D2H(victim: T0 slot v -> X)`; `H2D(newcomer: T1 slot s -> T0 slot v)`, ordered so that the H2D into v starts after the D2H out of v finished (one event), the two copies on two streams otherwise overlapping (they use opposite directions of the link and, if the GPU has two copy engines, run together); then publish the newcomer in the VRAM map, free s, publish the victim as a T1 resident in X. A spare slot per in-flight swap, a handful of spare slots per layer (or global) is enough. Alternative orders to compare: spare VRAM slot instead (H2D first into a free T0 slot, then D2H of the victim, the victim's slot becomes the spare); batch several swaps of one layer into one pair of batched DMAs (`cudaMemcpyBatchAsync`-style like `copy_batch_aux`); lazy demotion (D2H when the slot is needed) vs eager.
+
+### 4.4 Sizing and the budget (no fit target for DeepSeek)
+
+- T0: all VRAM left after the model's resident weights (6.5 GB), KV, the decode and pass compute buffers, and a fixed small reserve (flag `--hybrid-moe-reserve-mib`, default 1,024) - about 16 GB of experts = ~1,900 experts = 12% of 15,360. The server's `-fitt` is not consulted for V4.1 (the flag still exists for other models).
+- T1: a flag `--expert-ram-mib`, default `min(55 GiB, available RAM - 6 GiB)`, never below 2 GiB; the prefill ring's 7.3 GiB are either part of this budget (the ring buffers are freed or reused as T1 slots between prompts) or subtracted from it - decided by E4. About 50-55 GB = 5,800-6,400 experts = 38-42%.
+- Together ~51-55% of the experts (~70 GB). Per-layer split uniform to start; a split proportional to each layer's miss pressure is a later experiment (layers differ in skew and in expert size: IQ1_S layers hold 30% more experts per byte).
+
+### 4.5 Promotion into VRAM (what changes, what stays)
+
+The EMA policy and the B-per-token budget stay. New: candidates are the best experts NOT in T0 whether in T1 or on disk; a disk-only candidate is promoted only after it was read into T1 (it is then a T1 resident that wins the next ordinary swap); admission control against one-hit wonders (a minimum score gain, already present as "positive gain"); the swap budget B is shared between promotions and demotions (E5).
+
+### 4.6 Interplay with the prefill pass
+
+- The pass needs ~7-14 GB of device memory (2 slots, rows, scheduler): today the VRAM cache is shrunk before and regrown after every request (13-15 s). With T1 the shrink demotes into T1 and the regrow promotes back (~1-2 s each at PCIe speed): a large per-request saving (T-HX-6).
+- The pass reads every bank once per prompt; it knows which experts the prompt routed to. Seeding T1 / T0 from the prompt's routing histogram (the experts most used by the prompt are the likeliest in decode) costs no extra disk read (E7 offline first).
+
+### 4.7 Non-goals
+
+Lower GPUs and the crowded budget for DeepSeek; HDD (D-DV-8); expert prediction / prefetch of the next token's experts (a separate experiment, noted in AGENTS.md; it is what would hide a disk miss, listed in section 9 as the requirement for the pool to have won); other quantisations; multi-GPU tier 1 changes; changing Qwen / Flint behaviour (the RAM tier is opt-in per flag, default off).
+
+## 5. Capacity and expectation arithmetic (derived, NOT measured; to be replaced by E2)
+
+Per token: 240 expert activations. With T0 at ~12% of the experts and T1 at ~40%: hit in T0 about 55-65% (measured at 47 slots), the T0 + T1 union covers ~52% of experts; with the replay's LRU curve (80% at 15%, 87.5% at 25%, ~90% at 40-60% on 128-token runs, the conservative 256-token V4 Flash figure is 68% at 15%) the union hit fraction is roughly 85-90%, so **10-15% of activations (24-36 experts per token) still go to the disk**, each 2.7-4.2 ms if nothing hides them (65-150 ms per token), against today's 40-46% (96-110 experts, 260-460 ms) when T1 is only the page cache's share. The honest summary: the RAM tier removes most disk reads; what remains is bounded by the disk and by how well the reads overlap with compute. The effect on the host leg: every T1 hit is a CPU compute with no waiting.
+
+## 6. Experiments (each answers one question before the code that depends on it is written)
+
+| # | Question | Method | Decision it makes |
+|---|---|---|---|
+| E1 | Does a D2H copy run concurrently with an H2D copy, and what does it cost the GPU's small transactions? | New bench `tools/hybrid-tier/swap-bench` (GPU mutex): expert-sized (6.9 / 8.6 / 10.2 MB, three slices) copies, pinned slab <-> VRAM slots; sequential vs two streams vs batched; with and without a GPU spin-wait kernel doing mailbox round trips (the G17c effect) | Whether a swap costs max(D2H, H2D) or their sum; the swap budget B; one stream or two |
+| E2 | What hit fractions, swaps and disk reads per token do the policies give? | Host-only simulation (extend `route_replay.py`): 3 tiers, exclusive vs inclusive vs RAM-as-page-cache, capacities (V = 1,900, R = 6,000 experts and sweeps), LRU / EMA (the engine's) / decayed LFU, on LONGER traces (capture 6 prompts x 512 tokens with `route-trace`; the existing 640 steps are cold-start capped) | Whether exclusive beats inclusive at equal RAM and by how much; the per-layer split; the B budget; whether it is worth building |
+| E3 | What does the host leg cost per expert for a RAM-resident expert, by quant type and m? | `test-moe-lean-expert --bench` style on the five type pairs of the file | The latency model for E2 |
+| E4 | How much RAM can be page-locked, and what does it do to the rest? | Pin in 2 GiB steps with the owner's applications as they are, to the first failure or to 55 GiB; time per GiB; available memory and standby cache before / after; whether Windows stays usable; whether the ring can be shared | The default of `--expert-ram-mib`; pinned slab vs pageable + register |
+| E5 | Does the demotion traffic hurt the token (token anatomy)? | In the engine prototype (T-HX-4), the timeline line with demotions on / off at the same promotion rate | Eager vs lazy demotion; B |
+| E6 | What does a squeezed page cache do to Engram decode? | Pin 20 / 35 / 50 GiB (E4 tool) with no experts, run the stock decode path of `route-trace`, count Engram read time | The cap of T1 |
+| E7 | Does seeding from the prompt's routing histogram help the first 64-256 decode tokens? | Offline from traces that include the prompt positions | Whether T-HX-6 includes seeding |
+| E8 | Which swap order is fastest (spare RAM slot first vs spare VRAM slot first; batching 1 / 4 / 16 swaps per layer)? | E1 bench + E5 | The swap implementation |
+
+## 7. Tasks
+
+Each task: dependencies, goal, scope, non-goals, failure contract, steps, acceptance (falsifiable), validation, state updates, escalation. Commit fields are filled when the task lands.
+
+### T-HX-1 Fix the `--hybrid-moe` V4.1 server crash (starts now; no dependency)
+- **Goal.** `llama-server --hybrid-moe` loads V4.1 and answers requests. **Scope.** The cause of the asynchronous illegal memory access seen ~4 s after the expert cache is sized, before any request; the fix in the engine or the server. **Non-goals.** Tiers. **Failure contract.** A refusal stays loud (no silent fallback to non-hybrid).
+- **Known.** Reproduces with a fixed 8-slot cache, `LLAMA_LM_FREE_CTX_SCHED=0`, no `--lm-prefill`, the round-8 build; `route-trace` + the same engine decodes fine (T-DV-10, 5,760 layer-steps with identical routing). The error is reported at the first flash-attention launch after something else corrupted or freed memory.
+- **Steps.** (1) `compute-sanitizer --tool memcheck` of the 8-slot server (queued: `build/dsv4-probe/lm/queue-r31.sh`, log `build/dsv4-probe/srv/hyb8-san.txt`); (2) in parallel read what the server runs between `hybrid_size_cache("start")` and the first health check (a decode? the decision-model init? sampler setup?) and compare with `route-trace`'s sequence (env set by `--hybrid-moe` vs by hand, `-ub`, `-b`, context shape, `llama_set_n_threads`, `--cpu-moe` vs `--cmoe`); (3) bisect by flags (the engine environment that `--hybrid-moe` sets: `LLAMA_MOE_HYBRID*`; `-ub 512` vs 2048; `-np`; kv unified); (4) fix and add a regression check (a start-and-answer smoke).
+- **Acceptance.** (a) 3 consecutive starts answer a 1k-token needle; (b) the same with `--lm-prefill` at 4k and 24k; (c) a ROUTE_CHECK run over >= 5,760 layer-steps: ids and weights EQ, 0 NE (the T-DV-10 standard) through the server path; (d) `test-moe-hybrid-dup-ids` and the host tests 5/5; (e) Qwen hybrid (`--hybrid-moe` on the Qwen MoE) still starts and answers (non-regression).
+- **Escalation.** A cause outside this repository (a driver / CUDA 12.3 PTX JIT issue): record it with the repro and try the sanitizer's `--tool racecheck` / `synccheck`, then a CUDA 13.x build is the owner's install.
+
+### T-HX-2 Experiments E2, E3, E4, E6, E7 (host-only or pinned-memory only), then E1 / E8 (GPU)
+- **Goal.** Measure before building. **Acceptance.** Each experiment's table row is answered with a recorded number and the decision it makes; E2 states the exclusive-vs-inclusive gain at equal RAM in the units of section 8 and the plan is revised (or the exclusive design is declared not valuable with its requirements) BEFORE T-HX-4 starts.
+- **Validation.** Tools and raw outputs under `tools/hybrid-tier/` and `build/dsv4-probe/tier/` (untracked); results in section 10.
+
+### T-HX-3 RAM tier slab and the host leg on slot ids (inclusive baseline)
+- **Depends.** T-HX-1, E4. **Goal.** A page-locked per-layer slab of expert slots, a free list, a map `expert -> slot`, the host leg computing from it with remapped ids, disk reads filling free slots through `llama_expert_source` into slots, promotions to VRAM copying FROM the slab; T1 keeps what it has loaded (inclusive: T0 victims are dropped as today). **Why first.** It isolates "an explicit pinned RAM tier replacing the page cache" (the pool lost to the page cache; this is the version that must win) from the exclusivity change.
+- **Failure contract.** A host request for an expert that is neither in T1 nor loadable fails loudly with the extent; a stale slot is never read (generation or pin counts per slot).
+- **Acceptance.** Same routing identity as T-HX-1(c); the arm HYB-TIER-INCL measured against HYB-PC (page cache) at the same RAM budget; report TG, hit fractions, disk bytes per token. No bar on the speed (it is the baseline of T-HX-4), but a result below HYB-PC is itself the finding that decides whether the slab is worth keeping.
+
+### T-HX-4 Exclusive tiers (demotion and swap)
+- **Depends.** T-HX-3, E1, E2, E8. **Goal.** The rules of 4.2 / 4.3: D2H demotion into a spare slot, the paired swap, drops only per the score rule, shrink / resize through demotion.
+- **Invariants (checked by counters, fail loudly).** No expert is resident in T0 and T1 at the same time once its swap completed (`dup_events == 0` after quiescence; in-flight duplicates are bounded by the number of spare slots); every slot is on exactly one list (resident / free / in flight): the accounting is exact at shutdown; routing identity unchanged.
+- **Acceptance.** HYB-TIER-EXCL against HYB-TIER-INCL and HYB-PC under section 8. The design is kept only if it passes the bars; otherwise the requirements for it to bring value are recorded.
+
+### T-HX-5 Disk path: non-blocking fills and admission
+- **Depends.** T-HX-3. **Goal.** A disk-only miss no longer stalls the token while one blocking `acquire` reads: reads are issued as soon as the router's ids are known (the router runs before the experts), several in flight, the CPU computes the experts that are already resident while the rest arrive; a read destined for a free T1 slot only. **Acceptance.** Host-request wait time per token falls by a recorded fraction against T-HX-3 on the same prompts; no change in routing identity.
+
+### T-HX-6 Prefill / decode interplay
+- **Depends.** T-HX-4. **Goal.** The pass's shrink and regrow of the VRAM cache go through T1 (resize cost 13-15 s -> ~1-2 s measured); the pass's pinned ring is shared with T1 (the freed ring buffers become T1 slots between prompts) per E4; optional seeding from the prompt histogram per E7. **Acceptance.** Per-request overhead around a pass measured before / after; the prefill numbers of the V4.1 plan do not regress (24k needle <= 55 s, 50k one batch <= 95 s); TG on the first 64 tokens after a pass.
+
+## 8. Acceptance contract (written before the first run of any criterion; a change is a dated decision made before the rerun)
+
+- **X1 Starts and answers** (T-HX-1 acceptance a-e).
+- **X2 Equality.** Routing ids and weights identical to the stock router (ROUTE_CHECK, >= 5,760 layer-steps, 0 NE); first-token top-5 within the hybrid noise (0.25 nats on p1k / pp2k against STOCK); coherent text on 3 prompts. No equality of text is claimed beyond that (the hybrid decode is residency-dependent, AGENTS.md G33-G36).
+- **X3 Exclusivity and accounting** (T-HX-4 invariants) - zero violations in a 3 x 256-token soak.
+- **X4 Speed.** Decode shape: the V4.1 chat-templated 19,3k-token web prompt (`tests/WebPageTest 10kcontext.txt`) prefilled by the pass, then 64 greedy tokens (steps 9-64 reported; the owner's decode test shape: max context in the command, ~10k prompt, ~50 tokens), mains power (checked), GPU free (checked before and after), arms in A B B A order, counterbalanced, >= 3 prompts, median ms/token and the p95, plus disk bytes per token, per-tier hits, swaps per token. Arms: STOCK (`--cpu-moe`, mapping); HYB-PC (the engine on the page cache, T1 off, today's best: 160 ms/token on short prompts); HYB-TIER-INCL; HYB-TIER-EXCL. **Bars:** HYB-TIER-EXCL >= 1.10x HYB-TIER-INCL AND >= 1.10x HYB-PC in tokens per second (same RAM budget, same VRAM budget); disk bytes per token of EXCL <= 0.80x of INCL. If the bars are missed the exclusive design is recorded as not (yet) valuable with the measured requirements, which is a legitimate acceptance outcome.
+- **X5 Defaults.** Without the new flags every other model's behaviour (Qwen, Flint) and V4.1's current server paths are unchanged: the Qwen hybrid smoke and the host tests are rerun.
+- **Claims allowed.** Only measured ratios on this machine for the listed arms; no quality claim; no claim for other quantisations or GPUs.
+
+## 9. Risks and unknowns
+
+1. **Pinned 50-55 GiB may not be possible** with the owner's applications open (32 GiB free now; M7 proved 28 GiB). Mitigations: E4 first; the budget is a flag with a computed default; a smaller tier still works (the design degrades to the VRAM + smaller RAM).
+2. **The Engram table's page cache** and the prefill ring compete with the tier for RAM (E6, E4).
+3. **Contention.** Extra D2H traffic may hurt the GPU's small mailbox transactions and the host-leg handshake (E1, E5); the G5 rule stays: the copy thread makes the CUDA calls, the engine thread makes none.
+4. **A disk miss cannot be hidden without prediction.** The pool lost because misses blocked the host request; T-HX-5 reduces the blocking, prediction would remove it. If E2 shows the remaining disk misses dominate, an expert-prediction experiment becomes the next plan (owner approval is not needed in autonomous mode, but it is out of this plan's scope).
+5. **Per-layer slot arithmetic.** Expert sizes differ by layer (6.9-10.2 MB): slots are per layer, the byte budget is global; the split is a tunable.
+6. **CUDA 12.3 PTX build.** Every GPU number carries the lazy kernel-load and non-native-code caveats; a native build could change the host / GPU balance.
+
+## 10. Decision log and results
+
+- **D-HX-1 (2026-11-22, owner instruction).** DeepSeek ignores `--fit-target`: the VRAM expert cache takes all free VRAM minus a fixed reserve. No lower GPUs. Reversible: yes.
+- **D-HX-2 (2026-11-22, autonomous).** The RAM tier is a page-locked slab of per-layer expert slots addressed by slot index (not reserved virtual ranges with page commit as the pool): the host leg and the DMA need stable pinned memory; the pool's commit / decommit scheme cannot be page-locked per slice. Reversible: yes.
+- **D-HX-3 (2026-11-22, autonomous).** Build in two steps: T-HX-3 (explicit pinned inclusive tier) before T-HX-4 (exclusivity), so that the value of the slab and the value of exclusivity are measured separately. Reversible: yes.
+- **D-HX-4 (2026-11-22, autonomous).** The hybrid server crash (T-HX-1) is fixed first and independent of the tier design; experiments that need no server use `route-trace`.
+
+Results: none yet (the sanitizer run of T-HX-1 is queued; see the plan's state entry when it lands).
