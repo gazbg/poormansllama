@@ -985,7 +985,51 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
+    {
+        const cudaError_t me = cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread);
+        if (me != cudaSuccess) {
+            // say which tensor (a failure here was reported as a bare "invalid argument")
+            cudaPointerAttributes pa = {};
+            const cudaError_t pe = cudaPointerGetAttributes(&pa, (char *) tensor->data + offset);
+            (void) cudaGetLastError();
+            GGML_LOG_ERROR("memset_tensor failed (%s): tensor '%s' type %s ne [%lld %lld %lld %lld] nb [%zu %zu %zu %zu] data %p, offset %zu size %zu, buffer size %zu base %p; pointer query %s type %d device %d\n",
+                           cudaGetErrorName(me), tensor->name, ggml_type_name(tensor->type), (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2], (long long) tensor->ne[3],
+                           tensor->nb[0], tensor->nb[1], tensor->nb[2], tensor->nb[3], tensor->data, offset, size, ggml_backend_buffer_get_size(buffer), ggml_backend_buffer_get_base(buffer),
+                           cudaGetErrorName(pe), pe == cudaSuccess ? (int) pa.type : -1, pe == cudaSuccess ? pa.device : -1);
+            // which variant works? (diagnostic only)
+            int cur_dev = -1;
+            (void) cudaGetDevice(&cur_dev);
+            const cudaError_t e_sync = cudaMemset((char *) tensor->data + offset, value, size);
+            (void) cudaGetLastError();
+            const cudaError_t e_s0 = cudaMemsetAsync((char *) tensor->data + offset, value, size, nullptr);
+            (void) cudaGetLastError();
+            unsigned int sflags = 0;
+            const cudaError_t e_fl = cudaStreamGetFlags(cudaStreamPerThread, &sflags);
+            (void) cudaGetLastError();
+            GGML_LOG_ERROR("memset_tensor retry: cudaMemset %s, memsetAsync on stream 0 %s, per-thread stream flags %s (%u), current device %d, buffer device %d\n", cudaGetErrorName(e_sync),
+                           cudaGetErrorName(e_s0), cudaGetErrorName(e_fl), sflags, cur_dev, ctx->device);
+            {
+                // where inside the range does it fail, and what does the driver think the allocation is?
+                char * p0 = (char *) tensor->data + offset;
+                CUdeviceptr abase = 0;
+                size_t      asize = 0;
+                const CUresult rr = cuMemGetAddressRange(&abase, &asize, (CUdeviceptr) p0);
+                const cudaError_t e_first = cudaMemset(p0, value, 1);
+                (void) cudaGetLastError();
+                const cudaError_t e_mid = cudaMemset(p0 + size/2, value, 1);
+                (void) cudaGetLastError();
+                const cudaError_t e_last = cudaMemset(p0 + size - 1, value, 1);
+                (void) cudaGetLastError();
+                const cudaError_t e_256 = cudaMemset(p0, value, 256);
+                (void) cudaGetLastError();
+                GGML_LOG_ERROR("memset_tensor probe: cuMemGetAddressRange rc %d base %p size %zu; 1 byte at +0 %s, at +size/2 %s, at +size-1 %s; 256 bytes at +0 %s\n", (int) rr, (void *) abase, asize,
+                               cudaGetErrorName(e_first), cudaGetErrorName(e_mid), cudaGetErrorName(e_last), cudaGetErrorName(e_256));
+            }
+            GGML_UNUSED(e_sync);
+            GGML_UNUSED(e_s0);
+            CUDA_CHECK(me);     // diagnostic only: the failure stays loud
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
@@ -5526,6 +5570,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                {
+                    // LLAMA_CUDA_NODE_SYNC=1 (diagnostic, with GGML_CUDA_DISABLE_GRAPHS=1): wait for every node and report the first one whose kernels failed
+                    static const bool node_sync = getenv("LLAMA_CUDA_NODE_SYNC") != nullptr && atoi(getenv("LLAMA_CUDA_NODE_SYNC")) != 0;
+                    if (node_sync && !use_cuda_graph) {
+                        const cudaError_t se = cudaStreamSynchronize(cuda_ctx->stream());
+                        if (se != cudaSuccess) {
+                            GGML_LOG_ERROR("node-sync: %s after node '%s' (%s), src0 '%s' [%s], src1 '%s', n_nodes %d: %s\n", cudaGetErrorName(se), node->name, ggml_op_name(node->op),
+                                           node->src[0] ? node->src[0]->name : "-", node->src[0] ? ggml_type_name(node->src[0]->type) : "-", node->src[1] ? node->src[1]->name : "-",
+                                           cgraph->n_nodes, cudaGetErrorString(se));
+                            GGML_ABORT("node-sync: a node failed");
+                        }
+                    }
+                }
 
                 if (stream_mark) {
                     g_stream_mark_fn(g_stream_mark_user, node, 1);
@@ -6140,6 +6197,21 @@ void ggml_backend_cuda_memcpy_1d_aux(ggml_backend_t backend, void * dst, const v
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);   // a thread may serve two devices (the second expert tier)
     CUDA_CHECK(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, cuda_ctx->stream(cuda_ctx->device, 1)));
+    {
+        // LLAMA_CUDA_AUX_SYNC=1 (diagnostic): wait for every auxiliary copy and report the first one that failed, with its pointers
+        static const bool aux_sync = getenv("LLAMA_CUDA_AUX_SYNC") != nullptr && atoi(getenv("LLAMA_CUDA_AUX_SYNC")) != 0;
+        if (aux_sync) {
+            const cudaError_t se = cudaStreamSynchronize(cuda_ctx->stream(cuda_ctx->device, 1));
+            if (se != cudaSuccess) {
+                cudaPointerAttributes pa = {};
+                const cudaError_t pe = cudaPointerGetAttributes(&pa, dst);
+                (void) cudaGetLastError();
+                GGML_LOG_ERROR("aux-sync: %s on the auxiliary copy dst %p src %p nbytes %zu (dst pointer attributes: %s, type %d)\n", cudaGetErrorName(se), dst, src, nbytes,
+                               cudaGetErrorName(pe), pe == cudaSuccess ? (int) pa.type : -1);
+                GGML_ABORT("aux-sync: an auxiliary copy failed");
+            }
+        }
+    }
 }
 
 void ggml_backend_cuda_event_record_aux(ggml_backend_t backend, ggml_backend_event_t event) {

@@ -2405,6 +2405,23 @@ extern bool llama_lm_prefill_pending;   // G32 (llama-lm-prefill.cpp): the layer
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     const int64_t tp0 = ggml_time_us();
     int64_t tp1 = tp0, tp2 = tp0, tp3 = tp0, tp4 = tp0, tp5 = 0;
+    {
+        // LLAMA_DECODE_TRACE=1: one WARN line per decode call (who decodes at server start-up?)
+        static const bool dec_trace = getenv("LLAMA_DECODE_TRACE") != nullptr && atoi(getenv("LLAMA_DECODE_TRACE")) != 0;
+        if (dec_trace) {
+            std::string fl;
+            for (const auto & tk : batch_inp.tokens) {
+                char b[96];
+                snprintf(b, sizeof(b), " [id %d out %d embd %d state %d dec %d nseq %d pos %d]", (int) tk.id, (int) tk.output, (int) tk.has_embd, (int) tk.has_state, (int) tk.decision_order, (int) tk.seq_ids.size(), (int) tk.pos[0]);
+                fl += b;
+                if (fl.size() > 600) {
+                    break;
+                }
+            }
+            LLAMA_LOG_WARN("decode-trace: n_tokens %d, n_embd %d, n_embd_state %d, n_outputs_max %d, memory %s:%s\n", (int) batch_inp.tokens.size(), (int) batch_inp.n_embd,
+                           (int) batch_inp.n_embd_state, (int) cparams.n_outputs_max, memory ? "yes" : "no", fl.c_str());
+        }
+    }
 
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);

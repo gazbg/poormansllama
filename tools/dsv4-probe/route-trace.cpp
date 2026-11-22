@@ -246,6 +246,8 @@ int main(int argc, char ** argv) {
     int lm_ubatch = 2048, lm_segment = 16384, lm_min = 1024, lm_slots = 2;
     bool layer_times = false;   // --layer-times: print the seconds between router callbacks (one value per layer) of every prefill sweep
     bool no_trace = false;     // no cb_eval: the library installs its own debug callbacks (LLAMA_MOE_HYBRID_ROUTE_CHECK, LLAMA_DEBUG_LAYER_HASH)
+    int outputs_max = -1;     // --outputs-max N: cparams.n_outputs_max (the server sets 1)
+    int min_ctx = 0;          // --ctx N: a context of at least N tokens (the server uses 8192; the default here is the prompt plus the prediction)
     int fa_on = 0;            // --fa-on: flash attention ENABLED instead of auto (crowded mode: the stock fit puts FA on the CPU when the layer weights are host-resident)
     bool cpu_layers = false;  // --cpu-layers: every blk.* tensor in host memory (the V4.1 crowded mode of the pass streams whole layers), the statics follow -ngl
     bool cmoe = false;        // keep every routed-expert bank in host memory (stock -cmoe), the rest follows -ngl
@@ -264,6 +266,8 @@ int main(int argc, char ** argv) {
         else if (a == "--cmoe") cmoe = true;
         else if (a == "--cpu-layers") cpu_layers = true;
         else if (a == "--fa-on") fa_on = 1;
+        else if (a == "--ctx") min_ctx = atoi(next().c_str());
+        else if (a == "--outputs-max") outputs_max = atoi(next().c_str());
         else if (a == "--no-trace") no_trace = true;
         else if (a == "--layer-times") layer_times = true;
         else if (a == "--ub") n_ubatch = atoi(next().c_str());
@@ -367,12 +371,13 @@ int main(int argc, char ** argv) {
         st.max_tok = n_prompt + pb.n_predict;
 
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = (uint32_t) (n_prompt + pb.n_predict + 16);
+        cp.n_ctx = (uint32_t) std::max<int>(n_prompt + pb.n_predict + 16, min_ctx);
         cp.n_batch = (uint32_t) n_batch;
         cp.n_ubatch = (uint32_t) (n_ubatch > 0 ? n_ubatch : n_batch);
         cp.n_threads = n_threads;
         cp.n_threads_batch = n_threads;
         cp.no_perf = true;
+        if (outputs_max >= 0) cp.n_outputs_max = (uint32_t) outputs_max;
         if (fa_on) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         cp.cb_eval = no_trace ? nullptr : route_cb;
         cp.cb_eval_user_data = no_trace ? nullptr : &st;
