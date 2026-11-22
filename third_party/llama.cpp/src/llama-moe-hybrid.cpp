@@ -1185,6 +1185,11 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
             queue_expert(il, e, s);
         }
         submit_dma();
+        if (pool) {
+            // T-DV-11: one layer's slices pinned at a time (all layers at once would pin n_slot x n_layer slices, ~22 GiB at 47 slots)
+            ggml_backend_cuda_aux_synchronize(cuda);
+            pool_release_pins();
+        }
     }
     ggml_backend_cuda_aux_synchronize(cuda);
     pool_release_pins();

@@ -23,6 +23,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <cfloat>
 #include <cstring>
 #include <numeric>
 #include <sstream>
@@ -852,7 +853,8 @@ static void dsv4_set_kq_mask(
         ggml_tensor * dst,
         const llama_kv_cache_dsv4_context::comp_plan & plan,
         uint32_t n_tokens,
-        int64_t n_stream) {
+        int64_t n_stream,
+        bool fast = false) {
     if (!dst || !dst->buffer) {
         return;
     }
@@ -867,7 +869,27 @@ static void dsv4_set_kq_mask(
     GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) n_tokens);
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
-    if (dst->type == GGML_TYPE_F32) {
+    if (fast) {
+        // layer-major pass (T-DV-07c): the same values, written row by row as two blocks: a mask of a deep chunk is n_comp x n_tokens (up to ~200 MB at 25k), refilled for every piece
+        const int64_t ne0 = dst->ne[0];
+        if (dst->type == GGML_TYPE_F32) {
+            float * data = (float *) dst->data;
+            for (int64_t i = 0; i < (int64_t) n_tokens; ++i) {
+                const int64_t nv = std::min<int64_t>(std::max<int32_t>(plan.n_visible[i], 0), ne0);
+                std::fill_n(data + i*ne0, nv, 0.0f);
+                std::fill_n(data + i*ne0 + nv, ne0 - nv, -INFINITY);
+            }
+        } else {
+            ggml_fp16_t * data = (ggml_fp16_t *) dst->data;
+            const ggml_fp16_t fp16_ninf = llama_cast<ggml_fp16_t>(-INFINITY);
+            const ggml_fp16_t fp16_zero = llama_cast<ggml_fp16_t>(0.0f);
+            for (int64_t i = 0; i < (int64_t) n_tokens; ++i) {
+                const int64_t nv = std::min<int64_t>(std::max<int32_t>(plan.n_visible[i], 0), ne0);
+                std::fill_n(data + i*ne0, nv, fp16_zero);
+                std::fill_n(data + i*ne0 + nv, ne0 - nv, fp16_ninf);
+            }
+        }
+    } else if (dst->type == GGML_TYPE_F32) {
         float * data = (float *) dst->data;
 
         for (int64_t i = 0; i < (int64_t) n_tokens; ++i) {
@@ -961,7 +983,8 @@ static void dsv4_set_comp_inputs(
         const char * name,
         bool debug,
         uint32_t n_tokens,
-        int64_t n_stream) {
+        int64_t n_stream,
+        bool fast_mask = false) {
     dsv4_set_i32(inp.state_pos, plan.state_pos);
     dsv4_set_i32(inp.state_persist_src_idxs, plan.state_persist_src_idxs);
     dsv4_set_i32(inp.state_persist_dst_idxs, plan.state_persist_dst_idxs);
@@ -972,7 +995,17 @@ static void dsv4_set_comp_inputs(
     dsv4_set_i32(inp.state_read_idxs, plan.state_read_idxs);
     dsv4_set_i64(inp.state_write_idxs, plan.state_write_idxs);
     dsv4_set_i32(inp.state_write_pos, plan.state_write_pos);
-    dsv4_set_kq_mask(inp.kq_mask, plan, n_tokens, n_stream);
+    if (inp.nvis != nullptr) {
+        if (inp.nvis->buffer != nullptr) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(inp.nvis->buffer) && inp.nvis->ne[1]*inp.nvis->ne[3] == (int64_t) n_tokens);
+            float * dst = (float *) inp.nvis->data;
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                dst[i] = (float) plan.n_visible[i];
+            }
+        }
+    } else {
+        dsv4_set_kq_mask(inp.kq_mask, plan, n_tokens, n_stream, fast_mask);
+    }
 
     if (debug || dsv4_compress_debug()) {
         LLAMA_LOG_INFO("%s: %s n_tokens=%u, n_stream=%d, state_persist_dst=%s, state_write_pos=%s\n",
@@ -1047,7 +1080,8 @@ static void dsv4_build_comp_inputs(
         const llama_kv_cache_dsv4_context::comp_plan & plan,
         const char * name,
         const llama_cparams & cparams,
-        int64_t n_stream) {
+        int64_t n_stream,
+        bool device_mask = false) {
     inp.state_pos = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_pos.size(), std::string("dsv4_") + name + "_state_pos");
     inp.state_persist_src_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_persist_src_idxs.size(), std::string("dsv4_") + name + "_state_persist_src_idxs");
     inp.state_persist_dst_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_persist_dst_idxs.size(), std::string("dsv4_") + name + "_state_persist_dst_idxs");
@@ -1065,9 +1099,24 @@ static void dsv4_build_comp_inputs(
         GGML_ASSERT(n_stream > 0);
         GGML_ASSERT(n_tokens%n_stream == 0);
 
-        inp.kq_mask = ggml_new_tensor_4d(ctx, (strcmp(name, "lid") != 0 && cparams.flash_attn) || (strcmp(name, "lid") == 0 && cparams.fused_lid) ? GGML_TYPE_F16 : GGML_TYPE_F32, plan.n_kv, n_tokens/n_stream, 1, n_stream);
-        ggml_set_input(inp.kq_mask);
-        ggml_set_name(inp.kq_mask, (std::string("dsv4_") + name + "_kq_mask").c_str());
+        const ggml_type mtype = (strcmp(name, "lid") != 0 && cparams.flash_attn) || (strcmp(name, "lid") == 0 && cparams.fused_lid) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        if (device_mask && mtype == GGML_TYPE_F16) {
+            // T-DV-07c: mask[j, i] = 0 when j < n_visible[i], else -inf. (n_visible[i] - j) > 0 <=> visible; step() gives 1 / 0, scaled to 0 / -FLT_MAX, and the cast to F16 makes
+            // -FLT_MAX the same -inf the host fill writes (an F32 mask keeps the host fill: -FLT_MAX is not -inf there)
+            inp.nvis = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, n_tokens/n_stream, 1, n_stream);
+            ggml_set_input(inp.nvis);
+            ggml_set_name(inp.nvis, (std::string("dsv4_") + name + "_nvis").c_str());
+            ggml_tensor * ar = ggml_reshape_4d(ctx, ggml_arange(ctx, 0.0f, (float) plan.n_kv, 1.0f), plan.n_kv, 1, 1, 1);
+            ggml_tensor * nv = ggml_repeat_4d(ctx, inp.nvis, plan.n_kv, n_tokens/n_stream, 1, n_stream);
+            ggml_tensor * m  = ggml_step(ctx, ggml_sub(ctx, nv, ar));
+            m = ggml_scale_bias(ctx, m, FLT_MAX, -FLT_MAX);
+            inp.kq_mask = ggml_cast(ctx, m, GGML_TYPE_F16);
+            ggml_set_name(inp.kq_mask, (std::string("dsv4_") + name + "_kq_mask_dev").c_str());
+        } else {
+            inp.kq_mask = ggml_new_tensor_4d(ctx, mtype, plan.n_kv, n_tokens/n_stream, 1, n_stream);
+            ggml_set_input(inp.kq_mask);
+            ggml_set_name(inp.kq_mask, (std::string("dsv4_") + name + "_kq_mask").c_str());
+        }
     }
 }
 
@@ -1127,9 +1176,9 @@ void llm_graph_input_dsv4::set_input(const llama_ubatch * ubatch) {
     inp_raw->mctx = mctx->get_raw();
     inp_raw->set_input(ubatch);
 
-    dsv4_set_comp_inputs(inp_csa, plan_csa, "csa", debug > 0, ubatch->n_tokens, n_stream);
-    dsv4_set_comp_inputs(inp_hca, plan_hca, "hca", debug > 0, ubatch->n_tokens, n_stream);
-    dsv4_set_comp_inputs(inp_lid, plan_lid, "lid", debug > 0, ubatch->n_tokens, n_stream);
+    dsv4_set_comp_inputs(inp_csa, plan_csa, "csa", debug > 0, ubatch->n_tokens, n_stream, fast_mask);
+    dsv4_set_comp_inputs(inp_hca, plan_hca, "hca", debug > 0, ubatch->n_tokens, n_stream, fast_mask);
+    dsv4_set_comp_inputs(inp_lid, plan_lid, "lid", debug > 0, ubatch->n_tokens, n_stream, fast_mask);
 
     if (inp_csa.k_rot && inp_csa.k_rot->buffer) {
         mctx->get_csa()->set_input_k_rot(inp_csa.k_rot);
@@ -4158,10 +4207,13 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
 
     inp_raw->self_k_rot = raw_ctx->build_input_k_rot(ctx0);
     auto inp = std::make_unique<llm_graph_input_dsv4>(cparams, std::move(inp_raw), mctx_cur);
+    inp->fast_mask = lm != nullptr;     // the layer-major pass only; the stock path keeps its fill
 
-    dsv4_build_comp_inputs(ctx0, inp->inp_csa, mctx_cur->get_csa_plan(ubatch), "csa", cparams, n_stream);
-    dsv4_build_comp_inputs(ctx0, inp->inp_hca, mctx_cur->get_hca_plan(ubatch), "hca", cparams, n_stream);
-    dsv4_build_comp_inputs(ctx0, inp->inp_lid, mctx_cur->get_lid_plan(ubatch), "lid", cparams, n_stream);
+    static const bool dev_mask_env = getenv("LLAMA_LM_DEVICE_MASK") == nullptr || atoi(getenv("LLAMA_LM_DEVICE_MASK")) != 0;
+    const bool dev_mask = lm != nullptr && dev_mask_env;     // the layer-major pass only
+    dsv4_build_comp_inputs(ctx0, inp->inp_csa, mctx_cur->get_csa_plan(ubatch), "csa", cparams, n_stream, dev_mask);
+    dsv4_build_comp_inputs(ctx0, inp->inp_hca, mctx_cur->get_hca_plan(ubatch), "hca", cparams, n_stream, dev_mask);
+    dsv4_build_comp_inputs(ctx0, inp->inp_lid, mctx_cur->get_lid_plan(ubatch), "lid", cparams, n_stream, dev_mask);
     inp->inp_csa.k_rot = mctx_cur->get_csa()->build_input_k_rot(ctx0);
     inp->inp_hca.k_rot = mctx_cur->get_hca()->build_input_k_rot(ctx0);
     inp->inp_lid.k_rot = mctx_cur->get_lid()->build_input_k_rot(ctx0);

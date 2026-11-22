@@ -2180,10 +2180,22 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
         return false;
     }
     const bool pre_read = bank_reader && (staging != nullptr || bank_release) && !copy_src_registered && pool_base == nullptr;
+    // T-DV-07b: a ring buffer taken below goes back on EVERY way out of this function (a failed copy included): a leaked buffer would leave the reader's next take() waiting forever
+    struct ring_release_t {
+        std::function<void()> f;
+        ~ring_release_t() { if (f) { f(); } }
+    } ring_release;
     if (pre_read) {
         const size_t cap = slot.buf_staging ? ggml_backend_buffer_get_size(slot.buf_staging.get()) : 0;
         std::string rerr;
-        if (!bank_reader(il, pkg, staging, cap, rd_src, rerr) || rd_src.size() != pkg.members.size()) {
+        const bool took = bank_reader(il, pkg, staging, cap, rd_src, rerr);
+        if (took && bank_release) {
+            ring_release.f = [this, il]() {
+                ls_stage_drain();     // the ring may refill that buffer only once these copies have completed
+                bank_release(il);
+            };
+        }
+        if (!took || rd_src.size() != pkg.members.size()) {
             error_msg = "bank reader failed for logical layer " + std::to_string(il) + ": " + (rerr.empty() ? std::string("member count mismatch") : rerr);
             *staged_out = 0;
             return false;
@@ -2261,11 +2273,6 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
     if (span_src33 != nullptr) {
         if (!submit(span33, span_src33, span_staged33)) { *staged_out = staging_off; return false; }
         span_src33 = nullptr;
-    }
-    if (pre_read && bank_release) {
-        // T-DV-07b: the bytes came from the reader's ring: it may refill that buffer only once these copies have completed
-        ls_stage_drain();
-        bank_release(il);
     }
     recon_end_bank();
     *staged_out = staging_off;

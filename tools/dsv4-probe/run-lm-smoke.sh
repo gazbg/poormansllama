@@ -5,10 +5,13 @@
 # Prints per arm: the verdict, the prefill line, the first-token top-5 line and the generated text (the .json of the trace dir).
 set -u
 RT="$1"; PROMPTS="$2"; OUT="$3"; MODEL="$4"; shift 4
-unset CUDA_VISIBLE_DEVICES LLAMA_MOE_HYBRID LLAMA_MOE_HYBRID_ROUTE_CHECK LLAMA_MOE_HYBRID_LEAN
+# only the GPU mask and the debug route check are cleared: the hybrid / pool / pass variables an arm sets on the command line must reach the binary
+# (until 2026-11-22 this line also unset LLAMA_MOE_HYBRID and LLAMA_MOE_HYBRID_LEAN, which silently turned every "hybrid" arm into a stock arm)
+unset CUDA_VISIBLE_DEVICES LLAMA_MOE_HYBRID_ROUTE_CHECK
 for spec in "$@"; do
     arm="${spec%%:*}"; extra="${spec#*:}"
     mkdir -p "$OUT/$arm"
+    echo "arm $arm env: LLAMA_MOE_HYBRID=${LLAMA_MOE_HYBRID:-} LEAN=${LLAMA_MOE_HYBRID_LEAN:-} POOL_MIB=${LLAMA_MOE_HYBRID_POOL_MIB:-} HOST_SLAB=${LLAMA_LM_HOST_SLAB:-}" > "$OUT/$arm/env.txt"
     CMD="\"$RT/route-trace.exe\" -m \"$MODEL\" -p \"$PROMPTS\" -o \"$OUT/$arm\" -t 16 -ngl 99 --cmoe --greedy --no-trace $extra > \"$OUT/$arm/out.txt\" 2>&1"
     powershell.exe -NoProfile -File tools/with-gpu-lock.ps1 -Command "$CMD" -VerdictTag "dsv41-lm-$arm" -AllowUnprovenanced -TimeoutSeconds 3600 > "$OUT/$arm/wrap.log" 2>&1
     echo "== $arm ($extra): $(grep -a Verdict "$OUT/$arm/wrap.log" | cut -c1-30)"

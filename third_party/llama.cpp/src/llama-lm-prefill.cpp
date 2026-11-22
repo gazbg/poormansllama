@@ -30,6 +30,7 @@
 #include "llama-expert-source.h"
 #include "gguf.h"
 #include <unordered_map>
+#include <deque>
 #include "llama-layer-streaming.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
@@ -141,7 +142,8 @@ static bool lm_bank_src_open(const std::vector<std::string> & paths, llama_lm_ba
 // fill `staging` with the members of one package: each member starts on a 4 KiB boundary (an unbuffered read needs an aligned address), the reader widens its
 // extent to whole sectors, so a member's bytes begin `skew` bytes into its region. Requests are cut at 64 MiB in FILE coordinates (aligned), so neighbouring requests
 // never write over each other's bytes and the reader threads run in parallel.
-static bool lm_bank_read(llama_lm_bank_src & bs, int il, const llama_ls_package & pkg, char * staging, size_t cap, std::vector<const char *> & srcs, std::string & err) {
+static bool lm_bank_plan(llama_lm_bank_src & bs, int il, const llama_ls_package & pkg, char * staging, size_t cap, std::vector<const char *> & srcs,
+                         std::vector<llama_expert_source::request> & reqs, std::string & err) {
     constexpr uint64_t AL = llama_expert_source::ALIGN;
     constexpr uint64_t CH = (uint64_t) 64 << 20;
     if (((uintptr_t) staging % AL) != 0) {
@@ -149,7 +151,7 @@ static bool lm_bank_read(llama_lm_bank_src & bs, int il, const llama_ls_package 
         return false;
     }
     srcs.assign(pkg.members.size(), nullptr);
-    std::vector<llama_expert_source::request> reqs;
+    reqs.clear();
     size_t off = 0;
     for (size_t i = 0; i < pkg.members.size(); ++i) {
         const ggml_tensor * t = pkg.members[i].src;
@@ -185,6 +187,14 @@ static bool lm_bank_read(llama_lm_bank_src & bs, int il, const llama_ls_package 
         }
         off += region;
     }
+    return true;
+}
+
+static bool lm_bank_read(llama_lm_bank_src & bs, int il, const llama_ls_package & pkg, char * staging, size_t cap, std::vector<const char *> & srcs, std::string & err) {
+    std::vector<llama_expert_source::request> reqs;
+    if (!lm_bank_plan(bs, il, pkg, staging, cap, srcs, reqs, err)) {
+        return false;
+    }
     const int64_t t0 = ggml_time_us();
     if (!reqs.empty() && !bs.src.read(reqs.data(), reqs.size(), err)) {
         return false;
@@ -216,52 +226,113 @@ bool llama_lm_bank_src::start_ring(int n_ring, size_t cap, const std::vector<lla
 }
 
 void llama_lm_bank_src::reader_loop() {
-    for (;;) {
-        int j = -1, il = -1;
-        {
-            std::unique_lock<std::mutex> lk(rm);
-            rcv.wait(lk, [&] {
-                if (stop) {
-                    return true;
-                }
-                if (!sweep_on || next >= order.size() || !ring_err.empty()) {
-                    return false;
-                }
-                for (const auto & r : ring) {
-                    if (r.state == 0) {
-                        return true;
-                    }
-                }
-                return false;
-            });
-            if (stop) {
-                return;
+    // T-DV-07c: up to two packages in flight. A package is one batch of 64 MiB requests; with one batch at a time the readers idled at the tail of every batch (the reader ran at
+    // 2.85 GB/s inside the pass against 3.45 GB/s when a benchmark queued four layers at once): the next package is submitted before the oldest is waited for.
+    struct job {
+        int                                       slot  = -1;
+        int                                       layer = -1;
+        std::vector<llama_expert_source::request> reqs;
+        std::vector<const char *>                 srcs;
+        uint64_t                                  batch = 0;
+        int64_t                                   t0    = 0;
+    };
+    std::deque<job> q;
+    // measured 2026-11-22: two in flight (ring 3) 48.2 s against 48.0 s with one (ring 2) on pp2k: the device is at its ceiling inside the pass, so the default is one
+    static const size_t max_inflight = getenv("LLAMA_LM_BANK_INFLIGHT") != nullptr ? (size_t) std::max(1, atoi(getenv("LLAMA_LM_BANK_INFLIGHT"))) : 1;
+    auto can_claim = [&]() {
+        if (!sweep_on || next >= order.size() || !ring_err.empty()) {
+            return false;
+        }
+        for (const auto & r : ring) {
+            if (r.state == 0) {
+                return true;
             }
-            for (size_t k = 0; k < ring.size(); ++k) {
-                if (ring[k].state == 0) {
-                    j = (int) k;
+        }
+        return false;
+    };
+    for (;;) {
+        // 1. claim free buffers and submit their packages, while fewer than max_inflight are in flight
+        for (;;) {
+            int j = -1, il = -1;
+            {
+                std::unique_lock<std::mutex> lk(rm);
+                if (q.empty()) {
+                    rcv.wait(lk, [&] { return stop || can_claim(); });
+                }
+                if (stop) {
+                    lk.unlock();
+                    for (auto & jb : q) {
+                        std::string e;
+                        if (jb.batch != 0) {
+                            src.wait(jb.batch, e);
+                        }
+                    }
+                    return;
+                }
+                if (q.size() >= max_inflight || !can_claim()) {
                     break;
                 }
+                for (size_t k = 0; k < ring.size(); ++k) {
+                    if (ring[k].state == 0) {
+                        j = (int) k;
+                        break;
+                    }
+                }
+                il = order[next++];
+                ring[(size_t) j].state = 1;
+                ring[(size_t) j].layer = il;
             }
-            il = order[next++];
-            ring[(size_t) j].state = 1;
-            ring[(size_t) j].layer = il;
+            job jb;
+            jb.slot  = j;
+            jb.layer = il;
+            std::string err;
+            bool ok = lm_bank_plan(*this, il, (*pkgs)[(size_t) il], (char *) ggml_backend_buffer_get_base(ring[(size_t) j].buf.get()), ring[(size_t) j].cap, jb.srcs, jb.reqs, err);
+            jb.t0 = ggml_time_us();
+            if (ok && !jb.reqs.empty()) {
+                jb.batch = src.submit(jb.reqs.data(), jb.reqs.size(), err);
+                ok = jb.batch != 0;
+            }
+            if (!ok) {
+                {
+                    std::lock_guard<std::mutex> lk(rm);
+                    ring_err = err.empty() ? std::string("bank read failed") : err;
+                    ring[(size_t) j].state = 0;
+                    ring[(size_t) j].layer = -1;
+                }
+                rcv.notify_all();
+                continue;
+            }
+            q.push_back(std::move(jb));     // the request vector moves with its buffer: the readers' pointers into it stay valid
         }
-        std::vector<const char *> srcs;
+        if (q.empty()) {
+            continue;
+        }
+        // 2. the oldest package
+        job & jb = q.front();
         std::string err;
-        const bool ok = lm_bank_read(*this, il, (*pkgs)[(size_t) il], (char *) ggml_backend_buffer_get_base(ring[(size_t) j].buf.get()), ring[(size_t) j].cap, srcs, err);
+        const bool ok = jb.batch == 0 || src.wait(jb.batch, err);
+        if (ok) {
+            uint64_t sum = 0;
+            for (const auto & r : jb.reqs) {
+                sum += r.length;
+            }
+            bytes.fetch_add(sum);
+            read_us.fetch_add(ggml_time_us() - jb.t0);
+            n_banks.fetch_add(1);
+        }
         {
             std::lock_guard<std::mutex> lk(rm);
             if (ok) {
-                ring[(size_t) j].srcs  = std::move(srcs);
-                ring[(size_t) j].state = 2;
+                ring[(size_t) jb.slot].srcs  = std::move(jb.srcs);
+                ring[(size_t) jb.slot].state = 2;
             } else {
                 ring_err = err.empty() ? std::string("bank read failed") : err;
-                ring[(size_t) j].state = 0;
-                ring[(size_t) j].layer = -1;
+                ring[(size_t) jb.slot].state = 0;
+                ring[(size_t) jb.slot].layer = -1;
             }
         }
         rcv.notify_all();
+        q.pop_front();
     }
 }
 
@@ -292,6 +363,7 @@ void llama_lm_bank_src::begin_sweep(const std::vector<int> & layers) {
 void llama_lm_bank_src::end_sweep() {
     std::unique_lock<std::mutex> lk(rm);
     sweep_on = false;
+    rcv.notify_all();     // a take() waiting for a bank of this sweep gives up with an error instead of waiting forever
     rcv.wait(lk, [&] {
         for (const auto & r : ring) {
             if (r.state == 1) {
@@ -389,9 +461,15 @@ static lm_mem_t lm_mem_of(llama_memory_i * m) {
     return r;
 }
 
-static bool lm_host_slab_on() {
-    static const bool on = getenv("LLAMA_LM_HOST_SLAB") != nullptr && atoi(getenv("LLAMA_LM_HOST_SLAB")) != 0;
-    return on;
+// T-DV-08 host slab mode: LLAMA_LM_HOST_SLAB=1 always, =0 never, unset: automatic (a V4.1 batch longer than one segment, which would otherwise need one sweep of the banks
+// per segment). LLAMA_LM_HOST_SLAB_MAX_MIB caps the pinned memory (default 24 GiB): a longer batch is cut into segments of that many rows.
+static int lm_host_slab_mode() {
+    static const int m = getenv("LLAMA_LM_HOST_SLAB") != nullptr ? (atoi(getenv("LLAMA_LM_HOST_SLAB")) != 0 ? 1 : 0) : -1;
+    return m;
+}
+static size_t lm_host_slab_cap() {
+    static const size_t c = (size_t) (getenv("LLAMA_LM_HOST_SLAB_MAX_MIB") != nullptr ? std::max(256, atoi(getenv("LLAMA_LM_HOST_SLAB_MAX_MIB"))) : 24576) << 20;
+    return c;
 }
 
 // the width of one slab row: the HC state (n_embd x hc floats) for V4.1, the embedding otherwise
@@ -751,23 +829,38 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
     const int64_t t_a0 = ggml_time_us();
     synchronize();
 
+    // T-DV-08: the context's scheduler sits idle while a pass runs (the pass has its own), but its compute buffer (~2 GB for V4.1 at -ub 2048) stays allocated: for V4.1 it is
+    // dropped here, before the room is measured, and lm_release recreates and re-reserves it (LLAMA_LM_FREE_CTX_SCHED=0 keeps it)
+    {
+        static const bool free_ctx_sched = getenv("LLAMA_LM_FREE_CTX_SCHED") == nullptr || atoi(getenv("LLAMA_LM_FREE_CTX_SCHED")) != 0;
+        if (free_ctx_sched && model.arch == LLM_ARCH_DEEPSEEK41 && !S.ctx_sched_freed && sched) {
+            sched.reset();
+            S.ctx_sched_freed = true;
+        }
+    }
+
     // T-DV-08 host slab (DeepSeek V4.1, LLAMA_LM_HOST_SLAB=1): the HC state of every row of the batch lives in pinned host memory, the device holds one chunk in and one out;
     // the whole batch is one segment, so a long prompt needs ONE sweep of the banks (a device slab of 16,384 rows forced a second sweep at 25k tokens, 47 s of 121 s)
-    const bool    hslab      = lm_mem_of(memory.get()).dsv4 != nullptr && lm_host_slab_on();
-    const int64_t seg_tokens = hslab ? n_tokens : std::min<int64_t>(n_tokens, P.segment);
     const size_t  elt        = ggml_type_size(S.act_type);
-    const size_t  half       = (size_t) lm_row_elems(model) * (size_t) (hslab ? (int64_t) wmax : seg_tokens) * elt;
+    const size_t  row_b      = (size_t) lm_row_elems(model) * elt;
+    const int     hs_mode    = lm_host_slab_mode();
+    const bool    hslab      = lm_mem_of(memory.get()).dsv4 != nullptr && (hs_mode == 1 || (hs_mode == -1 && n_tokens > P.segment));
+    // the host slab holds ONE half: a piece copies its chunk's rows to the device before its result overwrites them (in place), so the rows of layer il + 1 replace those of il
+    const int64_t hs_rows    = hslab ? std::max<int64_t>(std::min<int64_t>(n_tokens, (int64_t) (lm_host_slab_cap() / row_b)), (int64_t) wmax) : 0;
+    const int64_t seg_tokens = hslab ? hs_rows : std::min<int64_t>(n_tokens, P.segment);
+    const size_t  half       = row_b * (size_t) (hslab ? (int64_t) wmax : seg_tokens);
     if (hslab) {
-        const size_t hhalf = (size_t) lm_row_elems(model) * (size_t) n_tokens * elt;
-        if (!S.hslab || S.hslab_half < hhalf) {
+        const size_t hbytes = row_b * (size_t) hs_rows;
+        if (!S.hslab || S.hslab_half < hbytes) {
             S.hslab.reset();
-            S.hslab.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), 2*hhalf));
+            S.hslab.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), hbytes));
             if (!S.hslab) {
-                LLAMA_LOG_WARN("%s: lm-prefill: the host slab (%.1f MiB pinned) could not be allocated; this batch takes the ordinary path\n", __func__, 2*(double) hhalf/1048576.0);
+                LLAMA_LOG_WARN("%s: lm-prefill: the host slab (%.1f MiB pinned) could not be allocated; this batch takes the ordinary path\n", __func__, (double) hbytes/1048576.0);
                 return false;
             }
+            S.hslab_half = hbytes;
         }
-        S.hslab_half = hhalf;
+        S.hslab_rows = hs_rows;
     }
     S.hslab_on = hslab;
 
@@ -968,6 +1061,12 @@ void llama_context::lm_release() {
     S.swa_mask_slot  = 0;
     S.swa_mask_slots = 0;
     S.swa_inp_off = S.swa_inp_slot = S.swa_inp_const = S.swa_alloc_bytes = 0;
+    if (S.ctx_sched_freed) {
+        // T-DV-08: the context's scheduler comes back (after the slots and the slab are gone) before anything outside the pass can use it
+        S.ctx_sched_freed  = false;
+        sched_need_reserve = true;
+        sched_reserve();
+    }
     S.live = false;
     S.armed = false;
     S.armed_batch = false;
@@ -1311,7 +1410,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     {
         int64_t rows = 0;
         for (int c = 0; c < n_chunks; ++c) {
-            if (c == 0 || (!S.hslab_on && rows + pl.widths[c] > P.segment)) {
+            if (c == 0 || rows + pl.widths[c] > (S.hslab_on ? S.hslab_rows : P.segment)) {
                 seg_first.push_back(c);
                 rows = 0;
             }
@@ -1540,7 +1639,8 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     // T-DV-08 host slab: the device slab holds one chunk in (half 0) and one out (half 1); the rows of the batch live in the pinned host slab and move per piece
     char * hslab_base = S.hslab_on ? (char *) ggml_backend_buffer_get_base(S.hslab.get()) : nullptr;
     auto host_row = [&](int which, int64_t row) -> char * {
-        return hslab_base + (size_t) which*S.hslab_half + (size_t) row*row_bytes;
+        GGML_UNUSED(which);     // one half, written in place (see lm_acquire_n)
+        return hslab_base + (size_t) row*row_bytes;
     };
     double t_hslab = 0.0;
     auto hs_copy = [&](bool to_dev, void * dev, char * host, size_t bytes) {
@@ -2358,7 +2458,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                        (long long) S.n_pass, (int) pl.n, (int) pl.p0, n_chunks, n_segs, wall_s, (double) pl.n/wall_s, t_embed/1e3, t_loadwait/1e3, t_slotwait/1e3, t_head/1e3, (long long) n_launch,
                        t_build/1e3, t_alloc/1e3, t_inputs/1e3, t_compute/1e3, (long long) n_recurrent_prep, t_hopwait/1e3, t_hopcopy/1e3, t_first/1e3);
         if (S.hslab_on) {
-            LLAMA_LOG_WARN("lm-prefill: host slab: %.1f MiB pinned, row copies %.0f ms\n", 2*(double) S.hslab_half/1048576.0, t_hslab/1e3);
+            LLAMA_LOG_WARN("lm-prefill: host slab: %.1f MiB pinned (%lld rows), row copies %.0f ms\n", (double) S.hslab_half/1048576.0, (long long) S.hslab_rows, t_hslab/1e3);
         }
         if (S.bank) {
             const double rd_s = (double) S.bank->read_us.load()/1e6;
@@ -2411,6 +2511,11 @@ bool llama_context::lm_stage_first() {
 
 bool llama_context::lm_prearm(llama_seq_id seq, int64_t n_tokens) {
     if (lm_state == nullptr || n_tokens < 1) {
+        return false;
+    }
+    if (model.arch == LLM_ARCH_DEEPSEEK41) {
+        // the V4.1 pass is not prepared in the idle time: its banks come from the read-ahead ring (staged in sweep order only), and an armed slab sized by the segment would be
+        // adopted by a host-slab pass of a bigger batch (the adoption test compares against the segment)
         return false;
     }
     auto & S = *lm_state;

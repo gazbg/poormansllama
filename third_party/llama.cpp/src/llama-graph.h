@@ -635,6 +635,10 @@ public:
 
         ggml_tensor * kq_mask    = nullptr; // F32 [n_kv, n_batch/n_stream, 1, n_stream]
 
+        // layer-major pass (T-DV-07c, LLAMA_LM_DEVICE_MASK): kq_mask is then computed on the device from this input (the visible compressed rows of every token, F32
+        // [1, n_batch/n_stream, 1, n_stream]) instead of being filled and uploaded per piece (n_kv x n_batch values, ~200 MB per piece at depth 25k)
+        ggml_tensor * nvis       = nullptr;
+
         ggml_tensor * k_rot      = nullptr;
     };
 
@@ -662,6 +666,9 @@ public:
     comp_input inp_csa;
     comp_input inp_hca;
     comp_input inp_lid;
+
+    // layer-major pass (T-DV-07c): fill the compressed-row masks row by row as two blocks (zeros, then -inf) instead of element by element; the same values
+    bool fast_mask = false;
 
     const llama_cparams cparams;
 
