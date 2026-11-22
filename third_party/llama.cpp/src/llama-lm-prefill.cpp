@@ -595,8 +595,9 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         const int64_t meas = (int64_t) ((double) S.var_meas*scale) + (int64_t) 16*1048576 + (int64_t) 32*1048576;
         sched_est = dense ? meas : std::max(sched_est, meas);
     }
-    // DeepSeek V4.1: the carries (FFN pre-mix, indexer top-k, candidate blocks) per row of the segment, and a compute buffer sized for its wide layer (64 heads, HC state of 4 x 5120: the stock
-    // graph reserves 2,282 MiB at ubatch 2048 for all 40 layers, one layer's piece is bounded by that)
+    // DeepSeek V4.1: the carries (FFN pre-mix, indexer top-k, candidate blocks) per row of the segment, and a compute buffer sized for its wide layer (64 heads, HC state of 4 x 5120). The first
+    // pass of a context has no measurement of its own yet: 1,292 MiB beyond the slot window and the slab were measured at chunk 2048 (2,465 tokens, 2026-11-22), so 1,400 MiB per 2,048-token
+    // chunk is asked for (the stock graph's 2,282 MiB at ubatch 2048 holds all 40 layers and declined a 19k-token prompt that fits)
     size_t dsv4_pre_half = 0, dsv4_topk_off = 0, dsv4_cand_off = 0, dsv4_carry_bytes = 0;
     int32_t dsv4_topk_max = 0, dsv4_cand_max = 0;
     if (mem_.dsv4 != nullptr) {
@@ -606,7 +607,9 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         dsv4_topk_off    = 2*dsv4_pre_half;
         dsv4_cand_off    = dsv4_topk_off + GGML_PAD((size_t) std::max(dsv4_topk_max, 1)*sizeof(int32_t)*(size_t) seg_tokens, (size_t) 256);
         dsv4_carry_bytes = dsv4_cand_off + GGML_PAD((size_t) std::max(dsv4_cand_max, 1)*sizeof(int32_t)*(size_t) seg_tokens, (size_t) 256);
-        sched_est = std::max<int64_t>(sched_est, (int64_t) ((double) P.ubatch/2048.0*2300.0*1048576.0));
+        if (!(S.var_meas > 0 && S.var_w > 0)) {
+            sched_est = std::max<int64_t>(sched_est, (int64_t) ((double) P.ubatch/2048.0*1400.0*1048576.0));
+        }
     }
     const int64_t need = slot_total + 2*(int64_t) half + swa_total + (int64_t) dsv4_carry_bytes + sched_est + (int64_t) 64*1048576;
 

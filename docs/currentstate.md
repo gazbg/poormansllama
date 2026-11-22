@@ -25,6 +25,16 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-11-22 (DeepSeek V4.1: the layer-major prefill pass runs, equals STOCK, reads its banks from disk without mmap, 7.6x STOCK at 2,465 tokens, 297.7 tok/s at 19,307 tokens)
+
+**Asked.** Owner goal "implement the layer major" (autonomous grant still in effect), then "run the 10k token prompt".
+
+**Answer.** `llama_lm_prefill_enable` (`--lm-prefill`; driver `route-trace --lm-prefill` for now) runs a V4.1 prompt layer by layer: `deepseek41::build_lm_graph` (embed + HC init / one layer / head), an F32 slab of n_embd x 4 floats per token for the HC state, a device carry buffer for the FFN pre-mix, the indexer top-k and the candidate blocks, and the two values that read cell metadata (the raw window mask, the Engram token history) captured on the host when each chunk is applied. The banks are read straight from the GGUF shards (`llama_lm_bank_src`, 4 unbuffered readers) into each slot's pinned staging buffer: 132.21 GB per sweep at 2.8-2.9 GB/s, 0 page faults. Measured (contract LM-1..6 in the plan, all met): equal to STOCK at an equal chunk shape (chunk 2,048: first-token top-5 and tokens identical; chunk 512: first token 0.042 nats apart, tokens identical); default-off identical to the pre-change library; 2,465 tokens in 55.6 s (44.3 tok/s) against STOCK 420.7 s (5.9 tok/s) = 7.6x; 1,042 tokens 6.6x; the 10k-context web-page prompt (19,307 tokens with the V4.1 tokenizer) in 64.8 s = 297.7 tok/s with a coherent answer. The pass is disk-bound (one 46-47 s sweep per segment). Commits 287bf2d8 + the results commit.
+
+**Validated.** Under the GPU mutex: smokes s5, equality/speed queue e1 (lmpp2k, stockctl, stocknew, stockpp2k), web runs w1 / w2 (`build/dsv4-probe/lm/`); host: the 5 ctest targets of LM-6.
+
+**Scope / known gaps.** UNCROWDED only (2 slots of 3.66 GiB + slab + compute buffer: ~12 GB of device memory at 19k tokens; CROWDED is T-DV-08). Not run: the server path, needle answers, DV-2 (i) per-layer RMS, more than one segment, a bf16 slab. The compute-buffer estimate of a first pass (1,400 MiB per 2,048-token chunk) is below the 1,667 MiB measured at 19k depth (fit by spare memory). Decode after the pass is the stock path (experts by mmap, ~0.5 s/token); the hybrid engine with the pinned pool is T-DV-11. Bugs found and fixed on the way: the pass's per-pass slot allocation never allocated pinned staging (silent mmap copies), and the V4.1 layer body used `model.layers[il]` (the host banks) instead of the slot's layer.
+
 ## 2026-11-21 (DeepSeek V4.1: nvcc 13.2 computes the IQ1_S / IQ2_S / IQ3_S CUDA matmuls wrong; T-DV-03 and T-DV-10 done; hybrid decode runs on V4.1)
 
 **Asked.** Continuation of the owner's autonomous grant for the V4.1 goal.
