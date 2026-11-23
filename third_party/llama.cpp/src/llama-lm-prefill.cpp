@@ -2173,8 +2173,8 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     // The thread must not run far ahead of the compute: the rows of an Engram layer are read ~1 s (layer 1) and ~15 s (layer 14) after a pass starts, each (layer, chunk) unit is ~0.4 GB, and with
     // ~1 GB of free memory (after a decode of >= 50 tokens) prefetched pages are repurposed before they are used: the pass then demand-faults them one at a time (155 s instead of 50 s for 10k tokens;
     // the inline mode, which prefetches right before each piece, was fast in the same state). So the thread issues unit u only while the compute is within LLAMA_LM_ENGRAM_PF_LAYERS layers of
-    // that Engram layer (default 1; < 0 = no layer gate) and u < started + LLAMA_LM_ENGRAM_PF_AHEAD, started = the unit the compute is waiting for (default 2; <= 0 = unbounded, the old behaviour).
-    static const int engram_pf_ahead  = getenv("LLAMA_LM_ENGRAM_PF_AHEAD") != nullptr ? atoi(getenv("LLAMA_LM_ENGRAM_PF_AHEAD")) : 2;
+    // that Engram layer (default 1; < 0 = no layer gate) and u < started + LLAMA_LM_ENGRAM_PF_AHEAD, started = the unit the compute is waiting for (default 8, 1 while memory is tight; <= 0 = unbounded, the old behaviour).
+    static const int engram_pf_ahead  = getenv("LLAMA_LM_ENGRAM_PF_AHEAD") != nullptr ? atoi(getenv("LLAMA_LM_ENGRAM_PF_AHEAD")) : 8;
     static const int engram_pf_layers = getenv("LLAMA_LM_ENGRAM_PF_LAYERS") != nullptr ? atoi(getenv("LLAMA_LM_ENGRAM_PF_LAYERS")) : 1;
     struct engram_pf_t {
         std::thread       th;
@@ -2874,7 +2874,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                 epf.ca      = ca;
                 epf.cb      = cb;
                 epf.on      = true;
-                // one unit ahead while the machine is short of free memory (a 2-unit window left request 3 of a trim-off run at 70 s, a 1-unit window kept it at 50 s; at 24k the 1-unit window costs 3.4 s), two otherwise
+                // one unit ahead while the machine is short of free memory (a 2-unit window left request 3 of a trim-off run at 70 s, a 1-unit window kept it at 50 s; at 24k the 1-unit window costs 3.4 s, a 2-unit window +2% at 50k and +3.1% at 100k against the unbounded thread), eight otherwise
                 const int ahead = (mem_tight && getenv("LLAMA_LM_ENGRAM_PF_AHEAD") == nullptr) ? 1 : engram_pf_ahead;
                 epf.th   = std::thread([&epf, &chunks, m41, n_layer, ca, cb, ahead]() {
                     std::vector<int32_t> ids;
