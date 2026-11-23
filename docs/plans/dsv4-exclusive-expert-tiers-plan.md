@@ -397,3 +397,5 @@ Review lever L3 (discriminate the mechanism in the slow state with the trim off)
 
 - **Shipped defaults** (all switchable, plan 11.9-11.11): `LLAMA_LM_ENGRAM_PF` 2 (background thread) bounded by `LLAMA_LM_ENGRAM_PF_LAYERS` 1 and `LLAMA_LM_ENGRAM_PF_AHEAD` 8 (1 while < `LLAMA_LM_TRIM_AVAIL_MIB` = 8,192 MiB is available); `LLAMA_LM_TRIM_WS` on for V4.1 below the same threshold. Other architectures: unchanged (the thread only exists for V4.1 Engram models, the trim is off).
 - **Not measured with the shipped state:** passes at 200k-250k tokens, the plain server and the default checkpoints (rounds 69 used window 1 with the trim off; the adaptive rule makes the tight state window 1 as there), Qwen / Flint (no Engram thread).
+
+- **X5 on the shipped binary (bin-srv48):** Qwen3.6-35B-A3B `--hybrid-moe -fitt 1024` starts and answers (1,125-token prompt 732.1 tok/s over a 1.5 s prefill, 48 generated tokens at 133.4 tok/s, coherent text) against 775.6 / 134.5 tok/s on bin-srv41: a single 1.5 s prefill, read as noise (no claim of equality); host suite 78/78 and `test-moe-hybrid-dup-ids` 80 checks / 0 failures on the final sources.
