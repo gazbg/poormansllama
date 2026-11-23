@@ -75,6 +75,11 @@ def main():
     ap.add_argument("--request-timeout", type=int, default=3600)
     ap.add_argument("--repeat", type=int, default=1, help="send the request N times to the same server (cache_prompt off: every request prefills in full); the result is the first, all are listed")
     ap.add_argument("--append-tokens", type=int, default=0, help="request k >= 1 is request 1's prompt with about this many NEW tokens appended after it and cache_prompt TRUE (a follow-up turn that reuses the context checkpoint); records cache_n; request 1 is sent with cache_prompt true as well")
+    ap.add_argument("--rollback-tokens", type=int, default=0, help="request k >= 1 keeps request 1's prompt up to about this many tokens (+ the question wrapper) before its end and continues with DIFFERENT text of that length (a rollback of that depth: the context checkpoint nearest before the divergence is needed); cache_prompt true, records cache_n")
+    ap.add_argument("--continue-generated", action="store_true", help="request k >= 1 = request k-1's prompt + the text it GENERATED + about --append-tokens (default 200) new tokens, cache_prompt true: an append-only conversation, to test cache reuse without a checkpoint (cache_n should be about prompt_n + generated)")
+    ap.add_argument("--sequence", default="", help="comma list of conversation ids, one request each (A,B,A: the first and the third are the SAME prompt, B a different one; implies a different slice per id); cache_prompt off")
+    ap.add_argument("--hybrid-log", default="", help="the engine's per-token JSONL (LLAMA_MOE_HYBRID_LOG, one record per decoded token, flushed per line): the harness splits it per request and records the T0 hit rate per band of decoded tokens")
+    ap.add_argument("--chat-turns", type=int, default=0, help="use /v1/chat/completions with this many user messages (each tokens/turns of repo text, a short assistant reply between); request 2 = the same messages + request 1's answer + one new user message; cache_prompt true, records cache_n")
     ap.add_argument("--distinct", action="store_true", help="request k uses a DIFFERENT text slice of the same length (a never-seen prompt: cold Engram rows), not the same prompt again (X6 protocol of docs/plans/dsv4-exclusive-expert-tiers-plan.md)")
     ap.add_argument("--n-predict-seq", default="", help="comma list: n_predict of request 1, 2, ... (the last value repeats), e.g. 160,5,160")
     ap.add_argument("--perf", action="store_true", help="record Windows memory counters (standby cache, page reads, the server's page faults) once a second next to --out (typeperf)")
@@ -117,18 +122,69 @@ def main():
         n_seq = [int(x) for x in a.n_predict_seq.split(",") if x.strip()] if a.n_predict_seq else []
         step = int(a.tokens * CHARS_PER_TOKEN)
         res["requests"] = []
-        for k in range(max(1, a.repeat)):
-            prompt = build_prompt(a.tokens, a.depth, a.long, offset=k * step if a.distinct else 0)
+        prompts_sent = []
+        seq_ids = [s.strip() for s in a.sequence.split(",") if s.strip()]
+        def hlog_lines():
+            try:
+                with open(a.hybrid_log, "rb") as hf:
+                    return [x for x in hf.read().decode("utf-8", "replace").splitlines() if x.startswith("{\"t\"")]
+            except OSError:
+                return []
+        for k in range(len(seq_ids) if seq_ids else max(1, a.repeat)):
+            if seq_ids:
+                prompt = build_prompt(a.tokens, a.depth, a.long, offset=(ord(seq_ids[k][0]) - ord("A")) * step)
+            else:
+                prompt = build_prompt(a.tokens, a.depth, a.long, offset=k * step if a.distinct else 0)
             if a.append_tokens > 0 and k > 0:
                 extra = read_doc(SRC[1])[:int(a.append_tokens * CHARS_PER_TOKEN)].replace("\\", "/")
                 prompt = prompt + "\n\nAdditional context for the next question: " + extra + "\n"
             n_pred = (n_seq[k] if k < len(n_seq) else n_seq[-1]) if n_seq else a.n_predict
-            body = {"prompt": prompt, "n_predict": n_pred, "temperature": 0, "cache_prompt": a.append_tokens > 0}
+            if a.rollback_tokens > 0 and k > 0:
+                tail = (QUESTION_LONG if a.long else QUESTION) + ASSISTANT + NOTHINK
+                other = read_doc(SRC[1])[20000:20000 + int(a.rollback_tokens * CHARS_PER_TOKEN)].replace("\\", "/")
+                base0 = build_prompt(a.tokens, a.depth, a.long, offset=0)
+                prompt = base0[:len(base0) - len(tail) - int(a.rollback_tokens * CHARS_PER_TOKEN)] + other + tail
+            if a.continue_generated and k > 0:
+                extra = read_doc(SRC[1])[:int((a.append_tokens or 200) * CHARS_PER_TOKEN)].replace("\\", "/")
+                prompt = prompts_sent[-1] + res["requests"][-1]["content"] + "\n\nAdditional context for the next question: " + extra + "\n"
+            prompts_sent.append(prompt)
+            cache_on = a.append_tokens > 0 or a.rollback_tokens > 0 or a.chat_turns > 0 or a.continue_generated
+            if a.chat_turns > 0:
+                msgs = [{"role": "system", "content": "You are a helpful assistant."}]
+                per = int(a.tokens * CHARS_PER_TOKEN) // a.chat_turns
+                text = "".join(read_doc(p) for p in SRC).replace("\\", "/")
+                for i in range(a.chat_turns):
+                    msgs.append({"role": "user", "content": text[i * per:(i + 1) * per] + (QUESTION_LONG if (a.long and i == a.chat_turns - 1) else (QUESTION if i == a.chat_turns - 1 else ""))})
+                    if i < a.chat_turns - 1:
+                        msgs.append({"role": "assistant", "content": "Noted."})
+                if k > 0:
+                    msgs.append({"role": "assistant", "content": res["requests"][0]["content"]})
+                    msgs.append({"role": "user", "content": "Additional context: " + read_doc(SRC[1])[:int(200 * CHARS_PER_TOKEN)].replace("\\", "/")})
+                body = {"messages": msgs, "max_tokens": n_pred, "temperature": 0, "cache_prompt": True}
+                endpoint = "/v1/chat/completions"
+            else:
+                body = {"prompt": prompt, "n_predict": n_pred, "temperature": 0, "cache_prompt": cache_on}
+                endpoint = "/completion"
+            n_log0 = len(hlog_lines()) if a.hybrid_log else 0
             t1 = time.time()
-            st, d = http(base + "/completion", body, timeout=a.request_timeout)
+            st, d = http(base + endpoint, body, timeout=a.request_timeout)
             t = d.get("timings", {})
             r = {"t_start": round(t1, 2), "t_end": round(time.time(), 2), "wall_s": round(time.time() - t1, 2), "prompt_n": t.get("prompt_n"), "cache_n": t.get("cache_n"), "prompt_ms": t.get("prompt_ms"), "prompt_per_second": t.get("prompt_per_second"),
-                 "predicted_n": t.get("predicted_n"), "predicted_per_second": t.get("predicted_per_second"), "content": d.get("content", "")}
+                 "predicted_n": t.get("predicted_n"), "predicted_per_second": t.get("predicted_per_second"), "content": d.get("content", "") if a.chat_turns <= 0 else (d.get("choices") or [{}])[0].get("message", {}).get("content", "")}
+            if a.hybrid_log:
+                time.sleep(1.0)
+                recs = [json.loads(x) for x in hlog_lines()[n_log0:]]
+                bands = {}
+                for lo, hi in ((0, 8), (8, 24), (24, 50), (50, 100), (100, 400)):
+                    sl = recs[lo:hi]
+                    if sl:
+                        look = sum(x["lookups"] for x in sl)
+                        bands["%d-%d" % (lo, hi)] = {"n": len(sl), "t0_hit": round(sum(x["hits"] for x in sl) / max(1, look), 4), "promotions": round(sum(x["prom"] for x in sl) / len(sl), 2),
+                                                     "span_ms": round(sum(x["span"] for x in sl) / len(sl) / 1000.0, 1)}
+                r["hybrid_records"] = len(recs)
+                r["bands"] = bands
+            if seq_ids:
+                r["conversation"] = seq_ids[k]
             res["requests"].append(r)
             if k > 0:
                 print(f"needle {a.tokens} request {k + 1}: prefill {r['prompt_ms'] / 1000:.1f} s ({r['prompt_per_second']:.1f} tok/s) | decode {r['predicted_n']} tok @ {(r['predicted_per_second'] or 0):.2f} tok/s | answer {r['content'].strip()[:40].encode('ascii', 'replace').decode()!r}")

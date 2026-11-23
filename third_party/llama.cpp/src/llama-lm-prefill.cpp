@@ -71,6 +71,11 @@ int64_t llama_moe_hybrid_avail_phys_impl();         // llama-moe-hybrid.cpp
 // The pass installs it on the pieces of the batch's last chunk, so the tokens that precede the first generated one seed the cache although no ordinary decode ever sees them.
 bool (*llama_lm_seed_hook)(ggml_backend_sched_eval_callback * cb, void ** ud) = nullptr;
 
+// T-HX-12 stash (set by llama-hybrid-api.cpp when LLAMA_HYBRID_STASH=1): begin = before the sweep of a pass (the stash plan and its pinned buffer), copy = after the bank of layer `il` is resident in the
+// ring (srcs[i] points at the whole bank of members[i]); the hybrid engine copies the experts its next regrow will upload
+void (*llama_lm_stash_begin_hook)() = nullptr;
+void (*llama_lm_stash_copy_hook)(int il, const char * const * srcs, const ggml_tensor * const * members, int n) = nullptr;
+
 // true while llama_context::decode() has taken the batch for the layer-major pass (the hybrid prefill window must not open for it)
 bool llama_lm_prefill_pending = false;
 
@@ -1574,6 +1579,10 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         }
         const int64_t avail_now = llama_moe_hybrid_avail_phys_impl();
         mem_tight = tight_mib > 0 && avail_now >= 0 && avail_now < tight_mib*1048576;
+    }
+
+    if (llama_lm_stash_begin_hook != nullptr && !lm_follower) {
+        llama_lm_stash_begin_hook();      // after the trim and the cache shrink, before the first bank is read
     }
 
     const int64_t t_start = ggml_time_us();
@@ -3546,10 +3555,16 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
         }
         llama_lm_bank_src * bs = S->bank.get();
         ls.bank_reader = [bs](int il, const llama_ls_package & pkg, char * staging, size_t cap, std::vector<const char *> & srcs, std::string & e) {
-            if (!bs->ring.empty()) {
-                return bs->take(il, srcs, e);       // T-DV-07b: read ahead by the ring's thread
+            const bool ok = !bs->ring.empty() ? bs->take(il, srcs, e)       // T-DV-07b: read ahead by the ring's thread
+                                              : lm_bank_read(*bs, il, pkg, staging, cap, srcs, e);
+            if (ok && llama_lm_stash_copy_hook != nullptr && srcs.size() == pkg.members.size()) {
+                std::vector<const ggml_tensor *> members(pkg.members.size());
+                for (size_t i = 0; i < members.size(); ++i) {
+                    members[i] = pkg.members[i].src;
+                }
+                llama_lm_stash_copy_hook(il, srcs.data(), members.data(), (int) members.size());
             }
-            return lm_bank_read(*bs, il, pkg, staging, cap, srcs, e);
+            return ok;
         };
         bank_reader_on = true;
     }

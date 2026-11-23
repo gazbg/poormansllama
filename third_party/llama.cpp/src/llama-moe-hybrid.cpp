@@ -378,6 +378,56 @@ struct moe_hybrid_engine {
     std::vector<int64_t>          freq_;       // expert frequency prior (kept for resize)
     int64_t                       fmax_ = 0;
     std::vector<moe_hybrid_promo> pending;
+
+    // T-HX-12 stash: pinned copies, made while a layer-major pass streams the banks through its ring, of the experts that the next regrow of the VRAM cache will upload. queue_expert takes its
+    // source from here, so the regrow reads no expert through the (cold) model mapping. Built by stash_begin (main thread, before the pass), filled by stash_copy (the pass's feed thread, one layer at a
+    // time while that layer's bank is resident in the ring), released by the main thread once every upload that used it has been published (stash_free_ok).
+    struct stash_t {
+        bool                                    on = false;
+        bool                                    regrown = false;    // resize() has queued its uploads
+        std::vector<ggml_backend_buffer_t>      lbuf;               // per engine layer: its pinned buffer (cudaHostAlloc, allocated inline by stash_begin)
+        std::vector<char *>                     lbase;              // per engine layer: the base of lbuf[l]
+        std::atomic<int64_t>                    alloc_us{0};        // wall time of the allocations (stash_begin, main thread, before the pass timer starts)
+        std::vector<std::vector<int>>           experts;            // per engine layer: the target experts, best score first
+        std::vector<std::vector<int16_t>>       idx;                // per engine layer: expert -> index in `experts`, -1 if not stashed
+        std::vector<std::array<size_t, 3>>      unit;               // per engine layer: bytes of one expert's up, gate and down slice
+        std::vector<uint8_t>                    filled;             // per engine layer: the copies of the layer are complete
+        std::atomic<int64_t>                    n_copied{0};        // experts copied into the stash
+        std::atomic<int64_t>                    n_used{0};          // slices handed to an upload
+        void reset() {
+            on = false;
+            regrown = false;
+            lbuf.clear();
+            lbase.clear();
+            alloc_us.store(0);
+            experts.clear();
+            idx.clear();
+            unit.clear();
+            filled.clear();
+            n_copied.store(0);
+            n_used.store(0);
+        }
+    } stash;
+    std::atomic<bool> stash_free_ok{false};
+
+    const char * stash_src(int l, int e, int k) const {
+        if (!stash.on || l < 0 || (size_t) l >= stash.filled.size() || !stash.filled[(size_t) l]) {
+            return nullptr;
+        }
+        const int16_t i = stash.idx[(size_t) l][(size_t) e];
+        if (i < 0) {
+            return nullptr;
+        }
+        const auto & u = stash.unit[(size_t) l];
+        size_t off = (size_t) i*(u[0] + u[1] + u[2]);
+        for (int j = 0; j < k; ++j) {
+            off += u[(size_t) j];
+        }
+        return stash.lbase[(size_t) l] + off;
+    }
+    bool stash_begin(int target_slots, int64_t cap_bytes);
+    void stash_copy(int l, const char * const * srcs, const ggml_tensor * const * members, int n);
+    void stash_release();      // main thread only: frees the pinned buffers
     std::vector<moe_hybrid_pair>  pairs;
 
     // candidate scan placement (env LLAMA_MOE_HYBRID_SCAN, G11): 0 = inline in on_token, as it always was; 1 = "lag 1" inline, the deterministic reference of mode 2: the pairs
@@ -626,8 +676,12 @@ struct moe_hybrid_engine {
         const ggml_tensor * src[3] = { h_up[l], h_gate[l], h_down[l] };
         const ggml_tensor * dst[3] = { c_up[l], c_gate[l], c_down[l] };
         for (int k = 0; k < 3; ++k) {
+            const char * sp = stash_src(l, e, k);
+            if (sp != nullptr) {
+                stash.n_used.fetch_add(1, std::memory_order_relaxed);
+            }
             dma_dst.push_back((char *) dst[k]->data + (size_t) s*dst[k]->nb[2]);
-            dma_src.push_back((const char *) src[k]->data + (size_t) e*src[k]->nb[2]);
+            dma_src.push_back(sp != nullptr ? sp : (const char *) src[k]->data + (size_t) e*src[k]->nb[2]);
             dma_size.push_back(src[k]->nb[2]);
         }
     }
@@ -1265,6 +1319,165 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
 // (host engine idle, nothing queued). The old cache is freed BEFORE the new one is allocated, so the two never coexist; the
 // initial fill is the same frequency-ordered one init() does, and the publish sequence in `state` survives. Returns false
 // and changes nothing when the request is invalid or the engine is not idle.
+// ---- T-HX-12 stash (see the members in moe_hybrid_engine). The targets are the experts that the regrow will upload: per layer the best-scoring `target_slots` experts that are not resident now (the cache
+// has been shrunk to its floor when the pass starts, so the floor residents are the ones that the regrow copies device to device). false when nothing can be stashed (the regrow then reads the mapping).
+bool moe_hybrid_engine::stash_begin(int target_slots, int64_t cap_bytes) {
+    stash_release();
+    stash.reset();
+    stash_free_ok.store(false);
+    if (target_slots <= 0 || cap_bytes <= 0 || cuda == nullptr) {
+        return false;
+    }
+    static const bool regrow_async_env = moe_hybrid_env_int("LLAMA_MOE_HYBRID_REGROW_ASYNC", 0) != 0;
+    if (regrow_async_env) {
+        LLAMA_LOG_WARN("%s: moe_hybrid: no stash with LLAMA_MOE_HYBRID_REGROW_ASYNC=1 (the buffers could be freed while an asynchronous upload still reads them)\n", __func__);
+        return false;
+    }
+    join_scan();
+    stash.experts.assign((size_t) n_layer, {});
+    stash.idx.assign((size_t) n_layer, std::vector<int16_t>((size_t) n_expert, -1));
+    stash.unit.assign((size_t) n_layer, { 0, 0, 0 });
+    stash.filled.assign((size_t) n_layer, 0);
+    std::vector<int> order((size_t) n_expert);
+    size_t total = 0;
+    for (int l = 0; l < n_layer; ++l) {
+        const ggml_tensor * src[3] = { h_up[l], h_gate[l], h_down[l] };
+        auto & u = stash.unit[(size_t) l];
+        for (int k = 0; k < 3; ++k) {
+            u[(size_t) k] = src[k]->nb[2];
+        }
+        std::iota(order.begin(), order.end(), 0);
+        const double * em = ema.data() + (size_t) l*n_expert;
+        const double * tt = tie.data() + (size_t) l*n_expert;
+        std::stable_sort(order.begin(), order.end(), [em, tt](int a, int b) { return em[a] + tt[a] > em[b] + tt[b]; });
+        auto & ex = stash.experts[(size_t) l];
+        for (int k = 0; k < target_slots && k < n_expert; ++k) {
+            const int e = order[(size_t) k];
+            if (map[(size_t) l*n_expert + e] < 0) {
+                ex.push_back(e);
+            }
+        }
+        total += ex.size()*(u[0] + u[1] + u[2]);
+    }
+    if (total == 0) {
+        return false;
+    }
+    if ((int64_t) total > cap_bytes) {
+        // keep the best experts of every layer: the same fraction from each, rounded down
+        const double keep = (double) cap_bytes/(double) total;
+        total = 0;
+        for (int l = 0; l < n_layer; ++l) {
+            auto & ex = stash.experts[(size_t) l];
+            ex.resize((size_t) ((double) ex.size()*keep));
+            const auto & u = stash.unit[(size_t) l];
+            total += ex.size()*(u[0] + u[1] + u[2]);
+        }
+        if (total == 0) {
+            return false;
+        }
+    }
+    for (int l = 0; l < n_layer; ++l) {
+        for (size_t i = 0; i < stash.experts[(size_t) l].size(); ++i) {
+            stash.idx[(size_t) l][(size_t) stash.experts[(size_t) l][i]] = (int16_t) i;
+        }
+    }
+    // One pinned buffer per layer (cudaHostAlloc), allocated inline. The allocation is the cost of this design on a machine whose RAM the model mapping has filled: 1.2 s for 8.2 GiB with free memory, 2.5-9 s
+    // afterwards (rounds 88-90); the same bytes allocated on a background thread (round 91), lazily as pageable memory and pinned after the copy (round 92) or kept between passes (round 89) cost the pass or the
+    // decode the same or more, so the plain form is kept (plan 12.6-12.10).
+    stash.lbuf.assign((size_t) n_layer, nullptr);
+    stash.lbase.assign((size_t) n_layer, nullptr);
+    const auto t_alloc = moe_clock::now();
+    for (int l = 0; l < n_layer; ++l) {
+        const auto & u = stash.unit[(size_t) l];
+        const size_t b = stash.experts[(size_t) l].size()*(u[0] + u[1] + u[2]);
+        if (b == 0) {
+            continue;
+        }
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), b);
+        if (buf == nullptr) {
+            LLAMA_LOG_WARN("%s: moe_hybrid: the stash (%.1f MiB pinned for layer %d) could not be allocated: the regrow reads the mapping\n", __func__, (double) b/1048576.0, l);
+            stash_release();
+            stash.reset();
+            return false;
+        }
+        stash.lbuf[(size_t) l]  = buf;
+        stash.lbase[(size_t) l] = (char *) ggml_backend_buffer_get_base(buf);
+    }
+    stash.alloc_us.store((int64_t) moe_hybrid_us(t_alloc));
+    stash.on = true;
+    LLAMA_LOG_WARN("%s: moe_hybrid: stash of %.1f MiB pinned for the next regrow (%d experts per layer at most; allocated in %.1f s)\n", __func__, (double) total/1048576.0, target_slots, (double) stash.alloc_us.load()/1e6);
+    return true;
+}
+
+void moe_hybrid_engine::stash_copy(int l, const char * const * srcs, const ggml_tensor * const * members, int n) {
+    if (!stash.on || l < 0 || (size_t) l >= stash.filled.size() || stash.filled[(size_t) l]) {
+        return;
+    }
+    const auto & u = stash.unit[(size_t) l];
+    const auto & ex = stash.experts[(size_t) l];
+    int seen = 0;
+    for (int i = 0; i < n; ++i) {
+        if (members[i] == nullptr || srcs[i] == nullptr) {
+            continue;
+        }
+        const char * nm = ggml_get_name(members[i]);
+        int k = -1;
+        if (strstr(nm, "ffn_up_exps") != nullptr) {
+            k = 0;
+        } else if (strstr(nm, "ffn_gate_exps") != nullptr) {
+            k = 1;
+        } else if (strstr(nm, "ffn_down_exps") != nullptr) {
+            k = 2;
+        }
+        if (k < 0) {
+            continue;
+        }
+        if (members[i]->nb[2] != u[(size_t) k]) {
+            LLAMA_LOG_WARN("%s: moe_hybrid: stash: layer %d member %s has a %zu-byte expert slice, the cache slot has %zu: the stash is dropped\n", __func__, l, nm, (size_t) members[i]->nb[2], u[(size_t) k]);
+            stash.on = false;
+            stash_free_ok.store(true, std::memory_order_release);       // nothing will read it: the next decode hook may free the buffers
+            return;
+        }
+        seen |= 1 << k;
+    }
+    if (seen != 7) {
+        return;     // a layer without the three banks (not a MoE layer of the engine): nothing to copy
+    }
+    for (size_t i = 0; i < ex.size(); ++i) {
+        for (int m = 0; m < n; ++m) {
+            if (members[m] == nullptr || srcs[m] == nullptr) {
+                continue;
+            }
+            const char * nm = ggml_get_name(members[m]);
+            const int k = strstr(nm, "ffn_up_exps") != nullptr ? 0 : strstr(nm, "ffn_gate_exps") != nullptr ? 1 : strstr(nm, "ffn_down_exps") != nullptr ? 2 : -1;
+            if (k < 0) {
+                continue;
+            }
+            // the layout of one expert in the stash is up | gate | down, the order queue_expert reads it in
+            size_t off = i*(u[0] + u[1] + u[2]);
+            for (int j = 0; j < k; ++j) {
+                off += u[(size_t) j];
+            }
+            memcpy(stash.lbase[(size_t) l] + off, srcs[m] + (size_t) ex[i]*u[(size_t) k], u[(size_t) k]);
+        }
+    }
+    stash.n_copied.fetch_add((int64_t) ex.size(), std::memory_order_relaxed);
+    stash.filled[(size_t) l] = 1;
+}
+
+void moe_hybrid_engine::stash_release() {
+    for (auto & b : stash.lbuf) {
+        if (b != nullptr) {
+            ggml_backend_buffer_free(b);
+            b = nullptr;
+        }
+    }
+    stash.lbuf.clear();
+    stash.lbase.clear();
+    stash.on = false;
+    stash_free_ok.store(false);
+}
+
 bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
     if (new_slots == n_slot) {
         return true;
@@ -1444,6 +1657,13 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
     ggml_backend_cuda_aux_synchronize(cuda);
     if (!async) {
         pool_release_pins();
+    }
+    if (stash.on) {
+        stash.regrown = true;
+        if (!async || async_pend.empty()) {
+            stash.on = false;
+            stash_free_ok.store(true, std::memory_order_release);
+        }
     }
     const double us_loop = moe_hybrid_us(t0), us_sync = moe_hybrid_us(t_loop_end);
     if (async) {
@@ -3099,6 +3319,10 @@ void moe_hybrid_engine::on_token(int n_new) {
             }
             pending.clear();
             pool_release_pins();
+            if (stash.on && stash.regrown) {
+                stash.on = false;           // every upload that read the stash has completed (the event is ready): the main thread may free it
+                stash_free_ok.store(true, std::memory_order_release);
+            }
         }
     }
 
@@ -3237,6 +3461,7 @@ void moe_hybrid_engine::on_token(int n_new) {
                          "\"span\":%.1f,\"attn\":%.1f,\"ovl\":%.1f,\"stall\":%.1f,\"hserve\":%.1f,\"rt\":%.1f,\"ydl\":%.1f,\"ml\":%d,\"gap\":%.1f}\n",
                     (long long) n_tokens - 1, hits, lookups, n_prom, (int) waited, us,
                     span, attn, ovl, stall, hserve, rt, ydl, ml, gap);
+            fflush(log);     // a harness reads the file between requests, and a killed server must not lose the last buffer (the first logs lost the tail)
         }
     }
 }
@@ -3530,6 +3755,75 @@ bool llama_moe_hybrid_seed_impl(const int32_t * ids, int K, int * n_layer, int *
     return true;
 }
 
+bool llama_moe_hybrid_stash_begin_impl(int target_slots, int64_t cap_bytes) {
+    moe_hybrid_engine * eng = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_moe_hybrid_mtx);
+        if (g_moe_hybrid_engines.size() != 1) {
+            return false;
+        }
+        eng = g_moe_hybrid_engines.begin()->second.get();
+    }
+    return eng->stash_begin(target_slots, cap_bytes);
+}
+
+void llama_moe_hybrid_stash_copy_impl(int engine_layer, const char * const * srcs, const ggml_tensor * const * members, int n) {
+    moe_hybrid_engine * eng = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_moe_hybrid_mtx);
+        if (g_moe_hybrid_engines.size() != 1) {
+            return;
+        }
+        eng = g_moe_hybrid_engines.begin()->second.get();
+    }
+    eng->stash_copy(engine_layer, srcs, members, n);
+}
+
+// main thread, between decodes: frees a stash whose uploads have all been published; returns the bytes of experts that were uploaded from it (for the log)
+void llama_moe_hybrid_stash_poll_impl(bool force_release) {
+    moe_hybrid_engine * eng = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_moe_hybrid_mtx);
+        if (g_moe_hybrid_engines.size() != 1) {
+            return;
+        }
+        eng = g_moe_hybrid_engines.begin()->second.get();
+    }
+    if (!eng->stash.lbuf.empty() && (force_release || eng->stash_free_ok.load(std::memory_order_acquire))) {
+        LLAMA_LOG_WARN("%s: moe_hybrid: stash released: %lld experts were copied during the pass, %lld expert slices were uploaded from it\n", __func__,
+            (long long) eng->stash.n_copied.load(), (long long) eng->stash.n_used.load()/3);
+        eng->stash_release();
+    }
+}
+
+bool llama_moe_hybrid_scores_impl(std::vector<double> * get, const std::vector<double> * set, int * n_layer, int * n_expert) {
+    moe_hybrid_engine * eng = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_moe_hybrid_mtx);
+        if (g_moe_hybrid_engines.size() != 1) {
+            return false;
+        }
+        eng = g_moe_hybrid_engines.begin()->second.get();
+    }
+    if (n_layer != nullptr) {
+        *n_layer = eng->n_layer;
+    }
+    if (n_expert != nullptr) {
+        *n_expert = eng->n_expert;
+    }
+    eng->join_scan();
+    if (set != nullptr) {
+        if (set->size() != eng->ema.size()) {
+            return false;
+        }
+        eng->ema = *set;
+    }
+    if (get != nullptr) {
+        *get = eng->ema;
+    }
+    return true;
+}
+
 // T-HX-8: hand the process's resident pages (the expert pages the host leg faulted in through the model mapping) back to the standby list, so that the next big reader (the layer-major pass)
 // finds free memory at once instead of waiting for the working-set trimmer; the pages stay in the cache and a later decode takes them back with soft faults. Returns the time taken in us.
 // Returns -2 when the call failed.
@@ -3552,6 +3846,17 @@ int64_t llama_moe_hybrid_avail_phys_impl() {
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) {
         return (int64_t) ms.ullAvailPhys;
+    }
+#endif
+    return -1;
+}
+
+int64_t llama_moe_hybrid_total_phys_impl() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        return (int64_t) ms.ullTotalPhys;
     }
 #endif
     return -1;

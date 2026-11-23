@@ -7,9 +7,12 @@
 #include "llama-moe-hybrid.h"
 extern void (*llama_kv_lazy_pressure_cb)(llama_context * lctx, int64_t commit_bytes);   // llama-kv-cache.cpp
 extern void (*llama_hybrid_decode_hook)(llama_context * ctx, int32_t n_tokens);          // llama-context.cpp
+extern void (*llama_hybrid_batch_hook)(llama_context * ctx, const llama_batch & batch);   // llama-context.cpp
 extern bool (*llama_lm_vram_hook)(llama_context * ctx, int64_t need_bytes, int begin);   // llama-lm-prefill.cpp
 extern bool (*llama_lm_seed_hook)(ggml_backend_sched_eval_callback * cb, void ** ud);   // llama-lm-prefill.cpp
 extern bool llama_lm_prefill_pending;                                                    // llama-lm-prefill.cpp
+extern void (*llama_lm_stash_begin_hook)();                                              // llama-lm-prefill.cpp
+extern void (*llama_lm_stash_copy_hook)(int il, const char * const * srcs, const ggml_tensor * const * members, int n);   // llama-lm-prefill.cpp
 #endif
 
 #include <atomic>
@@ -18,6 +21,8 @@ extern bool llama_lm_prefill_pending;                                           
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
+#include <map>
 #include <vector>
 #include <thread>
 
@@ -143,6 +148,7 @@ struct hybrid_prefill_state {
     int64_t  n_begin     = 0;
 };
 static hybrid_prefill_state g_hp;
+static int  g_lm_slots_before = 0;          // T-HX-12: the expert cache's slots per layer before the pass shrank it (0: it did not shrink)
 static bool g_lm_regrow_pending = false;   // G32: the expert cache shrank for a layer-major pass and has not grown back yet
 
 static bool hybrid_diag() {
@@ -329,10 +335,95 @@ static bool hybrid_lm_seed(ggml_backend_sched_eval_callback * cb, void ** ud) {
     return true;
 }
 
+// ---- T-HX-12: per-conversation expert manifests (plan docs/plans/dsv4-exclusive-expert-tiers-plan.md section 12). Opt-in: LLAMA_HYBRID_MANIFEST=1.
+// A conversation is identified by a hash of the first tokens of its prompt (a batch of >= 64 tokens whose positions start at 0). When a new prompt starts, the popularity scores the previous
+// conversation left in the engine are stored under ITS key and the scores stored under the new conversation's key (if any) are loaded, before the decode hook shrinks the cache for the pass,
+// so the floor residents and the regrow follow the resumed conversation instead of whatever ran last. A prompt that continues the cache (positions > 0) leaves the scores alone.
+struct hybrid_manifest_state {
+    int                                   max_entries = 16;
+    int                                   n_hash      = 2048;     // tokens hashed for the key
+    uint64_t                              cur_key     = 0;
+    bool                                  cur_valid   = false;
+    std::map<uint64_t, std::vector<double>> store;
+    std::list<uint64_t>                   lru;                    // most recent first
+};
+static hybrid_manifest_state g_mf;
+
+static uint64_t hybrid_token_hash(const llama_token * tok, int n) {
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < n; ++i) {
+        h ^= (uint64_t) (uint32_t) tok[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void hybrid_batch_hook(llama_context * ctx, const llama_batch & b) {
+    if (ctx != g_hybrid_ctx || b.n_tokens < 64 || b.token == nullptr || b.pos == nullptr || b.pos[0] != 0) {
+        return;
+    }
+    std::vector<double> cur;
+    int nl = 0, ne = 0;
+    if (!llama_moe_hybrid_scores_impl(&cur, nullptr, &nl, &ne)) {
+        return;
+    }
+    if (g_mf.cur_valid) {
+        g_mf.store[g_mf.cur_key] = cur;
+        g_mf.lru.remove(g_mf.cur_key);
+        g_mf.lru.push_front(g_mf.cur_key);
+        while ((int) g_mf.lru.size() > g_mf.max_entries) {
+            g_mf.store.erase(g_mf.lru.back());
+            g_mf.lru.pop_back();
+        }
+    }
+    const uint64_t key = hybrid_token_hash(b.token, std::min(b.n_tokens, g_mf.n_hash));
+    const auto it = g_mf.store.find(key);
+    if (it != g_mf.store.end() && llama_moe_hybrid_scores_impl(nullptr, &it->second, nullptr, nullptr)) {
+        LLAMA_LOG_WARN("hybrid-moe: manifest: conversation %016llx resumed, its %d x %d popularity scores replace the previous conversation's (%zu stored)\n", (unsigned long long) key, nl, ne, g_mf.store.size());
+    } else {
+        LLAMA_LOG_WARN("hybrid-moe: manifest: conversation %016llx has no manifest (%zu stored), the previous scores stay\n", (unsigned long long) key, g_mf.store.size());
+    }
+    g_mf.cur_key   = key;
+    g_mf.cur_valid = true;
+}
+
+// ---- T-HX-12 stash (opt-in: LLAMA_HYBRID_STASH=1; the cap is LLAMA_HYBRID_STASH_MIB, default 12288)
+static std::vector<int> g_stash_eng_of_abs;
+static void hybrid_lm_stash_begin() {
+    if (g_lm_slots_before <= 0) {
+        return;      // the cache did not shrink for this pass (it sits at its floor: the second pass of a request, a tail pass): the stash that the first pass built stays and serves the final regrow
+    }
+    llama_moe_hybrid_stash_poll_impl(true);                  // an older stash (of an earlier request) goes first
+    static const int64_t cap_mib = getenv("LLAMA_HYBRID_STASH_MIB") != nullptr ? atoll(getenv("LLAMA_HYBRID_STASH_MIB")) : 12288;
+    int64_t cap = std::min<int64_t>(cap_mib, (int64_t) 1 << 20) << 20;
+    // The AVAILABLE memory is no guide here: with a model far larger than the RAM the mapping's clean file pages fill every
+    // free page after the first decode (555 MiB available at the start of the second pass of the smoke run), and the OS gives
+    // pinned memory back from exactly those pages, as it does for the bank ring. The bound is the INSTALLED memory: the
+    // stash may use at most what is left above 24 GiB (the ring, the host slab, the engine's own pins and the OS), and
+    // cudaHostAlloc refusing is handled by stash_begin (the regrow then reads the mapping).
+    const int64_t total = llama_moe_hybrid_total_phys_impl();
+    if (total >= 0) {
+        cap = std::min<int64_t>(cap, std::max<int64_t>(0, total - ((int64_t) 24 << 30)));
+    }
+    if (cap <= 0 || !llama_moe_hybrid_layer_map_impl(g_stash_eng_of_abs)) {
+        LLAMA_LOG_WARN("%s: hybrid-moe: no stash for this pass (cap %lld MiB)\n", __func__, (long long) (cap >> 20));
+        return;
+    }
+    llama_moe_hybrid_stash_begin_impl(g_lm_slots_before + 2, cap);
+}
+
+static void hybrid_lm_stash_copy(int il, const char * const * srcs, const ggml_tensor * const * members, int n) {
+    if (il < 0 || (size_t) il >= g_stash_eng_of_abs.size() || g_stash_eng_of_abs[(size_t) il] < 0) {
+        return;
+    }
+    llama_moe_hybrid_stash_copy_impl(g_stash_eng_of_abs[(size_t) il], srcs, members, n);
+}
+
 static void hybrid_decode_hook(llama_context * ctx, int32_t n_tokens) {
     if (ctx != g_hybrid_ctx) {
         return;
     }
+    llama_moe_hybrid_stash_poll_impl(false);      // T-HX-12: frees a stash whose uploads were all published
     // a capture from the previous (prompt-like) decode folds into the statistics before the window closes and the cache is refilled, and before the first generated token
     if (g_seed.on && g_seed.valid) {
         if (n_tokens <= 16 && g_seed.filled > 0) {
@@ -439,6 +530,7 @@ static bool hybrid_lm_vram(llama_context * ctx, int64_t need_bytes, int begin) {
         if (shrunk) {
             ctx->drop_graph_reuse();
         }
+        g_lm_slots_before = shrunk ? slots0 : 0;      // the stash is only worth building when the cache shrank (a regrow follows)
         if (hybrid_free_bytes() < target_b) {
             llama_moe_hybrid_cache_info_impl(&cache_b1, &slots1);
             LLAMA_LOG_WARN("hybrid-moe: lm-prefill: no room for %.0f MiB + margin %.0f MiB: free %lld -> %lld MiB, expert cache %d -> %d slots (min %d), make_room %s, shrunk %d\n",
@@ -484,6 +576,16 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
     llama_kv_lazy_pressure_cb = hybrid_kv_pressure;
     llama_lm_vram_hook        = hybrid_lm_vram;
     llama_lm_seed_hook        = hybrid_lm_seed;
+    {
+        static const bool stash_on = getenv("LLAMA_HYBRID_STASH") != nullptr && atoi(getenv("LLAMA_HYBRID_STASH")) != 0;
+        llama_lm_stash_begin_hook = stash_on ? hybrid_lm_stash_begin : nullptr;
+        llama_lm_stash_copy_hook  = stash_on ? hybrid_lm_stash_copy : nullptr;
+    }
+    {
+        static const bool manifest_on = getenv("LLAMA_HYBRID_MANIFEST") != nullptr && atoi(getenv("LLAMA_HYBRID_MANIFEST")) != 0;
+        g_mf = hybrid_manifest_state();
+        llama_hybrid_batch_hook = manifest_on ? hybrid_batch_hook : nullptr;
+    }
 #ifdef _WIN32
     if (const char * c = getenv("LLAMA_HYBRID_CRASH_TRACE"); c != nullptr && atoi(c) > 0) {
         static std::atomic<bool> installed{false};
@@ -557,6 +659,10 @@ void llama_hybrid_shutdown(void) {
     llama_kv_lazy_pressure_cb = nullptr;
     llama_lm_vram_hook = nullptr;
     llama_lm_seed_hook = nullptr;
+    llama_lm_stash_begin_hook = nullptr;
+    llama_lm_stash_copy_hook = nullptr;
+    llama_moe_hybrid_stash_poll_impl(true);
+    llama_hybrid_batch_hook = nullptr;
     g_hybrid_ctx = nullptr;
 #endif
 }

@@ -2399,6 +2399,7 @@ static ls_decode_prof_t g_ls_decode_prof;
 #ifdef LLAMA_LAYER_STREAMING
 // G31o: called at the start of every decode with the batch size; llama-hybrid-api.cpp registers it (the hybrid prefill window)
 void (*llama_hybrid_decode_hook)(llama_context * ctx, int32_t n_tokens) = nullptr;
+void (*llama_hybrid_batch_hook)(llama_context * ctx, const llama_batch & batch) = nullptr;    // T-HX-12: the batch itself (tokens, positions) before the decode hook; set by llama-hybrid-api.cpp
 extern bool llama_lm_prefill_pending;   // G32 (llama-lm-prefill.cpp): the layer-major prefill takes this batch
 #endif
 
@@ -2500,6 +2501,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
     if (!lm_follower) {     // H94: the follower of a split pass is another GPU's context: the hybrid hooks and the global pass flag are the leader's
         llama_lm_prefill_pending = lm_plan.ok;
+        if (llama_hybrid_batch_hook != nullptr) {
+            llama_hybrid_batch_hook(this, balloc->get_batch());
+        }
         if (llama_hybrid_decode_hook != nullptr) {
             llama_hybrid_decode_hook(this, (int32_t) balloc->get_n_tokens());
         }
