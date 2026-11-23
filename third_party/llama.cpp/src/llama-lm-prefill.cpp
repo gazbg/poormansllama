@@ -2184,7 +2184,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     static const int engram_pf_layers = getenv("LLAMA_LM_ENGRAM_PF_LAYERS") != nullptr ? atoi(getenv("LLAMA_LM_ENGRAM_PF_LAYERS")) : 1;
     // The window is also capped in bytes of page footprint (LLAMA_LM_ENGRAM_PF_AHEAD_MIB, default 3072; 0 = no cap). A unit's rows are 7-14 MiB of data (round 78, chunk 2,048 / 4,096) but each random row touches
     // a 4 KiB page: ~0.2 GB at chunk 2,048 and ~0.4 GB at 4,096 (rows x 4 KiB, an estimate: the real page-in cluster may be larger), so 8 units are ~1.5-3 GB and the cap binds only for chunks above 4,096.
-    static const int64_t engram_pf_cap_bytes = (getenv("LLAMA_LM_ENGRAM_PF_AHEAD_MIB") != nullptr ? (int64_t) atoll(getenv("LLAMA_LM_ENGRAM_PF_AHEAD_MIB")) : 3072) << 20;
+    static const int64_t engram_pf_cap_bytes = std::min<int64_t>(getenv("LLAMA_LM_ENGRAM_PF_AHEAD_MIB") != nullptr ? (int64_t) atoll(getenv("LLAMA_LM_ENGRAM_PF_AHEAD_MIB")) : 3072, (int64_t) 1 << 30) << 20;
     struct engram_pf_t {
         std::thread       th;
         std::atomic<int>  done{0};
@@ -2921,8 +2921,9 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                             m41->engram_hash(e, chunks[(size_t) c].mctx->get_ubatch(), chunks[(size_t) c].prev, ids);
                             llama_prefetch_rows(m41->per_layer_tok_embd, ids.data(), ids.size());
                             // the page footprint, not the logical size: every random row touches at least one 4 KiB page (measured: 14 MiB of rows per unit at chunk 4096, ~100k pages)
-                            last_bytes = (int64_t) ids.size()*std::max<int64_t>(4096, (int64_t) ggml_row_size(m41->per_layer_tok_embd->type, m41->per_layer_tok_embd->ne[0]));
-                            epf.unit_bytes.fetch_add(last_bytes, std::memory_order_relaxed);
+                            const int64_t unit_b = (int64_t) ids.size()*std::max<int64_t>(4096, (int64_t) ggml_row_size(m41->per_layer_tok_embd->type, m41->per_layer_tok_embd->ne[0]));
+                            last_bytes = std::max(last_bytes, unit_b);      // the largest unit so far: a short last chunk must not make the window look wide
+                            epf.unit_bytes.fetch_add(unit_b, std::memory_order_relaxed);
                             epf.us_work.fetch_add(ggml_time_us() - t_w0, std::memory_order_relaxed);
                             epf.n_units.fetch_add(1, std::memory_order_relaxed);
                             epf.done.store(u + 1, std::memory_order_release);

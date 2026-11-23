@@ -38,6 +38,11 @@ static bool broken_parked(int layer, int il, int gate, int u, int started, int a
     return (gate >= 0 && layer < il - gate) || (ahead > 0 && u - started >= ahead - 1);
 }
 
+// a second deliberately broken gate: the layer gate parks the Engram layer the compute is ON (layer < il - gate + 1 with gate 0)
+static bool broken_layer_gate(int layer, int il, int gate, int u, int started, int ahead) {
+    return (gate >= 0 && layer < il - gate + 1) || (ahead > 0 && u - started >= ahead);
+}
+
 static sim_result simulate(parked_fn parked, const std::vector<int> & engram_layers, int n_layer, int n_chunks, int gate, int ahead, unsigned seed, bool random_order) {
     const int n_units = (int) engram_layers.size() * n_chunks;
     // compute state
@@ -193,6 +198,8 @@ int main() {
     {
         const sim_result r = simulate(broken_parked, { 1, 14 }, n_layer, 6, 1, 1, 0, false);
         CHECK(!r.finished, "the broken gate (it parks the unit the compute waits on) must be reported as a deadlock, the simulator is blind");
+        const sim_result r2 = simulate(broken_layer_gate, { 1, 14 }, n_layer, 6, 0, 8, 0, false);
+        CHECK(!r2.finished, "the broken layer gate (it parks the Engram layer the compute is on) must be reported as a deadlock, the simulator is blind");
     }
 
     if (n_fail != 0) {
