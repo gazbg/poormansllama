@@ -36,6 +36,7 @@
 #include "llama-memory-recurrent.h"
 #include "llama-model.h"
 #include "llama-lm-prefill.h"
+#include "llama-lm-epf.h"
 #include "llama-dense-stream.h"
 #include "llama-io.h"
 #include "models/models.h"
@@ -2181,12 +2182,21 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     // that Engram layer (default 1; < 0 = no layer gate) and u < started + LLAMA_LM_ENGRAM_PF_AHEAD, started = the unit the compute is waiting for (default 8, 1 = just in time while memory is tight; both <= 0 / < 0 together = the old unbounded thread).
     static const int engram_pf_ahead  = getenv("LLAMA_LM_ENGRAM_PF_AHEAD") != nullptr ? atoi(getenv("LLAMA_LM_ENGRAM_PF_AHEAD")) : 8;
     static const int engram_pf_layers = getenv("LLAMA_LM_ENGRAM_PF_LAYERS") != nullptr ? atoi(getenv("LLAMA_LM_ENGRAM_PF_LAYERS")) : 1;
+    // The window is also capped in bytes of page footprint (LLAMA_LM_ENGRAM_PF_AHEAD_MIB, default 3072; 0 = no cap). A unit's rows are 7-14 MiB of data (round 78, chunk 2,048 / 4,096) but each random row touches
+    // a 4 KiB page: ~0.2 GB at chunk 2,048 and ~0.4 GB at 4,096 (rows x 4 KiB, an estimate: the real page-in cluster may be larger), so 8 units are ~1.5-3 GB and the cap binds only for chunks above 4,096.
+    static const int64_t engram_pf_cap_bytes = (getenv("LLAMA_LM_ENGRAM_PF_AHEAD_MIB") != nullptr ? (int64_t) atoll(getenv("LLAMA_LM_ENGRAM_PF_AHEAD_MIB")) : 3072) << 20;
     struct engram_pf_t {
         std::thread       th;
         std::atomic<int>  done{0};
         std::atomic<int>  started{0};     // the unit the compute waits for (units before it are consumed)
         std::atomic<int>  layer{-1};      // the layer the compute is on
         std::atomic<bool> stop{false};
+        std::atomic<int>     n_units{0};      // units the thread issued (all segments)
+        std::atomic<int64_t> us_work{0};      // time in engram_hash + the prefetch hint
+        std::atomic<int64_t> us_gate{0};      // time parked behind the gates
+        std::atomic<int64_t> unit_bytes{0};   // the page footprint of all units issued (rows x 4 KiB), summed
+        int               ahead_eff = 0;      // the window and the layer gate this pass runs with (0 / -1 = unbounded)
+        int               gate_eff  = -1;
         bool              on = false;
         int               ca = 0;
         int               cb = 0;
@@ -2885,9 +2895,12 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                 const bool bounded = !ilv_run && role == 0;
                 const int  ahead   = !bounded ? 0 : ((mem_tight && getenv("LLAMA_LM_ENGRAM_PF_AHEAD") == nullptr) ? 1 : engram_pf_ahead);
                 const int  gate    = bounded ? engram_pf_layers : -1;
+                epf.ahead_eff = ahead;
+                epf.gate_eff  = gate;
                 epf.th   = std::thread([&epf, &chunks, m41, n_layer, ca, cb, ahead, gate]() {
                     std::vector<int32_t> ids;
                     int u = 0;
+                    int64_t last_bytes = 0;
                     for (int il = 0; il < n_layer; ++il) {
                         const int e = m41->engram_index(il);
                         if (e < 0) {
@@ -2895,15 +2908,23 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                         }
                         for (int c = ca; c < cb; ++c, ++u) {
                             // bounded lookahead (see the declaration): wait for the compute to come close
-                            while (!epf.stop.load() && ((gate >= 0 && epf.layer.load(std::memory_order_acquire) < il - gate) ||
-                                                        (ahead > 0 && u - epf.started.load(std::memory_order_acquire) >= ahead))) {
+                            const int64_t t_g0 = ggml_time_us();
+                            const int ahead_now = (ahead > 0 && engram_pf_cap_bytes > 0 && last_bytes > 0) ? (int) std::max<int64_t>(1, std::min<int64_t>(ahead, engram_pf_cap_bytes / last_bytes)) : ahead;
+                            while (!epf.stop.load() && llama_lm_epf_parked(epf.layer.load(std::memory_order_acquire), il, gate, u, epf.started.load(std::memory_order_acquire), ahead_now)) {
                                 std::this_thread::sleep_for(std::chrono::microseconds(200));
                             }
+                            epf.us_gate.fetch_add(ggml_time_us() - t_g0, std::memory_order_relaxed);
                             if (epf.stop.load()) {
                                 return;
                             }
+                            const int64_t t_w0 = ggml_time_us();
                             m41->engram_hash(e, chunks[(size_t) c].mctx->get_ubatch(), chunks[(size_t) c].prev, ids);
                             llama_prefetch_rows(m41->per_layer_tok_embd, ids.data(), ids.size());
+                            // the page footprint, not the logical size: every random row touches at least one 4 KiB page (measured: 14 MiB of rows per unit at chunk 4096, ~100k pages)
+                            last_bytes = (int64_t) ids.size()*std::max<int64_t>(4096, (int64_t) ggml_row_size(m41->per_layer_tok_embd->type, m41->per_layer_tok_embd->ne[0]));
+                            epf.unit_bytes.fetch_add(last_bytes, std::memory_order_relaxed);
+                            epf.us_work.fetch_add(ggml_time_us() - t_w0, std::memory_order_relaxed);
+                            epf.n_units.fetch_add(1, std::memory_order_relaxed);
                             epf.done.store(u + 1, std::memory_order_release);
                         }
                     }
@@ -3081,8 +3102,9 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             LLAMA_LOG_WARN("lm-prefill: inputs: %s %.0f ms\n", kv.first.c_str(), kv.second/1e3);
         }
         if (m41 != nullptr) {
-            LLAMA_LOG_WARN("lm-prefill: engram prefetch mode %d, pieces waited %.0f ms; embedding rows warmed in %.0f ms, first embed piece %.0f ms; host carries %s\n",
-                           engram_pf_mode, t_epfwait/1e3, t_embwarm/1e3, t_embed_first/1e3, S.hcarry_on ? "on" : "off");
+            LLAMA_LOG_WARN("lm-prefill: engram prefetch mode %d (window %d, layer gate %d): %d units of %.0f MiB mean page footprint, thread work %.0f ms (%.0f ms per unit), parked %.0f ms; pieces waited %.0f ms; embedding rows warmed in %.0f ms, first embed piece %.0f ms; host carries %s\n",
+                           engram_pf_mode, epf.ahead_eff, epf.gate_eff, epf.n_units.load(), epf.n_units.load() > 0 ? (double) epf.unit_bytes.load()/1048576.0/epf.n_units.load() : 0.0, epf.us_work.load()/1e3, epf.n_units.load() > 0 ? epf.us_work.load()/1e3/epf.n_units.load() : 0.0, epf.us_gate.load()/1e3,
+                           t_epfwait/1e3, t_embwarm/1e3, t_embed_first/1e3, S.hcarry_on ? "on" : "off");
         }
         if (layer_trace) {
             std::string tl;

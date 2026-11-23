@@ -74,6 +74,7 @@ def main():
     ap.add_argument("--load-timeout", type=int, default=900)
     ap.add_argument("--request-timeout", type=int, default=3600)
     ap.add_argument("--repeat", type=int, default=1, help="send the request N times to the same server (cache_prompt off: every request prefills in full); the result is the first, all are listed")
+    ap.add_argument("--append-tokens", type=int, default=0, help="request k >= 1 is request 1's prompt with about this many NEW tokens appended after it and cache_prompt TRUE (a follow-up turn that reuses the context checkpoint); records cache_n; request 1 is sent with cache_prompt true as well")
     ap.add_argument("--distinct", action="store_true", help="request k uses a DIFFERENT text slice of the same length (a never-seen prompt: cold Engram rows), not the same prompt again (X6 protocol of docs/plans/dsv4-exclusive-expert-tiers-plan.md)")
     ap.add_argument("--n-predict-seq", default="", help="comma list: n_predict of request 1, 2, ... (the last value repeats), e.g. 160,5,160")
     ap.add_argument("--perf", action="store_true", help="record Windows memory counters (standby cache, page reads, the server's page faults) once a second next to --out (typeperf)")
@@ -118,12 +119,15 @@ def main():
         res["requests"] = []
         for k in range(max(1, a.repeat)):
             prompt = build_prompt(a.tokens, a.depth, a.long, offset=k * step if a.distinct else 0)
+            if a.append_tokens > 0 and k > 0:
+                extra = read_doc(SRC[1])[:int(a.append_tokens * CHARS_PER_TOKEN)].replace("\\", "/")
+                prompt = prompt + "\n\nAdditional context for the next question: " + extra + "\n"
             n_pred = (n_seq[k] if k < len(n_seq) else n_seq[-1]) if n_seq else a.n_predict
-            body = {"prompt": prompt, "n_predict": n_pred, "temperature": 0, "cache_prompt": False}
+            body = {"prompt": prompt, "n_predict": n_pred, "temperature": 0, "cache_prompt": a.append_tokens > 0}
             t1 = time.time()
             st, d = http(base + "/completion", body, timeout=a.request_timeout)
             t = d.get("timings", {})
-            r = {"t_start": round(t1, 2), "t_end": round(time.time(), 2), "wall_s": round(time.time() - t1, 2), "prompt_n": t.get("prompt_n"), "prompt_ms": t.get("prompt_ms"), "prompt_per_second": t.get("prompt_per_second"),
+            r = {"t_start": round(t1, 2), "t_end": round(time.time(), 2), "wall_s": round(time.time() - t1, 2), "prompt_n": t.get("prompt_n"), "cache_n": t.get("cache_n"), "prompt_ms": t.get("prompt_ms"), "prompt_per_second": t.get("prompt_per_second"),
                  "predicted_n": t.get("predicted_n"), "predicted_per_second": t.get("predicted_per_second"), "content": d.get("content", "")}
             res["requests"].append(r)
             if k > 0:

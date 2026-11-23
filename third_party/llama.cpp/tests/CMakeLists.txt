@@ -522,6 +522,11 @@ if (LLAMA_LAYER_STREAMING)
     llama_build_and_test(test-layer-streaming-expert-split.cpp)
     target_compile_definitions(test-layer-streaming-expert-split PRIVATE LLAMA_LAYER_STREAMING)
 
+    # Review round 8: host-only proof of the Engram prefetch gate (src/llama-lm-epf.h): its meaning, no int overflow, and liveness (no deadlock) of the compute/thread model
+    # over a grid of gates, windows, chunk counts and Engram layer sets. No CUDA, no model load.
+    llama_build_and_test(test-layer-streaming-epf-gate.cpp)
+    target_compile_definitions(test-layer-streaming-epf-gate PRIVATE LLAMA_LAYER_STREAMING)
+
     # G14: host-only BITWISE equivalence of the lean host expert leg of the
     # hybrid MoE decode (src/llama-moe-lean.h) against the ggml graph it
     # replaces, over the quantization types a model may use, every miss count,

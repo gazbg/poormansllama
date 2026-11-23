@@ -326,7 +326,7 @@ $suites = @{
         # host validators must accept the pool-lifecycle and pool-off legacy
         # positives and reject the 11 single-rule negatives (check-pool-* /
         # validate-pool-*), all host-only (no GPU, no model).
-        Include = 'layer-streaming-(lm40|tail513|tail1025|byte-account|run-refused|make-unsupported-fixture|probe-unsupported|refuse-unsupported|check-off-audit|refuse-mtp-handoff-moe|lm-tg-cap|lm-tg-cap-lift|dense-mtp-handoff-legal|dense-attn-only-legal|dense-mtp-auto-refusal|check-gplr53-embed-chunk|validate-gplr53-embed-chunk|check-gplr54-tg-logits|validate-gplr54-tg-logits|check-pool|validate-pool)(-|$)|test-layer-streaming-(layout|model-inspect|tel-mark|tg-spec|tg-predict|tg-view|expert-split)'
+        Include = 'layer-streaming-(lm40|tail513|tail1025|byte-account|run-refused|make-unsupported-fixture|probe-unsupported|refuse-unsupported|check-off-audit|refuse-mtp-handoff-moe|lm-tg-cap|lm-tg-cap-lift|dense-mtp-handoff-legal|dense-attn-only-legal|dense-mtp-auto-refusal|check-gplr53-embed-chunk|validate-gplr53-embed-chunk|check-gplr54-tg-logits|validate-gplr54-tg-logits|check-pool|validate-pool)(-|$)|test-layer-streaming-(layout|model-inspect|tel-mark|tg-spec|tg-predict|tg-view|expert-split|epf-gate)'
         Exclude = 'tail513-(lm|bm)(-run)?$'
         TimeoutSeconds = 300
     }
