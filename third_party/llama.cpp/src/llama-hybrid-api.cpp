@@ -422,7 +422,11 @@ static void hybrid_lm_stash_copy(int il, const char * const * srcs, const ggml_t
 // ---- idle trim (opt-in: LLAMA_HYBRID_IDLE_TRIM_S=<seconds>, default off). Measured 2026-11-23 (plan 12.13, rounds 98-100): with the server's working set trimmed right after a request and an idle gap of ~8 s before the next one, the
 // next request of the flags-off server ran 68.1 / 73.1 / 68.2 / 71.4 s against 79.7 s (ten runs, sd 1.7) without, its 100-token decode span 37% shorter; the pause alone (82.6 s) and the trim alone (77.5 s) do little. The trim is
 // SetProcessWorkingSetSize(-1, -1): the mapped pages move to the standby list, nothing is evicted, no CUDA call is made. The watcher trims once per burst of activity, after the server has been quiet (no decode, no pass) for the given seconds.
-static std::thread          g_idle_th;
+static std::thread *        g_idle_th = nullptr;      // heap, never destroyed at exit: a joinable static std::thread would call std::terminate when the process exits through exit() (second Ctrl-C of the server)
+static std::atomic<int64_t> g_trim_at_us{0};          // a timed trim armed by a pass boundary (points 2 and 4 below), 0 = none
+static int                  g_trim_pts      = 1;      // LLAMA_HYBRID_IDLE_TRIM_POINTS, a bit mask of the moments at which the working set is trimmed: 1 = between requests (every slot idle for the quiet time), 2 = the delay after a pass BEGINS, 4 = the delay after a pass ENDS (2 and 4 ignore the busy state). Default 1
+static int64_t              g_trim_delay_us = 1000000; // LLAMA_HYBRID_IDLE_TRIM_DELAY_S for points 2 and 4 (the heartbeat version of rounds 98-103 trimmed 1.0-1.1 s after those boundaries)
+static std::atomic<int>     g_srv_busy{-1};           // -1: the server never said (decode-hook heartbeat only); 0: every slot idle; 1: a slot is processing
 static std::atomic<bool>    g_idle_started{false};
 static std::atomic<bool>    g_idle_stop{false};
 static std::atomic<int64_t> g_idle_last_us{0};
@@ -440,22 +444,32 @@ static inline void hybrid_idle_touch() {
     }
 }
 
+static void hybrid_idle_trim_now(const char * why, int64_t quiet_us) {
+    const int64_t a0 = llama_moe_hybrid_avail_phys_impl();
+    const int64_t us = llama_moe_hybrid_trim_working_set_impl();
+    LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms (%s, %.1f s after the trigger), available %lld -> %lld MiB\n", (double) us/1000.0, why, (double) quiet_us/1e6, (long long) (a0 >> 20), (long long) (llama_moe_hybrid_avail_phys_impl() >> 20));
+}
+
 static void hybrid_idle_watch(double idle_s) {
     const int64_t idle_us = (int64_t) (idle_s*1e6);
-    LLAMA_LOG_WARN("hybrid-moe: idle trim: on, the working set is trimmed after %.1f s without a decode or a pass\n", idle_s);
+    LLAMA_LOG_WARN("hybrid-moe: idle trim: on, points %d (1 = between requests after %.1f s of quiet while the server reports every slot idle, 2 = %.1f s after a pass begins, 4 = %.1f s after a pass ends)\n", g_trim_pts, idle_s, (double) g_trim_delay_us/1e6, (double) g_trim_delay_us/1e6);
     while (!g_idle_stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (!g_idle_dirty.load() || llama_lm_prefill_pending) {
+        const int64_t at = g_trim_at_us.load();
+        if (at != 0 && hybrid_idle_now_us() >= at) {
+            g_trim_at_us.store(0);
+            hybrid_idle_trim_now("pass boundary", g_trim_delay_us);
             continue;
+        }
+        if ((g_trim_pts & 1) == 0 || !g_idle_dirty.load() || llama_lm_prefill_pending || g_srv_busy.load() == 1) {
+            continue;      // point 1 is off, nothing happened since the last trim, a pass is pending, or the server says a slot is processing
         }
         const int64_t quiet = hybrid_idle_now_us() - g_idle_last_us.load();
         if (quiet < idle_us) {
             continue;
         }
         g_idle_dirty.store(false);
-        const int64_t a0 = llama_moe_hybrid_avail_phys_impl();
-        const int64_t us = llama_moe_hybrid_trim_working_set_impl();
-        LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms after %.1f s idle, available %lld -> %lld MiB\n", (double) us/1000.0, (double) quiet/1e6, (long long) (a0 >> 20), (long long) (llama_moe_hybrid_avail_phys_impl() >> 20));
+        hybrid_idle_trim_now("idle", quiet);
     }
 }
 
@@ -541,6 +555,9 @@ static bool hybrid_lm_vram(llama_context * ctx, int64_t need_bytes, int begin) {
         return true;
     }
     hybrid_idle_touch();
+    if (g_idle_on.load(std::memory_order_relaxed) && (g_trim_pts & (begin ? 2 : 4)) != 0) {
+        g_trim_at_us.store(hybrid_idle_now_us() + g_trim_delay_us);
+    }
     if (begin) {
         if (g_hp.active) {
             // a window opened for an earlier batch of this request (one the pass could not take) holds ~0.8 GiB of compute buffers: close it, the pass takes this batch
@@ -639,9 +656,12 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
     if (const char * it = getenv("LLAMA_HYBRID_IDLE_TRIM_S"); it != nullptr && atof(it) > 0.0 && !g_idle_started.exchange(true)) {
         g_idle_stop = false;
         g_idle_on   = true;
+        g_trim_pts      = getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS")) : 1;
+        g_trim_delay_us = getenv("LLAMA_HYBRID_IDLE_TRIM_DELAY_S") != nullptr ? (int64_t) (std::max(0.0, atof(getenv("LLAMA_HYBRID_IDLE_TRIM_DELAY_S")))*1e6) : 1000000;
+        g_trim_at_us.store(0);
         hybrid_idle_touch();
         llama_hybrid_decode_hook = hybrid_decode_hook;
-        g_idle_th = std::thread(hybrid_idle_watch, atof(it));
+        g_idle_th = new std::thread(hybrid_idle_watch, std::max(0.5, atof(it)));      // not below 0.5 s: a smaller value would trim between the tokens of a decode
     }
     if (const char * w = getenv("LLAMA_HYBRID_FREE_WATCH_MS"); w != nullptr && atoi(w) > 0 && !g_watch_started.exchange(true)) {
         g_watch_stop = false;
@@ -694,6 +714,20 @@ void llama_hybrid_set_seed(struct llama_context * ctx, int32_t n_tokens) {
 #endif
 }
 
+void llama_hybrid_set_busy(bool busy) {
+#ifdef LLAMA_LAYER_STREAMING
+    if (!g_idle_on.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const int v = busy ? 1 : 0;
+    if (g_srv_busy.exchange(v) != v) {
+        hybrid_idle_touch();      // busy -> idle starts the quiet time; idle -> busy marks the burst
+    }
+#else
+    GGML_UNUSED(busy);
+#endif
+}
+
 void llama_hybrid_shutdown(void) {
 #ifdef LLAMA_LAYER_STREAMING
     llama_hybrid_decode_hook = nullptr;
@@ -707,9 +741,14 @@ void llama_hybrid_shutdown(void) {
     g_watch_started = false;
     g_idle_stop = true;
     g_idle_on   = false;
-    if (g_idle_th.joinable()) {
-        g_idle_th.join();
+    if (g_idle_th != nullptr) {
+        if (g_idle_th->joinable()) {
+            g_idle_th->join();
+        }
+        delete g_idle_th;
+        g_idle_th = nullptr;
     }
+    g_srv_busy = -1;
     g_idle_started = false;
     llama_kv_lazy_pressure_cb = nullptr;
     llama_lm_vram_hook = nullptr;

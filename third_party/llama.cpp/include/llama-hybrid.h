@@ -115,6 +115,9 @@ LLAMA_API void llama_dense_stream_stats(const struct llama_context * ctx, int64_
 
 // Stop the helper threads and the callbacks of this API; call before the context is freed.
 LLAMA_API void llama_hybrid_shutdown(void);
+// The server tells the idle trim (env LLAMA_HYBRID_IDLE_TRIM_S) whether a slot is processing: busy = true while any slot works, false when all slots are idle. With this signal the trim only runs between requests;
+// without it the trim watches the decode hook alone and can fire inside a long decode call or a pass. A cheap no-op when the idle trim is off.
+LLAMA_API void llama_hybrid_set_busy(bool busy);
 // CUDA flash attention (TILE / MMA kernels) with a quantized K/V cache: convert K and V to f16 one KV head at a time instead of the whole layer (scratch / n_head_kv). Before the first context is created
 LLAMA_API void llama_fattn_head_tile(bool on);
 

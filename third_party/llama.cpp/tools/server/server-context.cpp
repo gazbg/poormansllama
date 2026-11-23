@@ -4701,10 +4701,17 @@ private:
 
                 lm_idle_prepare();      // G42
 
+                if (params_base.hybrid_moe) {
+                    llama_hybrid_set_busy(false);      // idle trim: the quiet time starts here
+                }
+
                 return; // skip further processing
 
             } else {
                 lm_req_active = true;   // G42
+                if (params_base.hybrid_moe) {
+                    llama_hybrid_set_busy(true);
+                }
                 SRV_DBG("%s", "posting NEXT_RESPONSE\n");
 
                 server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
