@@ -419,10 +419,51 @@ static void hybrid_lm_stash_copy(int il, const char * const * srcs, const ggml_t
     llama_moe_hybrid_stash_copy_impl(g_stash_eng_of_abs[(size_t) il], srcs, members, n);
 }
 
+// ---- idle trim (opt-in: LLAMA_HYBRID_IDLE_TRIM_S=<seconds>, default off). Measured 2026-11-23 (plan 12.13, rounds 98-100): with the server's working set trimmed right after a request and an idle gap of ~8 s before the next one, the
+// next request of the flags-off server ran 68.1 / 73.1 / 68.2 / 71.4 s against 79.7 s (ten runs, sd 1.7) without, its 100-token decode span 37% shorter; the pause alone (82.6 s) and the trim alone (77.5 s) do little. The trim is
+// SetProcessWorkingSetSize(-1, -1): the mapped pages move to the standby list, nothing is evicted, no CUDA call is made. The watcher trims once per burst of activity, after the server has been quiet (no decode, no pass) for the given seconds.
+static std::thread          g_idle_th;
+static std::atomic<bool>    g_idle_started{false};
+static std::atomic<bool>    g_idle_stop{false};
+static std::atomic<int64_t> g_idle_last_us{0};
+static std::atomic<bool>    g_idle_dirty{false};
+static std::atomic<bool>    g_idle_on{false};
+
+static int64_t hybrid_idle_now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static inline void hybrid_idle_touch() {
+    if (g_idle_on.load(std::memory_order_relaxed)) {
+        g_idle_last_us.store(hybrid_idle_now_us(), std::memory_order_relaxed);
+        g_idle_dirty.store(true, std::memory_order_relaxed);
+    }
+}
+
+static void hybrid_idle_watch(double idle_s) {
+    const int64_t idle_us = (int64_t) (idle_s*1e6);
+    LLAMA_LOG_WARN("hybrid-moe: idle trim: on, the working set is trimmed after %.1f s without a decode or a pass\n", idle_s);
+    while (!g_idle_stop.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!g_idle_dirty.load() || llama_lm_prefill_pending) {
+            continue;
+        }
+        const int64_t quiet = hybrid_idle_now_us() - g_idle_last_us.load();
+        if (quiet < idle_us) {
+            continue;
+        }
+        g_idle_dirty.store(false);
+        const int64_t a0 = llama_moe_hybrid_avail_phys_impl();
+        const int64_t us = llama_moe_hybrid_trim_working_set_impl();
+        LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms after %.1f s idle, available %lld -> %lld MiB\n", (double) us/1000.0, (double) quiet/1e6, (long long) (a0 >> 20), (long long) (llama_moe_hybrid_avail_phys_impl() >> 20));
+    }
+}
+
 static void hybrid_decode_hook(llama_context * ctx, int32_t n_tokens) {
     if (ctx != g_hybrid_ctx) {
         return;
     }
+    hybrid_idle_touch();
     llama_moe_hybrid_stash_poll_impl(false);      // T-HX-12: frees a stash whose uploads were all published
     // a capture from the previous (prompt-like) decode folds into the statistics before the window closes and the cache is refilled, and before the first generated token
     if (g_seed.on && g_seed.valid) {
@@ -499,6 +540,7 @@ static bool hybrid_lm_vram(llama_context * ctx, int64_t need_bytes, int begin) {
     if (ctx != g_hybrid_ctx) {
         return true;
     }
+    hybrid_idle_touch();
     if (begin) {
         if (g_hp.active) {
             // a window opened for an earlier batch of this request (one the pass could not take) holds ~0.8 GiB of compute buffers: close it, the pass takes this batch
@@ -594,6 +636,13 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
         }
     }
 #endif
+    if (const char * it = getenv("LLAMA_HYBRID_IDLE_TRIM_S"); it != nullptr && atof(it) > 0.0 && !g_idle_started.exchange(true)) {
+        g_idle_stop = false;
+        g_idle_on   = true;
+        hybrid_idle_touch();
+        llama_hybrid_decode_hook = hybrid_decode_hook;
+        g_idle_th = std::thread(hybrid_idle_watch, atof(it));
+    }
     if (const char * w = getenv("LLAMA_HYBRID_FREE_WATCH_MS"); w != nullptr && atoi(w) > 0 && !g_watch_started.exchange(true)) {
         g_watch_stop = false;
         g_watch = std::thread(hybrid_free_watch, atoi(w));
@@ -656,6 +705,12 @@ void llama_hybrid_shutdown(void) {
         g_watch.join();
     }
     g_watch_started = false;
+    g_idle_stop = true;
+    g_idle_on   = false;
+    if (g_idle_th.joinable()) {
+        g_idle_th.join();
+    }
+    g_idle_started = false;
     llama_kv_lazy_pressure_cb = nullptr;
     llama_lm_vram_hook = nullptr;
     llama_lm_seed_hook = nullptr;

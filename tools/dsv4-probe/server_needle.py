@@ -52,6 +52,25 @@ def build_prompt(tokens, depth, long_answer=False, offset=0):
     return BOS + USER + body + ASSISTANT + NOTHINK
 
 
+def trim_server_ws(pid):
+    """SetProcessWorkingSetSize(process, -1, -1) on another process: empties its working set into the standby list. Returns the seconds it took, -1/-2 on failure."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k.OpenProcess(0x0100 | 0x0400, False, pid)      # PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION
+    if not h:
+        return -1.0
+    t0 = time.time()
+    ok = k.SetProcessWorkingSetSize(h, ctypes.c_size_t(-1).value, ctypes.c_size_t(-1).value)
+    dt = time.time() - t0
+    k.CloseHandle(h)
+    return round(dt, 2) if ok else -2.0
+
+
 def http(url, body=None, timeout=10):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
@@ -82,6 +101,9 @@ def main():
     ap.add_argument("--chat-turns", type=int, default=0, help="use /v1/chat/completions with this many user messages (each tokens/turns of repo text, a short assistant reply between); request 2 = the same messages + request 1's answer + one new user message; cache_prompt true, records cache_n")
     ap.add_argument("--distinct", action="store_true", help="request k uses a DIFFERENT text slice of the same length (a never-seen prompt: cold Engram rows), not the same prompt again (X6 protocol of docs/plans/dsv4-exclusive-expert-tiers-plan.md)")
     ap.add_argument("--n-predict-seq", default="", help="comma list: n_predict of request 1, 2, ... (the last value repeats), e.g. 160,5,160")
+    ap.add_argument("--n-probs", type=int, default=0, help="/completion n_probs: record the top-N logprobs of the FIRST generated token of every request (r['first_top']), for a first-token comparison between two server configurations")
+    ap.add_argument("--idle-trim", type=float, default=0.0, help="after every request but the last: trim the SERVER's working set from outside (SetProcessWorkingSetSize -1,-1: its pages go to the standby list and the memory counts as available again) and then wait this many seconds, an emulated idle gap in which the server could have trimmed itself (r['idle_trim_s'] = the trim's duration)")
+    ap.add_argument("--idle-gap", type=float, default=0.0, help="after every request but the last: wait this many seconds WITHOUT trimming (the control of --idle-trim: separates the gap from the trim)")
     ap.add_argument("--perf", action="store_true", help="record Windows memory counters (standby cache, page reads, the server's page faults) once a second next to --out (typeperf)")
     a = ap.parse_args()
 
@@ -164,6 +186,8 @@ def main():
                 endpoint = "/v1/chat/completions"
             else:
                 body = {"prompt": prompt, "n_predict": n_pred, "temperature": 0, "cache_prompt": cache_on}
+                if a.n_probs > 0:
+                    body["n_probs"] = a.n_probs
                 endpoint = "/completion"
             n_log0 = len(hlog_lines()) if a.hybrid_log else 0
             t1 = time.time()
@@ -171,6 +195,12 @@ def main():
             t = d.get("timings", {})
             r = {"t_start": round(t1, 2), "t_end": round(time.time(), 2), "wall_s": round(time.time() - t1, 2), "prompt_n": t.get("prompt_n"), "cache_n": t.get("cache_n"), "prompt_ms": t.get("prompt_ms"), "prompt_per_second": t.get("prompt_per_second"),
                  "predicted_n": t.get("predicted_n"), "predicted_per_second": t.get("predicted_per_second"), "content": d.get("content", "") if a.chat_turns <= 0 else (d.get("choices") or [{}])[0].get("message", {}).get("content", "")}
+            if a.n_probs > 0:
+                cp = d.get("completion_probabilities") or []
+                first = cp[0] if cp else {}
+                tops = first.get("top_logprobs") or first.get("probs") or []
+                r["first_top"] = [{"id": x.get("id"), "token": x.get("token", x.get("tok_str")), "logprob": x.get("logprob", x.get("prob"))} for x in tops]
+                r["first_tok"] = {"id": first.get("id"), "token": first.get("token"), "logprob": first.get("logprob")}
             if a.hybrid_log:
                 time.sleep(1.0)
                 recs = [json.loads(x) for x in hlog_lines()[n_log0:]]
@@ -186,6 +216,11 @@ def main():
             if seq_ids:
                 r["conversation"] = seq_ids[k]
             res["requests"].append(r)
+            if a.idle_gap > 0 and k + 1 < (len(seq_ids) if seq_ids else max(1, a.repeat)):
+                time.sleep(a.idle_gap)
+            if a.idle_trim > 0 and sys.platform == "win32" and k + 1 < (len(seq_ids) if seq_ids else max(1, a.repeat)):
+                r["idle_trim_s"] = trim_server_ws(srv.pid)
+                time.sleep(a.idle_trim)
             if k > 0:
                 print(f"needle {a.tokens} request {k + 1}: prefill {r['prompt_ms'] / 1000:.1f} s ({r['prompt_per_second']:.1f} tok/s) | decode {r['predicted_n']} tok @ {(r['predicted_per_second'] or 0):.2f} tok/s | answer {r['content'].strip()[:40].encode('ascii', 'replace').decode()!r}")
         res.update(res["requests"][0])
