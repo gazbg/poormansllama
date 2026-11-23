@@ -33,6 +33,7 @@ def main():
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--out", default="")
+    ap.add_argument("--pageable", action="store_true", help="host buffers are ordinary pageable memory instead of cudaHostAlloc (E1b)")
     a = ap.parse_args()
     rt = load()
     vp = ctypes.c_void_p
@@ -51,7 +52,14 @@ def main():
     n = a.n
     total = eb * n * 2          # two regions of n experts per side (swap in / swap out)
 
+    keep = []
+
     def host(sz):
+        if a.pageable:
+            # ordinary (pageable) committed memory, touched: what a promotion copies from today (a mapped model file), and a RAM tier that is not page-locked
+            buf = ctypes.create_string_buffer(sz)
+            keep.append(buf)
+            return ctypes.addressof(buf)
         p = vp()
         assert rt.cudaHostAlloc(ctypes.byref(p), sz, 0) == 0
         return p.value

@@ -125,6 +125,21 @@ static int moe_hybrid_env_int(const char * name, int def) {
     return v && *v ? atoi(v) : def;
 }
 
+// Opt-in (T-HX-8): LLAMA_MOE_HYBRID_MEMPRIO = 1..5 (Windows memory priority, 1 = very low, 5 = normal). The threads that fault expert pages out of the model mapping (the host leg and the
+// promotion copy thread) run at that priority, so the pages they read are the first the memory manager repurposes and do not push the Engram rows or the next pass's pages out of the cache.
+static void moe_hybrid_thread_memprio() {
+#if defined(_WIN32) && (_WIN32_WINNT >= 0x0602)
+    static const int prio = moe_hybrid_env_int("LLAMA_MOE_HYBRID_MEMPRIO", 0);
+    if (prio >= 1 && prio <= 5) {
+        MEMORY_PRIORITY_INFORMATION mpi = {};
+        mpi.MemoryPriority = (ULONG) prio;
+        if (!SetThreadInformation(GetCurrentThread(), ThreadMemoryPriority, &mpi, sizeof(mpi))) {
+            LLAMA_LOG_WARN("%s: moe_hybrid: SetThreadInformation(ThreadMemoryPriority) failed, error %lu\n", __func__, (unsigned long) GetLastError());
+        }
+    }
+#endif
+}
+
 // The first logical CPU of each physical core, in the order of the OS (Windows; empty elsewhere). The team is pinned to these when the default CPU numbers do not exist.
 static std::vector<int> moe_hybrid_core_cpus() {
     std::vector<int> cpus;
@@ -1960,6 +1975,7 @@ void moe_hybrid_engine::run(std::promise<std::string> ready) {
                     SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cpu_id);
                 }
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                moe_hybrid_thread_memprio();
 #else
                 (void) cpu_id;
 #endif
@@ -2487,6 +2503,7 @@ void moe_hybrid_engine::serve() {
 }
 
 void moe_hybrid_engine::dma_loop() {
+    moe_hybrid_thread_memprio();
     std::unique_lock<std::mutex> lk(dma_mtx);
     for (;;) {
         dma_cv.wait(lk, [&] { return dma_stop || dma_state.load(std::memory_order_acquire) == 3; });
@@ -3528,6 +3545,18 @@ bool llama_moe_hybrid_seed_impl(const int32_t * ids, int K, int * n_layer, int *
     return true;
 }
 
+// T-HX-8: hand the process's resident pages (the expert pages the host leg faulted in through the model mapping) back to the standby list, so that the next big reader (the layer-major pass)
+// finds free memory at once instead of waiting for the working-set trimmer; the pages stay in the cache and a later decode takes them back with soft faults. Returns the time taken in us.
+int64_t llama_moe_hybrid_trim_working_set_impl() {
+#ifdef _WIN32
+    const auto t0 = moe_clock::now();
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
+    return (int64_t) moe_hybrid_us(t0);
+#else
+    return 0;
+#endif
+}
+
 void llama_moe_hybrid_set_keep_stats(bool keep) {
     g_moe_hybrid_keep_stats.store(keep);
 }
@@ -3584,7 +3613,7 @@ bool llama_moe_hybrid_make_room_impl(int64_t need_free_bytes, int64_t slack_byte
     }
     ggml_backend_synchronize(eng->cuda);   // a graph of the ubatch before this one may still read the cache
     // WARN so that it shows in the server log (the library's INFO lines are filtered there); a shrink is rare: it follows the growth of the context
-    LLAMA_LOG_WARN("%s: moe_hybrid: device memory is short by %.1f MiB (a KV commit): expert cache %d -> %d slots per layer\n", __func__, (double) (need_free_bytes - (int64_t) free_b)/1048576.0, eng->n_slot, new_slots);
+    LLAMA_LOG_WARN("%s: moe_hybrid: device memory is short by %.1f MiB (a KV commit, the prefill window or a layer-major pass): expert cache %d -> %d slots per layer\n", __func__, (double) (need_free_bytes - (int64_t) free_b)/1048576.0, eng->n_slot, new_slots);
     if (!llama_moe_hybrid_resize_impl(new_slots)) {
         return false;
     }

@@ -63,6 +63,12 @@
 // set by llama-hybrid-api.cpp when the VRAM expert cache exists: begin = make room for `need_bytes` (false: cannot, the pass is not run), end = give the room back
 bool (*llama_lm_vram_hook)(llama_context * ctx, int64_t need_bytes, int begin) = nullptr;
 
+int64_t llama_moe_hybrid_trim_working_set_impl();   // llama-moe-hybrid.cpp
+
+// set by llama-hybrid-api.cpp when the expert cache is seeded from the prompt (G31s): fills in the callback that reads the router's top-k of a piece and returns true when seeding is on.
+// The pass installs it on the pieces of the batch's last chunk, so the tokens that precede the first generated one seed the cache although no ordinary decode ever sees them.
+bool (*llama_lm_seed_hook)(ggml_backend_sched_eval_callback * cb, void ** ud) = nullptr;
+
 // true while llama_context::decode() has taken the batch for the layer-major pass (the hybrid prefill window must not open for it)
 bool llama_lm_prefill_pending = false;
 
@@ -1528,6 +1534,14 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     const auto & P = S.p;
     const auto & hparams = model.hparams;
 
+    // LLAMA_LM_TRIM_WS=1 (T-HX-8): after a decode the working set holds ~49 GB of expert pages and almost nothing is free, so the pass's small page-ins crawl behind the working-set trimmer
+    // (measured: a second 10k prompt prefills in 156 s instead of 50 s). Trimming at the start of the pass puts those pages on the standby list.
+    static const bool trim_ws = getenv("LLAMA_LM_TRIM_WS") != nullptr && atoi(getenv("LLAMA_LM_TRIM_WS")) != 0;
+    if (trim_ws && !lm_follower) {
+        const int64_t us = llama_moe_hybrid_trim_working_set_impl();
+        LLAMA_LOG_WARN("%s: lm-prefill: working set trimmed in %.1f ms\n", __func__, (double) us/1000.0);
+    }
+
     const int64_t t_start = ggml_time_us();
 
     const int      n_layer   = (int) hparams.n_layer();
@@ -2665,7 +2679,18 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                     if (!piped && !pcarry_dev) {
                         carry_io(true, il, chunks[c].slab_row, chunks[c].n, false, -1);
                     }
-                    if (!run_piece(lmi, chunks[c].mctx->get_ubatch(), chunks[c].mctx.get(), tc)) {
+                    // the last chunk's pieces carry the router's top-k of the prompt's tail to the hybrid expert cache (llama_lm_seed_hook)
+                    ggml_backend_sched_eval_callback seed_cb = nullptr;
+                    void *                           seed_ud = nullptr;
+                    const bool seed_piece = c == n_chunks - 1 && !lm_follower && llama_lm_seed_hook != nullptr && llama_lm_seed_hook(&seed_cb, &seed_ud);
+                    if (seed_piece) {
+                        ggml_backend_sched_set_eval_callback(sched.get(), seed_cb, seed_ud);
+                    }
+                    const bool piece_ok = run_piece(lmi, chunks[c].mctx->get_ubatch(), chunks[c].mctx.get(), tc);
+                    if (seed_piece) {
+                        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+                    }
+                    if (!piece_ok) {
                         return fail("layer failed", -3);
                     }
                     if (c == ca) {

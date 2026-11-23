@@ -37,14 +37,16 @@ def read_doc(rel):
         return open(rel, encoding="utf-8", errors="replace").read()
 
 
-def build_prompt(tokens, depth, long_answer=False):
+def build_prompt(tokens, depth, long_answer=False, offset=0):
     chars = int(tokens * CHARS_PER_TOKEN)
     text = ""
     for p in SRC:
         text += read_doc(p)
-        if len(text) >= chars:
+        if len(text) >= chars + offset:
             break
-    text = text[:chars].replace("\\", "/")
+    if offset + chars > len(text):
+        raise RuntimeError(f"the source documents hold {len(text)} characters, the prompt at offset {offset} needs {offset + chars}")
+    text = text[offset:offset + chars].replace("\\", "/")
     cut = int(len(text) * depth)
     body = text[:cut] + NEEDLE + text[cut:] + (QUESTION_LONG if long_answer else QUESTION)
     return BOS + USER + body + ASSISTANT + NOTHINK
@@ -72,6 +74,9 @@ def main():
     ap.add_argument("--load-timeout", type=int, default=900)
     ap.add_argument("--request-timeout", type=int, default=3600)
     ap.add_argument("--repeat", type=int, default=1, help="send the request N times to the same server (cache_prompt off: every request prefills in full); the result is the first, all are listed")
+    ap.add_argument("--distinct", action="store_true", help="request k uses a DIFFERENT text slice of the same length (a never-seen prompt: cold Engram rows), not the same prompt again (X6 protocol of docs/plans/dsv4-exclusive-expert-tiers-plan.md)")
+    ap.add_argument("--n-predict-seq", default="", help="comma list: n_predict of request 1, 2, ... (the last value repeats), e.g. 160,5,160")
+    ap.add_argument("--perf", action="store_true", help="record Windows memory counters (standby cache, page reads, the server's page faults) once a second next to --out (typeperf)")
     a = ap.parse_args()
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -82,6 +87,14 @@ def main():
     log_path = a.out + ".log"
     logf = open(log_path, "wb")
     t0 = time.time()
+    perf = None
+    if a.perf:
+        counters = [r"\Memory\Standby Cache Normal Priority Bytes", r"\Memory\Standby Cache Reserve Bytes", r"\Memory\Modified Page List Bytes", r"\Memory\Available MBytes",
+                    r"\Memory\Page Reads/sec", r"\Process(llama-server)\Page Faults/sec", r"\Process(llama-server)\Working Set", r"\PhysicalDisk(_Total)\Disk Read Bytes/sec"]
+        try:
+            perf = subprocess.Popen(["typeperf", *counters, "-si", "1", "-o", a.out + ".perf.csv", "-y"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            print(f"typeperf not started: {e}")
     srv = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
     rc = 2
     res = {"cmd": cmd, "tokens_target": a.tokens, "depth": a.depth}
@@ -100,14 +113,17 @@ def main():
                 pass
             time.sleep(2)
         res["load_s"] = round(time.time() - t0, 1)
-        prompt = build_prompt(a.tokens, a.depth, a.long)
-        body = {"prompt": prompt, "n_predict": a.n_predict, "temperature": 0, "cache_prompt": False}
+        n_seq = [int(x) for x in a.n_predict_seq.split(",") if x.strip()] if a.n_predict_seq else []
+        step = int(a.tokens * CHARS_PER_TOKEN)
         res["requests"] = []
         for k in range(max(1, a.repeat)):
+            prompt = build_prompt(a.tokens, a.depth, a.long, offset=k * step if a.distinct else 0)
+            n_pred = (n_seq[k] if k < len(n_seq) else n_seq[-1]) if n_seq else a.n_predict
+            body = {"prompt": prompt, "n_predict": n_pred, "temperature": 0, "cache_prompt": False}
             t1 = time.time()
             st, d = http(base + "/completion", body, timeout=a.request_timeout)
             t = d.get("timings", {})
-            r = {"wall_s": round(time.time() - t1, 2), "prompt_n": t.get("prompt_n"), "prompt_ms": t.get("prompt_ms"), "prompt_per_second": t.get("prompt_per_second"),
+            r = {"t_start": round(t1, 2), "t_end": round(time.time(), 2), "wall_s": round(time.time() - t1, 2), "prompt_n": t.get("prompt_n"), "prompt_ms": t.get("prompt_ms"), "prompt_per_second": t.get("prompt_per_second"),
                  "predicted_n": t.get("predicted_n"), "predicted_per_second": t.get("predicted_per_second"), "content": d.get("content", "")}
             res["requests"].append(r)
             if k > 0:
@@ -125,6 +141,12 @@ def main():
             srv.kill()
             srv.wait()
         logf.close()
+        if perf is not None:
+            perf.terminate()
+            try:
+                perf.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                perf.kill()
     log = open(log_path, "rb").read().decode("utf-8", errors="replace")
     res["lm_pass_lines"] = [l for l in log.splitlines() if "lm-prefill: pass" in l or "bank reader" in l or "takes the ordinary path" in l][-6:]
     res["lm_ran"] = any("lm-prefill: pass" in l for l in res["lm_pass_lines"])

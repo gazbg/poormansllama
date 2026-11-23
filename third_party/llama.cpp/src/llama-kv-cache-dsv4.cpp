@@ -1446,6 +1446,12 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             model, no_alloc, offload, unified_compressed, n_seq_max, DSV4_CSA_RATIO, 2*DSV4_CSA_RATIO,
             2*model.hparams.indexer_head_size, n_rs_seq, "lid", filter_lid);
 
+#ifdef LLAMA_LAYER_STREAMING
+    // a lazily reserved buffer here is the start-up crash above: stop at construction, not at the first flash-attention launch
+    GGML_ASSERT(!kv_csa->is_lazy() && !kv_hca->is_lazy() && !kv_lid->is_lazy() &&
+                !kv_raw->get_base()->is_lazy() && !kv_raw->get_swa()->is_lazy() && "DSV4 KV caches must not be lazily committed");
+#endif
+
     // DSV4 attention reads compressed-K / compressor-state rows that the current
     // graph does not necessarily overwrite; uninitialized buffer contents would
     // otherwise leak in (instance-specific garbage) and corrupt recall. Zero all

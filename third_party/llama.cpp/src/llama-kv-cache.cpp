@@ -298,7 +298,9 @@ llama_kv_cache::llama_kv_cache(
         // opt-in (runner flag --kv-lazy sets LLAMA_KV_LAZY): reserve the CUDA KV buffer, let the runner commit the rows the run uses
         bool kv_lazy = false;
         // G31: the commit works on whole cell rows of one stream: not with several streams or the transposed V layout
-        if (!no_alloc && getenv("LLAMA_KV_LAZY") != nullptr && !llama_kv_lazy_suppress && n_stream == 1 && !v_trans) {
+        // the variable is a switch: LLAMA_KV_LAZY=0 means off (it used to mean "set")
+        const char * kv_lazy_env = getenv("LLAMA_KV_LAZY");
+        if (!no_alloc && kv_lazy_env != nullptr && atoi(kv_lazy_env) != 0 && !llama_kv_lazy_suppress && n_stream == 1 && !v_trans) {
             for (int i_dev = 0; i_dev < ggml_backend_cuda_get_device_count(); ++i_dev) {
                 kv_lazy = kv_lazy || buft == ggml_backend_cuda_buffer_type(i_dev);
             }
@@ -1472,7 +1474,10 @@ bool llama_kv_cache::lazy_commit_rows(uint32_t rows, llama_context * lctx) {
         return true;
     }
     // G31r: only the server (llama_hybrid_prepare_env) commits on demand; the runner commits its prompt's rows itself
-    static const bool on_demand = getenv("LLAMA_KV_LAZY_ONDEMAND") != nullptr;
+    static const bool on_demand = [] {
+        const char * e = getenv("LLAMA_KV_LAZY_ONDEMAND");
+        return e != nullptr && atoi(e) != 0;
+    }();
     if (!on_demand) {
         return true;
     }

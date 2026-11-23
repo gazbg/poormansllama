@@ -8,6 +8,7 @@
 extern void (*llama_kv_lazy_pressure_cb)(llama_context * lctx, int64_t commit_bytes);   // llama-kv-cache.cpp
 extern void (*llama_hybrid_decode_hook)(llama_context * ctx, int32_t n_tokens);          // llama-context.cpp
 extern bool (*llama_lm_vram_hook)(llama_context * ctx, int64_t need_bytes, int begin);   // llama-lm-prefill.cpp
+extern bool (*llama_lm_seed_hook)(ggml_backend_sched_eval_callback * cb, void ** ud);   // llama-lm-prefill.cpp
 extern bool llama_lm_prefill_pending;                                                    // llama-lm-prefill.cpp
 #endif
 
@@ -316,6 +317,18 @@ static bool hybrid_probe_cb(ggml_tensor * t, bool ask, void * ud) {
     return true;
 }
 
+// the layer-major pass reads the router's top-k of the pieces of its last chunk through the same callback (llama_lm_seed_hook): a prompt that the pass took whole is never seen by an ordinary decode
+static bool hybrid_lm_seed(ggml_backend_sched_eval_callback * cb, void ** ud) {
+    // opt-in until measured (LLAMA_HYBRID_PASS_SEED=1): the capture makes the pass's last-chunk pieces run node by node (one sync per layer)
+    static const bool pass_seed = getenv("LLAMA_HYBRID_PASS_SEED") != nullptr && atoi(getenv("LLAMA_HYBRID_PASS_SEED")) != 0;
+    if (!pass_seed || !g_seed.on) {
+        return false;
+    }
+    *cb = hybrid_probe_cb;
+    *ud = &g_seed;
+    return true;
+}
+
 static void hybrid_decode_hook(llama_context * ctx, int32_t n_tokens) {
     if (ctx != g_hybrid_ctx) {
         return;
@@ -323,6 +336,7 @@ static void hybrid_decode_hook(llama_context * ctx, int32_t n_tokens) {
     // a capture from the previous (prompt-like) decode folds into the statistics before the window closes and the cache is refilled, and before the first generated token
     if (g_seed.on && g_seed.valid) {
         if (n_tokens <= 16 && g_seed.filled > 0) {
+            LLAMA_LOG_WARN("hybrid-moe: seed: the routing of the prompt's last %d tokens (%d of %d layers) enters the expert popularity\n", g_seed.filled, g_seed.n_layers_seen, g_seed.n_layer);
             llama_moe_hybrid_seed_impl(g_seed.ids.data(), g_seed.filled, nullptr, nullptr);
         }
         g_seed.valid = false;
@@ -469,6 +483,7 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
     llama_moe_hybrid_set_keep_stats(true);
     llama_kv_lazy_pressure_cb = hybrid_kv_pressure;
     llama_lm_vram_hook        = hybrid_lm_vram;
+    llama_lm_seed_hook        = hybrid_lm_seed;
 #ifdef _WIN32
     if (const char * c = getenv("LLAMA_HYBRID_CRASH_TRACE"); c != nullptr && atoi(c) > 0) {
         static std::atomic<bool> installed{false};
@@ -541,6 +556,7 @@ void llama_hybrid_shutdown(void) {
     g_watch_started = false;
     llama_kv_lazy_pressure_cb = nullptr;
     llama_lm_vram_hook = nullptr;
+    llama_lm_seed_hook = nullptr;
     g_hybrid_ctx = nullptr;
 #endif
 }
