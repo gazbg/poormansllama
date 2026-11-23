@@ -1534,9 +1534,11 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     const auto & P = S.p;
     const auto & hparams = model.hparams;
 
-    // LLAMA_LM_TRIM_WS=1 (T-HX-8): after a decode the working set holds ~49 GB of expert pages and almost nothing is free, so the pass's small page-ins crawl behind the working-set trimmer
-    // (measured: a second 10k prompt prefills in 156 s instead of 50 s). Trimming at the start of the pass puts those pages on the standby list.
-    static const bool trim_ws = getenv("LLAMA_LM_TRIM_WS") != nullptr && atoi(getenv("LLAMA_LM_TRIM_WS")) != 0;
+    // T-HX-8: after a decode the working set holds ~49 GB of expert pages and almost nothing is free, so the pass's small page-ins crawl behind the working-set trimmer
+    // (measured: a second 10k prompt prefills in 156 s instead of 50 s; trimming at the start of the pass: 52-54 s, decode unchanged, 2-4.5 s per trim).
+    // Default ON for V4.1 (measured with and without the hybrid expert cache: the plain server's second prefill 154.6 s -> 63.4 s), otherwise off; LLAMA_LM_TRIM_WS=0/1 decides.
+    const char * trim_env = getenv("LLAMA_LM_TRIM_WS");
+    const bool   trim_ws  = trim_env != nullptr ? atoi(trim_env) != 0 : model.arch == LLM_ARCH_DEEPSEEK41;
     if (trim_ws && !lm_follower) {
         const int64_t us = llama_moe_hybrid_trim_working_set_impl();
         LLAMA_LOG_WARN("%s: lm-prefill: working set trimmed in %.1f ms\n", __func__, (double) us/1000.0);

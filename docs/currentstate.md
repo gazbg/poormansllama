@@ -25,6 +25,19 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-11-23 (DeepSeek V4.1 `--hybrid-moe` server: crash fixed and hardened, the pass-after-decode slowdown root-caused and cured, exclusive tiers reviewed and deferred)
+
+**Asked.** Owner (2026-11-22): ignore the fit target for DeepSeek; fix the hybrid MoE crash; plan and test making the VRAM and system-RAM expert tiers exclusive (demote to RAM instead of freeing). This entry is the state after the agent's autonomous round; plan `docs/plans/dsv4-exclusive-expert-tiers-plan.md` (sections 10-11), commits 4e6e1856 .. cf110fab and the one after it (local, nothing pushed). Acceptance below is the agent's own, not the owner's.
+
+**Done and validated (mutex runs on this machine, bin-srv38 .. bin-srv42):**
+- **The start-up crash** was `--hybrid-moe` setting `LLAMA_KV_LAZY=1` while V4.1's DSV4 caches never commit lazy rows (fix: the DSV4 constructor suppresses laziness). Since 2026-11-23 `LLAMA_KV_LAZY` / `_ONDEMAND` honour `=0` (they were presence tests: every earlier "lazy off" arm was lazy ON) and the DSV4 constructor asserts that none of its caches is lazy. Starts and answers: `--hybrid-moe` default and with `LLAMA_KV_LAZY=0`, 1k / 4k / 10k / 24k; ROUTE_CHECK through the server 3,840 / 3,840 EQ; `test-moe-hybrid-dup-ids` 80 / 0 failures; host suite 78/78; Qwen3.6-35B-A3B `--hybrid-moe` starts and answers (775.6 tok/s prefill, 134.5 tok/s decode).
+- **Pass-after-decode slowdown** (second 10k prefill 156.0 / 155.5 / 163.2 s against 49.8 s): not the prompt, not the Engram rows (distinct prompts, 5-token control); cause is the process working set (~49 GB of mapped expert pages, 0.3-2 GB free after the decode) throttling the pass's small page-ins. `LLAMA_LM_TRIM_WS` (trim the working set at the start of the pass, 1-4.5 s) is ON by default for every V4.1 pass: 51.8 / 53.8 / 54.2 s for three distinct 10k requests on the hybrid server (decode 3.06-3.59 tok/s), plain server 154.6 s -> 53.7 s; `=0` reproduces 155.5 s. Memory-priority route rejected (decode -20..-25%).
+- **Seeding the cache from the pass's routing** (`LLAMA_HYBRID_PASS_SEED=1`, opt-in): T0 hit 0.44 -> 0.535, token time -5%, but the regrow re-reads 1,348 cold experts (22.9 s against 1.6 s): net loss below ~1,000 decoded tokens, default off.
+- **Measured numbers the tier design uses:** swap D2H + H2D 1.21-1.33 ms pinned (the two directions do not overlap), 1.72-1.78 ms pageable; pinned copies 14.3 GB/s against pageable 9.9 GB/s; the pin ceiling 44 GiB (machine quiet; with the owner's applications open not measured); `-ub 512` with a 512 pass chunk gives 37 expert slots at start instead of 35.
+- **Exclusive tiers: not built.** An independent review found the simulation's 0.70-0.74x reads holds against an inclusive tier of the same size, not against the elastic OS page cache (break-even ~65-75 slots per layer = 22-26 GiB pinned; 1.30x MORE reads at 15 GiB) and almost vanishes at 50-56 decoded tokens. Entry bar and requirements: plan 11.1.
+
+**Known gaps / risks.** The trim costs 2-4.5 s per pass (idle-time trim not built); the plain server's trimmed second prefill varied 53.7 s to 63.4 s between two runs; the pin ceiling under the owner's real application load, E5 (token anatomy with demotions) and E9 (just-in-time upload of missed experts) are unmeasured; the crowded-PP bar stays withdrawn for DeepSeek (D-DV-34).
+
 ## 2026-11-22 (DeepSeek V4.1 pass, rounds 2-26: 24k needle 121 -> 54.2 s, 50k 86.6 s at chunk 4096, crowded VRAM bar met, crowded PP 0.84x at 24k; three independent reviews)
 
 **Asked.** Owner goal "do the next steps in the suggested order and any other improvements ... until no suggestions are found; have a subagent analyse the implementations, whether they bring value, and the requirements for the ones that do not" (autonomous grant in effect).

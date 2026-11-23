@@ -124,7 +124,7 @@ Each task: dependencies, goal, scope, non-goals, failure contract, steps, accept
 - **Depends.** T-HX-3. **Goal.** A disk-only miss no longer stalls the token while one blocking `acquire` reads: reads are issued as soon as the router's ids are known (the router runs before the experts), several in flight, the CPU computes the experts that are already resident while the rest arrive; a read destined for a free T1 slot only. **Acceptance.** Host-request wait time per token falls by a recorded fraction against T-HX-3 on the same prompts; no change in routing identity.
 
 ### T-HX-6 Prefill / decode interplay
-- **Depends.** T-HX-4. **Goal.** The pass's shrink and regrow of the VRAM cache go through T1 (resize cost 13-15 s -> ~1-2 s measured); the pass's pinned ring is shared with T1 (the freed ring buffers become T1 slots between prompts) per E4; optional seeding from the prompt histogram per E7. **Acceptance.** Per-request overhead around a pass measured before / after; the prefill numbers of the V4.1 plan do not regress (24k needle <= 55 s, 50k one batch <= 95 s); TG on the first 64 tokens after a pass.
+- **Depends.** T-HX-4. **Goal.** The pass's shrink and regrow of the VRAM cache go through T1 (the per-request cost is a shrink of 0.17-0.33 s plus a regrow of 1.0-1.4 s, measured; the 13-15 s figure is the one-time start-up sizing from a cold page cache, section 11.1); the pass's pinned ring is shared with T1 (the freed ring buffers become T1 slots between prompts) per E4; optional seeding from the prompt histogram per E7. **Acceptance.** Per-request overhead around a pass measured before / after; the prefill numbers of the V4.1 plan do not regress (24k needle <= 55 s, 50k one batch <= 95 s); TG on the first 64 tokens after a pass.
 
 ## 8. Acceptance contract (written before the first run of any criterion; a change is a dated decision made before the rerun)
 
@@ -151,7 +151,7 @@ Each task: dependencies, goal, scope, non-goals, failure contract, steps, accept
 - **D-HX-3 (2026-11-22, autonomous).** Build in two steps: T-HX-3 (explicit pinned inclusive tier) before T-HX-4 (exclusivity), so that the value of the slab and the value of exclusivity are measured separately. Reversible: yes.
 - **D-HX-4 (2026-11-22, autonomous).** The hybrid server crash (T-HX-1) is fixed first and independent of the tier design; experiments that need no server use `route-trace`.
 
-Results: none yet (the sanitizer run of T-HX-1 is queued; see the plan's state entry when it lands).
+Results: T-HX-1 is accepted (acceptance a-e met, section 11.7); T-HX-2 experiments are below; sections 11.1-11.8 hold the independent review, the pass-after-decode root cause and cure, the seeding result and the decisions of 2026-11-23.
 
 ### T-HX-1 triage log
 - 2026-11-22 `compute-sanitizer --tool memcheck` (v12.3) cannot run on this GPU: "Failed to initialize WDDM debugger interface. Please run EnableDebuggerInterface.bat as an administrator" / "Device not supported". Enabling it changes system settings (outside the autonomous grant, AGENTS.md never-autonomous list), so it is NOT used; the only information it printed is the same API error (`cudaErrorIllegalAddress` surfacing at `cudaFuncSetAttribute`). Next tool: `CUDA_LAUNCH_BLOCKING=1` (the error is then raised at the faulting launch), `GGML_CUDA_DISABLE_GRAPHS=1`, and bisecting the engine environment `--hybrid-moe` sets.
@@ -160,8 +160,8 @@ Results: none yet (the sanitizer run of T-HX-1 is queued; see the plan's state e
 ### T-HX-1 validation and the first baselines (2026-11-22, `bin-srv38`; the agent's runs, NOT owner approval)
 - **Starts and answers (acceptance a, b).** `llama-server --hybrid-moe` (+ `--lm-prefill`, `--ctx-checkpoints 0`) on V4.1 started five times in a row and answered the needle at 1k (`--hybrid-moe-slots 8`, two requests), 1k, 4k, 24k (default sizing, `-fitt 1024`: 35-38 slots per layer, cache sizing 14-17 s at start) and 10k; prefill 47.2 / 48.2 / 62.7 s for 1k / 4k / 24k (the plain server: 46.9 / 47.9 s at 1k / 4k); poller VRAM peak 22.1-22.2 GB with the hybrid cache (15.4-16.4 GB without it): the full GPU is used, as instructed.
 - **Decode speed, 10,441-token prompt (the pass), 160 generated tokens, two requests per server, mains, GPU free** (`server_needle.py --long --repeat 2`): plain server (stock decode after the pass) **2.15 tok/s, then 2.76 tok/s**; hybrid server (35 slots, page cache as the host tier) **2.78, then 3.77 tok/s** = **1.29x / 1.37x** the plain decode. These are the HYB-PC and STOCK arms of the acceptance contract at this shape (they are 2-3x below the route-trace short-prompt numbers, 6.3 and 4.5 tok/s: a 10k context and a RAM that decode has just filled with mapped pages).
-- **New finding (a requirement for the tier design).** The SECOND request of the same server prefilled in **149.2 s (plain) / 163.2 s (hybrid)** against 49.4 / 49.3 s for the first: the pass ran, but its compute sum was 121.1 s against 18.9 s (load wait unchanged, 27.6 s). Earlier repeat runs with 5-token answers did not show it (second pass 46 s). The 160-token decode reads tens of GB of expert slices through the mapping, which fills the page cache and evicts the Engram table's pages that the next pass's gathers need (the Engram gather faults synchronously when its prefetch was evicted). Consequence: **decode must not go through the OS page cache** - a pinned RAM tier filled by unbuffered reads (T-HX-3) removes that coupling by construction, and the same holds for any multi-turn use of the pass. Add to the acceptance contract: X6 = the second request's prefill after a 160-token decode is within 10% of the first (49 s at 10k), measured on every arm.
-- **Not run for T-HX-1:** ROUTE_CHECK through the server (the T-DV-10 identity run of 5,760 layer-steps was done through `route-trace` on the same engine; the fix touches only the V4.1 KV caches, which carry no routing), Qwen hybrid smoke (the changed constructor is the V4.1 one; `test-moe-hybrid-dup-ids` is rerun next).
+- **New finding (a requirement for the tier design).** The SECOND request of the same server prefilled in **149.2 s (plain) / 163.2 s (hybrid)** against 49.4 / 49.3 s for the first: the pass ran, but its compute sum was 121.1 s against 18.9 s (load wait unchanged, 27.6 s). Earlier repeat runs with 5-token answers did not show it (second pass 46 s). **Superseded 2026-11-23 (section 11.3): the Engram-eviction explanation and the "decode must not go through the page cache" consequence were wrong.** With a different never-seen prompt in every request (cold Engram rows each time) the slowdown is the same (156.0 s against 49.8 s) and a 5-token decode in between does not cause it (49.8 s); the counters show the cause is the server process's working set (~49 GB of mapped expert pages after the decode, 0.3-2 GB free), which throttles the pass's page-ins behind the working-set trimmer. Trimming the working set at the start of the pass cures it (section 11.3, 11.6). The requirement that stands: X6 = the second request's prefill after a 160-token decode is within 10% of the first (49 s at 10k), measured on every arm, with distinct prompts and a 5-token control.
+- **Not run at the time of this entry, run since (section 11.7):** ROUTE_CHECK through the server (3,840 / 3,840 EQ), `test-moe-hybrid-dup-ids` (80 checks, 0 failures), the host suite (78/78), the Qwen hybrid smoke (starts, answers).
 
 
 ### T-HX-2 experiment results (2026-11-22; the agent's runs, NOT owner approval; tools `tools/hybrid-tier/`, raw files `build/dsv4-probe/tier/`)
@@ -197,3 +197,108 @@ Exclusivity is worth about 47 slots per layer of RAM (exclusive R=90 reads about
 
 ### T-HX-1 acceptance (c) through the server (2026-11-22, `bin-srv38`)
 `LLAMA_MOE_HYBRID_ROUTE_CHECK=1`, `llama-server --hybrid-moe -fitt 1024 --lm-prefill`, 1,055-token prompt through the pass, 96 generated tokens (1.93 tok/s with the check on): **ids EQ 3,840, NE 0 and weights EQ 3,840, NE 0** (96 tokens x 40 layers: the hook's routing against the stock router on the same input), the answer text coherent ("# Summary of the Generic Prefill Layer Residency Backlog ..."). T-HX-1 (a) starts and answers, (b) with the pass at 4k and 24k, (c) routing identity through the server, (d) host tests and `test-moe-hybrid-dup-ids`: all met. (e) The Qwen hybrid smoke was not run (the changed constructor is the V4.1 one); (d)'s dup-ids test passes. Acceptance of T-HX-1: the agent's autonomous acceptance, certifying only the above on this machine.
+
+## 11. Independent review, revised order and the new tasks (2026-11-23; the agent's decisions under the owner's autonomous grant, NOT owner approval)
+
+### 11.1 Review verdicts (an independent host-only reviewer read the code, the logs and the simulator; report kept outside the repository)
+
+| idea | verdict | what would make it bring value |
+|---|---|---|
+| The crash fix (`llama_kv_lazy_suppress` in the DSV4 constructor) | Correct and complete for all four sub-caches (raw iswa base + SWA, CSA, HCA, indexer). V4.1's whole KV is ~0.9 GB at `-c 262144` and ~3.2 GB at `-c 1048576`, so the missing laziness cannot make a start fail. | Hardening done (11.2): the switch honours `=0`, an assertion stops a lazy DSV4 cache at construction. |
+| Exclusive tiers (demotion) | **Do not build now.** The simulation's 0.70-0.74x holds against an INCLUSIVE tier of the same size, but the real baseline is the OS page cache, which is elastic (all free RAM, not pinned). Against it a pinned exclusive tier breaks even only at ~65-75 slots per layer (22-26 GiB pinned) and wins (0.77x reads) at ~90 slots (31 GiB pinned); at 15 GiB it reads 1.30x MORE. At the owner's decode shape (50-56 tokens) the exclusive/inclusive gap is 0.89x warm / 0.98x cold; it needs >= 250 tokens to approach 0.7x. | A pinned tier of >= ~75 slots per layer is possible with the owner's applications open (E4b), typical decodes >= 250 tokens, and the D2H demotion traffic does not widen the token (E5). |
+| Lower swap budget B | Do not build (an env var already: `LLAMA_MOE_HYBRID_B`). | Test B = 8 with zero code; adopt only above the 3-7% session noise. |
+| Pinned inclusive tier | Later, on the existing `llama_expert_pool` (alignment, staging and LRU already solved), not a new slab: reads cannot land in a slab slot in place (4 KiB aligned, widened reads, slices not 4 KiB multiples). Elastic size, `cudaHostRegister` of 256 MiB chunks. | Only if the cheap levers below leave a large disk share. |
+| Pollution fix, seeding from the pass | **Build now** (largest value at the owner's shape). | Measured below. |
+| Layer-ahead disk prefetch (G15 predictor) | Separate plan: a miss costs 3-8 ms per expert through the mapping fault path against ~2.6 ms through the unbuffered reader. | Hit rate of the predictor on V4.1 (unmeasured). |
+
+Corrections to this plan that the review forced: (1) the "13-15 s resize" of T-HX-6 is the one-time start-up sizing from a cold page cache; the per-request shrink costs 0.17-0.33 s and the regrow 1.0-1.4 s (3.6 s once after a decode polluted the cache): a tier cannot save "13 s per request"; (2) today's server holds 35-38 expert slots per layer at `-fitt 1024` (the GPU is already full), not 47: "the full GPU" gives nothing new, only a smaller decode `-ub` could free ~1-1.5 GB (+3-5 slots, to be measured); (3) the pin ceiling (44 GiB) was measured on a quiet machine, with the owner's applications open it is ~23 GiB, shared with the ring (7.3 GiB) and the host slab; (4) the X4 bar "same RAM budget" cannot be enforced for the page-cache arm (the OS decides): report the RAM actually used (`Standby` bytes) per arm and compare disk bytes, not tokens per second alone; its disk bar is set by the horizon (<= 0.90x at 56 tokens warm) or the decode lengthened to >= 256 tokens; the 1.10x speed bar needs a pre-registered pooled rule (>= 5 counterbalanced pairs, median and p95); (5) X6 (the second prefill within 10% of the first) needs the protocol of round 57 below.
+
+### 11.2 T-HX-7 (T-HX-1 closeout): the lazy-KV switch, an assertion, a label
+
+- `LLAMA_KV_LAZY` and `LLAMA_KV_LAZY_ONDEMAND` were tested for presence only (`getenv(...) != nullptr`), so `=0` meant ON; every "lazy off" arm of the project's queue scripts (r33, r37, r45, r48) was a lazy-ON arm, which is how this bug hid for 50 rounds. Both now require `atoi(value) != 0`; every producer in the tree sets `"1"` (`llama_hybrid_prepare_env`, the runner). `llama_kv_cache_dsv4` asserts after construction that none of its caches is lazy. The make-room warning no longer says "(a KV commit)" when the pass or the prefill window asked.
+- **Validated (bin-srv39, mutex runs, 1,000-token needle through `--lm-prefill`):** `LLAMA_KV_LAZY=0 LLAMA_KV_LAZY_ONDEMAND=0 --hybrid-moe` starts and answers (needle OK, no CUDA error); the default `--hybrid-moe` (lazy requested, V4.1 caches suppressed) starts and answers. `bin-srv40`/`41` carry the assertion and ran the default start in every round-57/58 arm (the assertion did not fire).
+
+### 11.3 T-HX-8 the pass-after-decode slowdown (found 2026-11-22, root-caused 2026-11-23)
+
+Protocol (X6): one server, `--hybrid-moe -fitt 1024 --lm-prefill`, every request a DIFFERENT never-seen 10k-token slice of repo text (cold Engram rows for each), greedy; Windows counters once a second (`tools/dsv4-probe/server_needle.py --distinct --perf --repeat N --n-predict-seq ...`).
+
+| arm (bin-srv40) | request 1 prefill | decode between | request 2 prefill | request 2 decode |
+|---|---|---|---|---|
+| pol-a baseline | 49.8 s | 160 tokens | **156.0 s** (pass compute 127 s against 19 s) | 3.14 tok/s |
+| pol-b control | 49.8 s | **5 tokens** | 49.8 s | 3.13 tok/s |
+| pol-c `LLAMA_MOE_HYBRID_MEMPRIO=1` | 49.8 s | 160 tokens | **49.5 s** | 2.56 tok/s |
+
+- The cause is the decode, not the new prompt (control) and not the Engram rows (distinct prompts in every arm). The counters show it: after a 160-token decode the server's working set is ~49 GB (the expert pages the host leg faulted in through the mapping) and available memory is 0.3-2 GB, so the pass's small random page-ins (the Engram gather) are throttled to ~3,000 reads per second (0.2 GB/s) behind the working-set trimmer. With the control the same pass finds 17-23 GB standby and runs at full speed.
+- Lowering the memory priority of the threads that touch expert pages (the lean team, the engine thread, the copy thread) removes the slowdown (49.5 s) but request 2 then decoded at 2.56 tok/s (-18% against 3.14; one run, outside the 3-7% session noise): the low-priority expert pages are the first the memory manager repurposes, so the next decode finds fewer of them cached. Round 58 tests two alternatives (trimming the working set at the start of the pass; medium priority).
+
+**Round 58 (bin-srv41, three requests per arm, every request a different never-seen 10k-token slice, 160 tokens decoded after each; counters in `build/dsv4-probe/srv/pol-*.perf.csv`):**
+
+| arm | prefill of requests 1 / 2 / 3 | decode tok/s of requests 1 / 2 / 3 |
+|---|---|---|
+| (r57) baseline, 160-token decode between | 49.8 / **156.0** / n.a. | 2.88 / 3.14 / n.a. |
+| pol-d `LLAMA_LM_TRIM_WS=1` | 51.8 / 53.8 / 54.1 s | 2.88 / **3.35 / 3.49** |
+| pol-e `LLAMA_MOE_HYBRID_MEMPRIO=1` (replicate of r57's pol-c) | 49.9 / 49.4 / 49.4 s | 2.91 / **2.60 / 2.57** |
+| pol-f `LLAMA_MOE_HYBRID_MEMPRIO=3` | 50.0 / 49.4 / 49.4 s | 2.95 / **2.60 / 2.52** |
+
+- **Trimming the working set at the start of every pass (`SetProcessWorkingSetSize(-1, -1)`, 2.1 s the first time, 4.2-4.5 s afterwards) removes the slowdown with no decode penalty** (the pass line itself is 49.2 s in all three requests; the request wall adds the trim). The standby list holds 43-44 GB right after the trim and the working set 6-9 GB, so the pass's small page-ins find free memory; the decode takes its pages back with soft faults.
+- **Any memory priority loses**: the prefill is fast but the next decodes run 20-25% slower (2.52-2.60 against 3.35-3.49), replicated twice at priority 1 and once at priority 3. The low-priority expert pages are repurposed first, so each decode re-reads them. Rejected; the knob stays in the tree as an opt-in diagnostic (`LLAMA_MOE_HYBRID_MEMPRIO`), default off.
+- Decision D-HX-9 (autonomous, reversible): `LLAMA_LM_TRIM_WS` is ON by default for V4.1 when the hybrid expert cache exists (`model.arch == DEEPSEEK41 && llama_lm_vram_hook != nullptr`), off otherwise; the environment value (`0` / `1`) decides when set. Not measured on Qwen or Flint: their default is unchanged (X5). Residual cost: 2-4.5 s per pass (9% of a 10k pass); an idle-time trim (when the slot ends its decode) would move it off the request path, not built.
+- Honest limits: one server session per arm, 3 requests per arm, text slices of one corpus; the baseline slowdown was seen in two independent sessions (163 s on a repeated prompt in `v-hyb-10k-long`, 156 s on a distinct one). The mechanism (working-set pressure, not Engram eviction) is read from the counters, not proven by a second control.
+
+### 11.4 T-HX-9 seeding the VRAM expert cache from the pass's routing (round 59, bin-srv41; A B B A, one 10,441-token prompt, 96 tokens, per-token log `LLAMA_MOE_HYBRID_LOG`)
+
+Mechanism: the layer-major pass installs the existing G31s probe callback on the pieces of its LAST chunk (one node-by-node piece per layer, 40 syncs), reads the router's top-k of the prompt's last 16 tokens and folds them into the engine's popularity (`seed()`) before the first decode and the regrow (`LLAMA_HYBRID_PASS_SEED=1`, opt-in; `--ctx-checkpoints 0` leaves the ordinary-path capture nothing to see).
+
+| | T0 hit tokens 0-8 / 8-24 / 24-48 / 48-96 | whole run | logged decode time, 86 tokens | regrow after the pass | server `predicted_per_second` |
+|---|---|---|---|---|---|
+| seed off (2 arms) | 0.09 / 0.31 / 0.46 / 0.57-0.59 | 0.44-0.45 | 34.2-35.4 s | **1.6 s** (480 slots kept, 920 uploaded) | 2.39 / 2.54 |
+| seed on (2 arms, identical) | **0.35 / 0.47 / 0.53 / 0.61** | 0.535 | 33.1-33.5 s | **22.9 s** (52 kept, 1,348 uploaded from the host) | 1.65 / 1.63 |
+
+- The mechanism works and is deterministic (both ON arms equal to the digit): +9 points of T0 hit, -5% logged token time.
+- **It loses overall for decodes below ~1,000 tokens**: the seeded ranking disagrees with what the 12-slot floor cache kept, so the regrow re-uploads 1,348 experts from the model mapping through the page-fault path (0.5 GB/s) instead of 920 (page-cache warm): +21 s against a gain of ~22 ms per token. Decision D-HX-10 (autonomous, reversible): stays opt-in, default OFF.
+- **Requirements for it to bring value**: (R1) the regrow's uploads must come from a source at >= 3 GB/s (the unbuffered reader, or the pass's bank ring copied while the bank is resident) so the cost falls to ~4 s; (R2) even then the gain is ~0.5-2 s per request at the owner's shape, so it only matters for decodes of several hundred tokens; (R3) the reviewer's simulated gain (reads -33% in the first 50 tokens) was not reproduced as a time gain: T0 hit +9 points moved the token time by 5%.
+
+### 11.5 Round 60 measurements (bin-srv41, mutex runs; the agent's, NOT owner approval)
+
+- **E1b pageable vs pinned copies (`swap_bench.py --pageable`, 8.6 MB experts):** H2D 0.863 ms and D2H 0.873 ms per expert (9.9 GB/s) against 0.600 / 0.605 ms (14.3 GB/s) from pinned memory; a swap costs 1.72-1.78 ms (pinned 1.21-1.33). Today's promotions copy from pageable mapped memory, so a pinned source would make every promotion 1.44x faster (about 0.26 ms per expert; at B = 16 about 4 ms per token of copy-thread time that overlaps the host leg: expected small, unmeasured in the token).
+- **E4b pin ceiling (`pin_probe.py`, floor 6 GiB available):** failed at **44.0 GiB** again (error 2, 9.5 GiB available at the failure, 53.8 GiB available after the free, load 12%): the machine was as quiet as in the first probe, so the "with the owner's applications open" ceiling of ~23 GiB the review estimated was NOT measured; it remains an estimate to re-check with the applications open. H2D / D2H from the pinned blocks 14.3 / 14.2 GB/s.
+- **X5 non-regression, Qwen3.6-35B-A3B `--hybrid-moe -fitt 1024` (`qwen-hyb`):** starts and answers (1,125-token prompt 775.6 tok/s, 48 generated tokens at 134.5 tok/s, coherent text). T-HX-1 acceptance (e) met.
+- **`-ub 512` with `--lm-prefill`:** refused loudly at start-up (`the raw window cache has 768 cells, the pass needs 2176 (the window 128 + a chunk of 2048 tokens)`): the decode ubatch is coupled to the pass chunk; round 61 repeats it with `--lm-prefill-ubatch 512`.
+
+### 11.6 Round 61 validation (bin-srv42 = the build with `LLAMA_LM_TRIM_WS` default ON for V4.1 + hybrid cache) and the host suite
+
+| arm | request prefill | decode tok/s |
+|---|---|---|
+| pol-g, default flags, 3 distinct 10k requests | 51.8 / 53.8 / 54.2 s (trim logged 2.0 / 4.2 / 4.6 s) | 3.06 / 3.06 / 3.59 |
+| pol-h, `LLAMA_LM_TRIM_WS=0` (control: the default is the cause) | 49.8 / **155.5 s** | 2.93 / 2.92 |
+| ub512, `-ub 512 --lm-prefill-ubatch 512` (one 10k request) | pass 49.4 s (21 chunks; 49.3 s at chunk 2048) | n.a. (8 tokens) |
+
+- The explicit off switch restores the slowdown (third independent observation of it: 156.0 s, 163.2 s, 155.5 s), so the trim is the cause of the cure and the default works without any flag.
+- `-ub 512` (decode ubatch and pass chunk 512) starts the expert cache at **37 slots per layer instead of 35** (free VRAM 8,927 MiB against 8,489 MiB at the sizing point): +2 slots, +5.7%, for the same 10k pass time (the pass is bank-read-bound at 10k). It would not be free at long prompts: the earlier measurements put chunk 512 at 14-22% below chunk 2048 once the pass is compute-bound. Not adopted; requirement to bring value: the pass at 24k-100k with chunk 512 within ~5% of chunk 2048 (unmeasured), and a TG gain from +2 slots worth that (expected ~1-2% from the slot-to-hit curve of the simulation: V = 35 -> 40 reads -5%).
+- **The slowdown and the cure are not specific to the hybrid cache (rounds 62, 63; the PLAIN server = `--lm-prefill` without `--hybrid-moe`, stock decode over the mapping, two distinct 10k requests, 160 tokens each):** `LLAMA_LM_TRIM_WS=0` 49.9 / **154.6 s** (decode 2.41 / 2.63 tok/s); `LLAMA_LM_TRIM_WS=1` 51.0 / **63.4 s** (2.17 / 2.73; pass 2 58.7 s with 29.4 s of compute against 17.2 s for the hybrid server: the plain path is not fully cured in that run); bin-srv43 with NO environment variable (the default widened to every V4.1 pass, decision D-HX-12) 50.8 / **53.7 s** (2.53 / 2.69). The 63.4 s against 53.7 s is a 10 s spread between two plain runs of the same remedy (one run each); read the plain cure as "154.6 s -> 54-63 s".
+- **Host suite** (`build/llama-cuda`, built with the changed sources: `llama`, the test targets, `make-unsupported-fixture`, `llama-layer-streaming`; the full tree build trips on an unrelated UI-asset download): the ctest list of `tools/run-tests.ps1 -Suite host` run directly (its doc-size guard halts first): **78/78 passed**. `test-moe-hybrid-dup-ids` on the GPU under the mutex: **80 checks, 0 failures**.
+
+### 11.7 Acceptance record (the agent's autonomous acceptance under the owner's grant, NOT owner approval; scope: what the contract below defines)
+
+Contract written before the rounds (2026-11-23): T-HX-7 closeout (the switch honours `=0`, the assertion does not fire on any V4.1 start, T-HX-1 acceptance a-e complete); T-HX-8 (a remedy brings the second 10k prefill within 10% of the first at no decode loss; the control with the switch off reproduces the slowdown); T-HX-9 (seeding measured against its own off control with the regrow cost included). Claims allowed: measured ratios on this machine for the listed arms only; no quality claim.
+
+| criterion | result |
+|---|---|
+| T-HX-1 (a) three starts answer a 1k needle | met: r56 (two arms) and every arm of rounds 57-61 started and answered |
+| (b) `--lm-prefill` at 4k / 24k | met in rounds 24-27 on bin-srv38 (starts, answers, needle OK) |
+| (c) ROUTE_CHECK through the server | met: ids EQ 3,840 / NE 0 and weights EQ 3,840 / NE 0 (bin-srv38) |
+| (d) dup-ids test and host tests | met: 80 checks 0 failures; host suite 78/78 |
+| (e) Qwen hybrid still starts and answers | met: 1,125-token prompt 775.6 tok/s, 48 tokens at 134.5 tok/s, coherent |
+| `LLAMA_KV_LAZY=0` honoured, assertion silent | met (r56; every later arm) |
+| T-HX-8: second prefill within 10% of the first, no decode loss | **met by `LLAMA_LM_TRIM_WS`** (53.8 and 54.2 s against 51.8 s: +4.0% and +4.6%; decode 3.06-3.59 tok/s against the 2.88-3.14 baseline); **not met by the memory-priority route** (decode -20..-25%, rejected); control with the switch off reproduces 155.5 s |
+| T-HX-9: seeding brings value | **not met** as built (net loss below ~1,000 decoded tokens, 11.4); requirements recorded |
+
+Open at the end of this round (not accepted, not claimed): exclusive tiers (T-HX-3/4/5/6: not built, review verdict "do not build now", requirements in 11.1); the pin ceiling with the owner's applications open (not measured: the machine was quiet); E5 (token anatomy with demotions) and E9 (just-in-time upload of missed experts instead of the CPU leg) have no measurement; the crowded-bar (X: PP >= 0.90x at long prompts) stays withdrawn for DeepSeek (D-DV-34); the idle-time trim (moves the 2-4.5 s off the request path) is not built.
+
+### 11.8 Decisions of this round
+
+- **D-HX-8 (autonomous, reversible).** Adopt the reviewer's order: (1) lazy switch / assertion / label, (2) measurements that need no new engine code, (3) pollution experiment, (4) seeding; the tier build (T-HX-3/4) is deferred behind these, with the requirements of 11.1 as its entry bar.
+- **D-HX-9 (autonomous, reversible; widened by D-HX-12 below).** `LLAMA_LM_TRIM_WS` default ON for V4.1 (`LLAMA_LM_TRIM_WS=0` switches it off, `=1` forces it for other models); first version: only with the hybrid expert cache. `LLAMA_MOE_HYBRID_MEMPRIO` stays an opt-in diagnostic, default off (decode -20..-25%).
+- **D-HX-10 (autonomous, reversible).** `LLAMA_HYBRID_PASS_SEED` stays opt-in, default off (11.4).
+- **D-HX-11 (autonomous, reversible).** `-ub 512` is not adopted (11.6).
+- **D-HX-12 (autonomous, reversible).** The trim default is every V4.1 pass (`model.arch == DEEPSEEK41`), not only the hybrid server: the plain server shows the same slowdown (154.6 s) and the same cure (53.7 s with no environment variable, bin-srv43). Other architectures keep today's behaviour (off).
