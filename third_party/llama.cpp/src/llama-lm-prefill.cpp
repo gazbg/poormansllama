@@ -66,10 +66,6 @@ bool (*llama_lm_vram_hook)(llama_context * ctx, int64_t need_bytes, int begin) =
 int64_t llama_moe_hybrid_trim_working_set_impl();   // llama-moe-hybrid.cpp
 int64_t llama_moe_hybrid_avail_phys_impl();         // llama-moe-hybrid.cpp
 
-// the eval callback the pass scheduler was created with (the pass runs one at a time): the seed capture puts it back after the pieces it probed
-static ggml_backend_sched_eval_callback lm_pass_cb = nullptr;
-static void *                           lm_pass_cb_ud = nullptr;
-
 // set by llama-hybrid-api.cpp when the expert cache is seeded from the prompt (G31s): fills in the callback that reads the router's top-k of a piece and returns true when seeding is on.
 // The pass installs it on the pieces of the batch's last chunk, so the tokens that precede the first generated one seed the cache although no ordinary decode ever sees them.
 bool (*llama_lm_seed_hook)(ggml_backend_sched_eval_callback * cb, void ** ud) = nullptr;
@@ -1214,8 +1210,8 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         lm_release();
         return false;
     }
-    lm_pass_cb    = cparams.cb_eval;
-    lm_pass_cb_ud = cparams.cb_eval_user_data;
+    S.pass_cb    = cparams.cb_eval;
+    S.pass_cb_ud = cparams.cb_eval_user_data;
     if (cparams.cb_eval != nullptr) {
         ggml_backend_sched_set_eval_callback(S.sched_pp.get(), cparams.cb_eval, cparams.cb_eval_user_data);     // the debug hash callback (LLAMA_DEBUG_LAYER_HASH) sees the pass's pieces too
     }
@@ -1541,21 +1537,30 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     const auto & P = S.p;
     const auto & hparams = model.hparams;
 
-    // T-HX-8: after a decode of >= ~100 tokens the process working set is 50-56 GB and the machine has < 2 GB available; the pass then runs in that pool, reads about twice the data
-    // (page reads 688-720k against 295-373k per pass) and takes 155 s instead of 50 s for 10k tokens (the cause of the slow page-ins is not isolated, plan 11.3). Trimming the working set at the
-    // start of the pass restores 52-54 s (hybrid server; plain server 54-63 s) for 1-4.5 s. Default ON for V4.1, otherwise off; LLAMA_LM_TRIM_WS=0/1 decides. The trim is skipped while the machine
-    // still has LLAMA_LM_TRIM_AVAIL_MIB (default 8192; 0 = always) available: measured fast untrimmed at 7.3-27 GB available (request 1 after start-up, decodes of 5 and 25 tokens), slow at <= 1.0 GB
-    // (decodes of 50, 100, 160 tokens); between 1.0 and 7.3 GB nothing was measured, so the trim runs there.
+    // T-HX-8: after a decode of >= 50 tokens the machine has 0.5-1 GB available and the pass's background Engram prefetch (when it ran far ahead) was repurposed before use: 155 s instead of 50 s for
+    // 10k tokens (plan 11.11). Two measures, independent of each other:
+    //  (1) the prefetch thread's window is 8 units, 1 (just in time) while the machine is still short of free memory after step 2 (mem_tight: < LLAMA_LM_TIGHT_AVAIL_MIB, default 8192, available);
+    //      this alone cures the slow pass; window 1 costs +3.4 s at 13 chunks (24k tokens) and grows with the chunk count;
+    //  (2) an optional working-set trim at the start of the pass (SetProcessWorkingSetSize(-1, -1), 4.0-4.5 s: it lifts the available memory to ~46 GB so that (1) can use window 8). Default ON for a
+    //      V4.1 pass of >= 16 chunks (where window 1 would cost more than the trim), otherwise off; LLAMA_LM_TRIM_WS=0/1 decides (1 also for other architectures). It is skipped while
+    //      LLAMA_LM_TRIM_AVAIL_MIB (default 8192; 0 = always) is available.
+    // Measured fast untrimmed at 7.3-27 GB available (request 1 after start-up, decodes of 5 and 25 tokens), slow with the unbounded thread at <= 1.0 GB (decodes of 50, 100, 160 tokens); between 1.0 and
+    // 7.3 GB nothing was measured, so both measures act there.
+    const bool   is_v41   = model.arch == LLM_ARCH_DEEPSEEK41;
     const char * trim_env = getenv("LLAMA_LM_TRIM_WS");
-    const bool   trim_ws  = trim_env != nullptr ? atoi(trim_env) != 0 : model.arch == LLM_ARCH_DEEPSEEK41;
-    bool         mem_tight = false;      // the machine is still short of free memory after the (optional) trim: the Engram prefetch thread then runs one unit ahead of the compute at most
-    if (model.arch == LLM_ARCH_DEEPSEEK41 && !lm_follower) {
-        const char *  avail_env  = getenv("LLAMA_LM_TRIM_AVAIL_MIB");
-        const int64_t floor_mib  = avail_env != nullptr && *avail_env ? atoll(avail_env) : 8192;
+    const bool   trim_ws  = trim_env != nullptr ? atoi(trim_env) != 0 : (is_v41 && pl.widths.size() >= 16);
+    bool         mem_tight = false;      // the machine is still short of free memory after the (optional) trim: the Engram prefetch thread then runs just in time (window 1)
+    if ((is_v41 || trim_ws) && !lm_follower) {
+        const auto env_mib = [](const char * name, int64_t def) {
+            const char * v = getenv(name);
+            return std::min<int64_t>(v != nullptr && *v ? atoll(v) : def, (int64_t) 1 << 30);
+        };
+        const int64_t floor_mib  = env_mib("LLAMA_LM_TRIM_AVAIL_MIB", 8192);
+        const int64_t tight_mib  = env_mib("LLAMA_LM_TIGHT_AVAIL_MIB", 8192);
         const int64_t avail0     = llama_moe_hybrid_avail_phys_impl();
         if (!trim_ws) {
             LLAMA_LOG_WARN("%s: lm-prefill: %lld MiB available at the start of the pass (working-set trim off)\n", __func__, (long long) (avail0 >> 20));
-        } else if (floor_mib > 0 && avail0 >= floor_mib*1048576) {
+        } else if (avail0 < 0 || (floor_mib > 0 && avail0 >= floor_mib*1048576)) {
             LLAMA_LOG_WARN("%s: lm-prefill: %lld MiB available at the start of the pass, working set not trimmed (>= %lld)\n", __func__, (long long) (avail0 >> 20), (long long) floor_mib);
         } else {
             const int64_t us = llama_moe_hybrid_trim_working_set_impl();
@@ -1567,7 +1572,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             }
         }
         const int64_t avail_now = llama_moe_hybrid_avail_phys_impl();
-        mem_tight = floor_mib > 0 && avail_now >= 0 && avail_now < floor_mib*1048576;
+        mem_tight = tight_mib > 0 && avail_now >= 0 && avail_now < tight_mib*1048576;
     }
 
     const int64_t t_start = ggml_time_us();
@@ -2173,7 +2178,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     // The thread must not run far ahead of the compute: the rows of an Engram layer are read ~1 s (layer 1) and ~15 s (layer 14) after a pass starts, each (layer, chunk) unit is ~0.4 GB, and with
     // ~1 GB of free memory (after a decode of >= 50 tokens) prefetched pages are repurposed before they are used: the pass then demand-faults them one at a time (155 s instead of 50 s for 10k tokens;
     // the inline mode, which prefetches right before each piece, was fast in the same state). So the thread issues unit u only while the compute is within LLAMA_LM_ENGRAM_PF_LAYERS layers of
-    // that Engram layer (default 1; < 0 = no layer gate) and u < started + LLAMA_LM_ENGRAM_PF_AHEAD, started = the unit the compute is waiting for (default 8, 1 while memory is tight; <= 0 = unbounded, the old behaviour).
+    // that Engram layer (default 1; < 0 = no layer gate) and u < started + LLAMA_LM_ENGRAM_PF_AHEAD, started = the unit the compute is waiting for (default 8, 1 = just in time while memory is tight; both <= 0 / < 0 together = the old unbounded thread).
     static const int engram_pf_ahead  = getenv("LLAMA_LM_ENGRAM_PF_AHEAD") != nullptr ? atoi(getenv("LLAMA_LM_ENGRAM_PF_AHEAD")) : 8;
     static const int engram_pf_layers = getenv("LLAMA_LM_ENGRAM_PF_LAYERS") != nullptr ? atoi(getenv("LLAMA_LM_ENGRAM_PF_LAYERS")) : 1;
     struct engram_pf_t {
@@ -2726,7 +2731,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                     }
                     const bool piece_ok = run_piece(lmi, chunks[c].mctx->get_ubatch(), chunks[c].mctx.get(), tc);
                     if (seed_piece) {
-                        ggml_backend_sched_set_eval_callback(sched.get(), lm_pass_cb, lm_pass_cb_ud);     // what the pass scheduler was created with, not the context's current callback (the decode hook may have changed it since)
+                        ggml_backend_sched_set_eval_callback(sched.get(), S.pass_cb, S.pass_cb_ud);     // what the pass scheduler was created with, not the context's current callback (the decode hook may have changed it since)
                     }
                     if (!piece_ok) {
                         return fail("layer failed", -3);
@@ -2874,9 +2879,13 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                 epf.ca      = ca;
                 epf.cb      = cb;
                 epf.on      = true;
-                // one unit ahead while the machine is short of free memory (a 2-unit window left request 3 of a trim-off run at 70 s, a 1-unit window kept it at 50 s; at 24k the 1-unit window costs 3.4 s, a 2-unit window +2% at 50k and +3.1% at 100k against the unbounded thread), eight otherwise
-                const int ahead = (mem_tight && getenv("LLAMA_LM_ENGRAM_PF_AHEAD") == nullptr) ? 1 : engram_pf_ahead;
-                epf.th   = std::thread([&epf, &chunks, m41, n_layer, ca, cb, ahead]() {
+                // The window: 1 (just in time: the thread issues only the unit the compute already waits on) while the machine is short of free memory (a 2-unit window left request 3 of a trim-off run
+                // at 70 s, a 1-unit window kept it at 50 s; at 24k the 1-unit window costs 3.4 s, a 2-unit window +2% at 50k and +3.1% at 100k against the unbounded thread), 8 otherwise.
+                // The interleave and the peer split (two GPUs) keep the unbounded thread: the compute there never waits on the units of layers it does not own, so a window would park the thread behind them.
+                const bool bounded = !ilv_run && role == 0;
+                const int  ahead   = !bounded ? 0 : ((mem_tight && getenv("LLAMA_LM_ENGRAM_PF_AHEAD") == nullptr) ? 1 : engram_pf_ahead);
+                const int  gate    = bounded ? engram_pf_layers : -1;
+                epf.th   = std::thread([&epf, &chunks, m41, n_layer, ca, cb, ahead, gate]() {
                     std::vector<int32_t> ids;
                     int u = 0;
                     for (int il = 0; il < n_layer; ++il) {
@@ -2886,8 +2895,8 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                         }
                         for (int c = ca; c < cb; ++c, ++u) {
                             // bounded lookahead (see the declaration): wait for the compute to come close
-                            while (!epf.stop.load() && ((engram_pf_layers >= 0 && epf.layer.load(std::memory_order_acquire) < il - engram_pf_layers) ||
-                                                        (ahead > 0 && u >= epf.started.load(std::memory_order_acquire) + ahead))) {
+                            while (!epf.stop.load() && ((gate >= 0 && epf.layer.load(std::memory_order_acquire) < il - gate) ||
+                                                        (ahead > 0 && u - epf.started.load(std::memory_order_acquire) >= ahead))) {
                                 std::this_thread::sleep_for(std::chrono::microseconds(200));
                             }
                             if (epf.stop.load()) {
@@ -2957,6 +2966,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     }
 
     // the feed worker and the copy stream are idle before the slot window goes
+    epf.join();     // the Engram prefetch thread reads the chunks' contexts: it is done before they are reset below (round-8 review: the join used to come after the reset)
     ls.af_wait_idle();
     ls.ls_stage_drain();
     for (auto & c : chunks) {

@@ -158,6 +158,8 @@ struct llama_lm_state {
     int32_t                dsv4_topk_max    = 0;
     int32_t                dsv4_cand_max    = 0;
     ggml_backend_sched_ptr sched_pp;                // while a pass runs: holds the context's own scheduler (the pass's is swapped in); otherwise empty
+    ggml_backend_sched_eval_callback pass_cb = nullptr;   // the eval callback the pass scheduler was created with (the seed capture puts it back after the pieces it probed)
+    void *                 pass_cb_ud    = nullptr;
     size_t                 sched_est     = 0;       // compute buffer the last pass needed (for the next pass's room estimate)
     int64_t                free_pre      = 0;       // device free memory when the room was made for the running pass
     int64_t                slot_total    = 0;       // the running pass's slot window
