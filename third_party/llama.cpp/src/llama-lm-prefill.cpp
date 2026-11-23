@@ -64,6 +64,11 @@
 bool (*llama_lm_vram_hook)(llama_context * ctx, int64_t need_bytes, int begin) = nullptr;
 
 int64_t llama_moe_hybrid_trim_working_set_impl();   // llama-moe-hybrid.cpp
+int64_t llama_moe_hybrid_avail_phys_impl();         // llama-moe-hybrid.cpp
+
+// the eval callback the pass scheduler was created with (the pass runs one at a time): the seed capture puts it back after the pieces it probed
+static ggml_backend_sched_eval_callback lm_pass_cb = nullptr;
+static void *                           lm_pass_cb_ud = nullptr;
 
 // set by llama-hybrid-api.cpp when the expert cache is seeded from the prompt (G31s): fills in the callback that reads the router's top-k of a piece and returns true when seeding is on.
 // The pass installs it on the pieces of the batch's last chunk, so the tokens that precede the first generated one seed the cache although no ordinary decode ever sees them.
@@ -1209,6 +1214,8 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         lm_release();
         return false;
     }
+    lm_pass_cb    = cparams.cb_eval;
+    lm_pass_cb_ud = cparams.cb_eval_user_data;
     if (cparams.cb_eval != nullptr) {
         ggml_backend_sched_set_eval_callback(S.sched_pp.get(), cparams.cb_eval, cparams.cb_eval_user_data);     // the debug hash callback (LLAMA_DEBUG_LAYER_HASH) sees the pass's pieces too
     }
@@ -1534,14 +1541,30 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     const auto & P = S.p;
     const auto & hparams = model.hparams;
 
-    // T-HX-8: after a decode the working set holds ~49 GB of expert pages and almost nothing is free, so the pass's small page-ins crawl behind the working-set trimmer
-    // (measured: a second 10k prompt prefills in 156 s instead of 50 s; trimming at the start of the pass: 52-54 s, decode unchanged, 2-4.5 s per trim).
-    // Default ON for V4.1 (measured with and without the hybrid expert cache: the plain server's second prefill 154.6 s -> 63.4 s), otherwise off; LLAMA_LM_TRIM_WS=0/1 decides.
+    // T-HX-8: after a decode of >= ~100 tokens the process working set is 50-56 GB and the machine has < 2 GB available; the pass then runs in that pool, reads about twice the data
+    // (page reads 688-720k against 295-373k per pass) and takes 155 s instead of 50 s for 10k tokens (the cause of the slow page-ins is not isolated, plan 11.3). Trimming the working set at the
+    // start of the pass restores 52-54 s (hybrid server; plain server 54-63 s) for 1-4.5 s. Default ON for V4.1, otherwise off; LLAMA_LM_TRIM_WS=0/1 decides. The trim is skipped while the machine
+    // still has LLAMA_LM_TRIM_AVAIL_MIB (default 8192; 0 = always) available: measured fast untrimmed at 7.3-27 GB available (request 1 after start-up, decodes of 5 and 25 tokens), slow at <= 1.0 GB
+    // (decodes of 50, 100, 160 tokens); between 1.0 and 7.3 GB nothing was measured, so the trim runs there.
     const char * trim_env = getenv("LLAMA_LM_TRIM_WS");
     const bool   trim_ws  = trim_env != nullptr ? atoi(trim_env) != 0 : model.arch == LLM_ARCH_DEEPSEEK41;
-    if (trim_ws && !lm_follower) {
-        const int64_t us = llama_moe_hybrid_trim_working_set_impl();
-        LLAMA_LOG_WARN("%s: lm-prefill: working set trimmed in %.1f ms\n", __func__, (double) us/1000.0);
+    if (model.arch == LLM_ARCH_DEEPSEEK41 && !lm_follower) {
+        const char *  avail_env  = getenv("LLAMA_LM_TRIM_AVAIL_MIB");
+        const int64_t floor_mib  = avail_env != nullptr && *avail_env ? atoll(avail_env) : 8192;
+        const int64_t avail0     = llama_moe_hybrid_avail_phys_impl();
+        if (!trim_ws) {
+            LLAMA_LOG_WARN("%s: lm-prefill: %lld MiB available at the start of the pass (working-set trim off)\n", __func__, (long long) (avail0 >> 20));
+        } else if (floor_mib > 0 && avail0 >= floor_mib*1048576) {
+            LLAMA_LOG_WARN("%s: lm-prefill: %lld MiB available at the start of the pass, working set not trimmed (>= %lld)\n", __func__, (long long) (avail0 >> 20), (long long) floor_mib);
+        } else {
+            const int64_t us = llama_moe_hybrid_trim_working_set_impl();
+            if (us < 0) {
+                LLAMA_LOG_WARN("%s: lm-prefill: working-set trim failed (%lld MiB available)\n", __func__, (long long) (avail0 >> 20));
+            } else {
+                LLAMA_LOG_WARN("%s: lm-prefill: working set trimmed in %.1f ms, available %lld -> %lld MiB\n", __func__, (double) us/1000.0, (long long) (avail0 >> 20),
+                               (long long) (llama_moe_hybrid_avail_phys_impl() >> 20));
+            }
+        }
     }
 
     const int64_t t_start = ggml_time_us();
@@ -2690,7 +2713,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                     }
                     const bool piece_ok = run_piece(lmi, chunks[c].mctx->get_ubatch(), chunks[c].mctx.get(), tc);
                     if (seed_piece) {
-                        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+                        ggml_backend_sched_set_eval_callback(sched.get(), lm_pass_cb, lm_pass_cb_ud);     // what the pass scheduler was created with, not the context's current callback (the decode hook may have changed it since)
                     }
                     if (!piece_ok) {
                         return fail("layer failed", -3);
