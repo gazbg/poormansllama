@@ -1548,6 +1548,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     // (decodes of 50, 100, 160 tokens); between 1.0 and 7.3 GB nothing was measured, so the trim runs there.
     const char * trim_env = getenv("LLAMA_LM_TRIM_WS");
     const bool   trim_ws  = trim_env != nullptr ? atoi(trim_env) != 0 : model.arch == LLM_ARCH_DEEPSEEK41;
+    bool         mem_tight = false;      // the machine is still short of free memory after the (optional) trim: the Engram prefetch thread then runs one unit ahead of the compute at most
     if (model.arch == LLM_ARCH_DEEPSEEK41 && !lm_follower) {
         const char *  avail_env  = getenv("LLAMA_LM_TRIM_AVAIL_MIB");
         const int64_t floor_mib  = avail_env != nullptr && *avail_env ? atoll(avail_env) : 8192;
@@ -1565,6 +1566,8 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                                (long long) (llama_moe_hybrid_avail_phys_impl() >> 20));
             }
         }
+        const int64_t avail_now = llama_moe_hybrid_avail_phys_impl();
+        mem_tight = floor_mib > 0 && avail_now >= 0 && avail_now < floor_mib*1048576;
     }
 
     const int64_t t_start = ggml_time_us();
@@ -2167,9 +2170,17 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     static const int engram_pf_mode = getenv("LLAMA_LM_ENGRAM_PF") != nullptr ? atoi(getenv("LLAMA_LM_ENGRAM_PF")) : 2;
     const llama_model_deepseek41 * m41 = (model.arch == LLM_ARCH_DEEPSEEK41 && hparams.ple_n_heads > 0 && model.per_layer_tok_embd != nullptr && model.can_prefetch.count(model.per_layer_tok_embd) != 0)
         ? static_cast<const llama_model_deepseek41 *>(&model) : nullptr;
+    // The thread must not run far ahead of the compute: the rows of an Engram layer are read ~1 s (layer 1) and ~15 s (layer 14) after a pass starts, each (layer, chunk) unit is ~0.4 GB, and with
+    // ~1 GB of free memory (after a decode of >= 50 tokens) prefetched pages are repurposed before they are used: the pass then demand-faults them one at a time (155 s instead of 50 s for 10k tokens;
+    // the inline mode, which prefetches right before each piece, was fast in the same state). So the thread issues unit u only while the compute is within LLAMA_LM_ENGRAM_PF_LAYERS layers of
+    // that Engram layer (default 1; < 0 = no layer gate) and u < started + LLAMA_LM_ENGRAM_PF_AHEAD, started = the unit the compute is waiting for (default 2; <= 0 = unbounded, the old behaviour).
+    static const int engram_pf_ahead  = getenv("LLAMA_LM_ENGRAM_PF_AHEAD") != nullptr ? atoi(getenv("LLAMA_LM_ENGRAM_PF_AHEAD")) : 2;
+    static const int engram_pf_layers = getenv("LLAMA_LM_ENGRAM_PF_LAYERS") != nullptr ? atoi(getenv("LLAMA_LM_ENGRAM_PF_LAYERS")) : 1;
     struct engram_pf_t {
         std::thread       th;
         std::atomic<int>  done{0};
+        std::atomic<int>  started{0};     // the unit the compute waits for (units before it are consumed)
+        std::atomic<int>  layer{-1};      // the layer the compute is on
         std::atomic<bool> stop{false};
         bool              on = false;
         int               ca = 0;
@@ -2518,6 +2529,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                 if (t_first < 0.0) {
                     t_first = (double) (ggml_time_us() - t_start);
                 }
+                epf.layer.store(il, std::memory_order_release);     // the Engram prefetch thread's gate
                 const bool native = is_native(il);
                 const int  tl_a   = (int) ((ggml_time_us() - t_start)/1000);
                 if (!native) {
@@ -2621,6 +2633,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                             const int e = m41->engram_index(il);
                             if (e >= 0 && epf.on && c >= epf.ca && c < epf.cb) {
                                 const int u = e*(epf.cb - epf.ca) + (c - epf.ca);
+                                epf.started.store(u, std::memory_order_release);     // before the wait: the thread may issue this unit and the next ones inside the window
                                 if (epf.done.load(std::memory_order_acquire) <= u) {
                                     const int64_t t_w0 = ggml_time_us();
                                     while (epf.done.load(std::memory_order_acquire) <= u && epf.th.joinable()) {
@@ -2854,12 +2867,16 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             }
             if (m41 != nullptr && engram_pf_mode == 2 && cb > ca) {
                 epf.join();
-                epf.done = 0;
-                epf.stop = false;
-                epf.ca   = ca;
-                epf.cb   = cb;
-                epf.on   = true;
-                epf.th   = std::thread([&epf, &chunks, m41, n_layer, ca, cb]() {
+                epf.done    = 0;
+                epf.started = 0;
+                epf.layer   = -1;
+                epf.stop    = false;
+                epf.ca      = ca;
+                epf.cb      = cb;
+                epf.on      = true;
+                // one unit ahead while the machine is short of free memory (a 2-unit window left request 3 of a trim-off run at 70 s, a 1-unit window kept it at 50 s; at 24k the 1-unit window costs 3.4 s), two otherwise
+                const int ahead = (mem_tight && getenv("LLAMA_LM_ENGRAM_PF_AHEAD") == nullptr) ? 1 : engram_pf_ahead;
+                epf.th   = std::thread([&epf, &chunks, m41, n_layer, ca, cb, ahead]() {
                     std::vector<int32_t> ids;
                     int u = 0;
                     for (int il = 0; il < n_layer; ++il) {
@@ -2868,6 +2885,11 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                             continue;
                         }
                         for (int c = ca; c < cb; ++c, ++u) {
+                            // bounded lookahead (see the declaration): wait for the compute to come close
+                            while (!epf.stop.load() && ((engram_pf_layers >= 0 && epf.layer.load(std::memory_order_acquire) < il - engram_pf_layers) ||
+                                                        (ahead > 0 && u >= epf.started.load(std::memory_order_acquire) + ahead))) {
+                                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                            }
                             if (epf.stop.load()) {
                                 return;
                             }

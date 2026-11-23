@@ -228,7 +228,7 @@ Protocol (X6): one server, `--hybrid-moe -fitt 1024 --lm-prefill`, every request
 | pol-b control | 49.8 s | **5 tokens** | 49.8 s | 3.13 tok/s |
 | pol-c `LLAMA_MOE_HYBRID_MEMPRIO=1` | 49.8 s | 160 tokens | **49.5 s** | 2.56 tok/s |
 
-- The cause is the decode, not the new prompt (control) and not the Engram rows (distinct prompts in every arm). The counters show a correlation: after a 160-token decode the server's working set is 50-56 GB (the expert pages the host leg faulted in through the mapping) and available memory is 0.3-2.2 GB; the slow pass runs in that ~1 GB pool (working set flat, available creeping 0.8 -> 2.2 GB), issues about twice the page reads of a fast pass (688-720k against 295-373k, +23 GB of disk reads) at 2.2-3.5k reads/s, one hard fault per read. With the control the same pass finds 18-23 GB available and runs at full speed. **The cause of the crawl is not isolated** (candidates the arms did not separate: the Engram prefetch hint dropped or evicted under low memory, single-threaded demand faults at ~290 us each, thrash of pages read before use, CPU effects after a long decode; a ballast process holding ~45 GB after the trim, or `LLAMA_LM_ENGRAM_PF=0/1/2` in the slow state, would decouple them); the cure below works whatever it is.
+- The cause is the decode, not the new prompt (control) and not the Engram rows (distinct prompts in every arm). The counters show a correlation: after a 160-token decode the server's working set is 50-56 GB (the expert pages the host leg faulted in through the mapping) and available memory is 0.3-2.2 GB; the slow pass runs in that ~1 GB pool (working set flat, available creeping 0.8 -> 2.2 GB), issues about twice the page reads of a fast pass (688-720k against 295-373k, +23 GB of disk reads) at 2.2-3.5k reads/s, one hard fault per read. With the control the same pass finds 18-23 GB available and runs at full speed. **Superseded by 11.11: the cause was isolated in rounds 66-69 (the background Engram prefetch thread runs too far ahead of the compute and its pages are repurposed in the ~1 GB free pool; a bounded lookahead cures it).** The text below is the state of knowledge before those rounds. (Candidates the arms did not separate then: the Engram prefetch hint dropped or evicted under low memory, single-threaded demand faults at ~290 us each, thrash of pages read before use, CPU effects after a long decode; a ballast process holding ~45 GB after the trim, or `LLAMA_LM_ENGRAM_PF=0/1/2` in the slow state, would decouple them); the cure below works whatever it is.
 - Lowering the memory priority of the threads that touch expert pages (the lean team, the engine thread, the copy thread) removes the slowdown (49.5 s) but request 2 then decoded at 2.56 tok/s (-18% against 3.14; one run, outside the 3-7% session noise): the low-priority expert pages are the first the memory manager repurposes, so the next decode finds fewer of them cached. Round 58 tests two alternatives (trimming the working set at the start of the pass; medium priority).
 
 **Round 58 (bin-srv41, three requests per arm, every request a different never-seen 10k-token slice, 160 tokens decoded after each; counters in `build/dsv4-probe/srv/pol-*.perf.csv`):**
@@ -345,3 +345,41 @@ Open at the end of this round (not accepted, not claimed): exclusive tiers (T-HX
 - **Round 65, default flags, `--ctx-checkpoints 0`, three distinct 10k requests decoding 25 / 160 / 5 tokens:** request 1 prefill 49.9 s (26,067 MiB available: trim skipped); request 2 53.6 s (7,452 MiB available after the 25-token decode: below 8,192, so the trim ran, 4.0 s, 7,452 -> 46,166 MiB, although round 64 showed that pass fast untrimmed: the known cost of the conservative threshold); request 3 54.1 s (566 -> 46,521 MiB, 4.2 s); decode 2.09 / 3.21 / 0.60 tok/s (the 25- and 5-token decodes are dominated by the cache regrow).
 - **Host suite** rebuilt against the final sources (`build/llama-cuda`): 78/78; `test-moe-hybrid-dup-ids` on the GPU under the mutex: 80 checks, 0 failures.
 - Not re-run on the final sources: the Qwen hybrid smoke (the changed code paths are V4.1-only or opt-in; the smoke ran on bin-srv41, before the conditional trim and the removal of the memory-priority code), the seed-restore fix (opt-in flag, fixed by inspection).
+
+### 11.11 The Engram prefetch thread is the cause of the slow pass (rounds 66-69, 2026-11-23/24; the agent's runs, NOT owner approval)
+
+Review lever L3 (discriminate the mechanism in the slow state with the trim off) answered the open question of 11.3.
+
+| round / arm | state at the start of request 2's pass | pass 2 / request 2 prefill | note |
+|---|---|---|---|
+| r66 pf1: `LLAMA_LM_ENGRAM_PF=1` (inline prefetch inside the piece's input), trim off | 601 MiB available after a 100-token decode | 49.1 s / 49.6 s | **fast without any trim** |
+| r66 pf0: no prefetch, trim off | 550 MiB | 152.3 s / 152.8 s; and **pass 1 on a fresh server: 160.3 s** | the Engram gather demand-faults every row: slow in every state |
+| r64 / r66 default mode 2 (background thread), trim off | 0.5-1.0 GB | 144-156 s | the slow state |
+| r67 pfb-a: bounded lookahead (this change, window 2, layer gate 1), trim off | 603 MiB | **49.2 s** / 49.7 s | cure at no cost |
+| r67 pfb-b: the same binary with the old unbounded thread (`LLAMA_LM_ENGRAM_PF_AHEAD=0 ..._LAYERS=-1`) | 598 MiB | 152.6 s / 153.1 s | the control |
+| r67 pfb-c: window 2, trim off, 3 x 160 tokens | 543 / 553 MiB | 49.2 s, then **70.2 s** (compute 42.8 s against ~17 s) | window 2 not fully robust |
+| r68 pfb-e: window 1, trim off, 3 x 160 tokens | 598 / 540 MiB | 49.2 / 50.4 s (requests 50.1 / 49.7 / 50.9 s) | robust |
+| r68 pfb-d: window 2 + the conditional trim (the shipped default of that build), 3 x 160 | trims 4.2 / 4.3 s: 578 -> 46,237, 804 -> 46,402 MiB | passes 49.3 / 49.2 / 49.1 s; requests 50.0 / 53.9 / 54.0 s | trim cost visible |
+| r69 pfb-g: PLAIN server, trim off, window 1 | 526 MiB | 51.4 s / 51.8 s (request 1 49.9 s) | the plain-server residual of r62 (+9 s with the trim) is gone |
+| r69 pfb-h: DEFAULT checkpoints, trim off, window 1 | 594 / 563 MiB | passes 50.0 s and 46.7 s (the tail pass); request 103.7 s against 100.6 s | slowdown was 190.0 s |
+| r69 pfb-f: a fresh 24k prompt, window 1, trim off | 25 GB | pass 64.8 s (request 65.9 s) against 61.4 s with window 2 (r67 pfb-24a) and 61.1 s unbounded (pfb-24b) | the one-unit window costs +3.4 s (+5.6%) where the pass is compute-bound |
+
+**Mechanism (now supported by a controlled contrast, replacing the "working-set pressure" reading of 11.3).** The background Engram prefetch thread issues all 12 (layer, chunk) units of a 10k pass (2 Engram layers x 6 chunks, ~0.4 GB each) as fast as it can; layer 14's rows are read ~15 s after layer 1's. With ~25 GB free they stay resident; with ~0.5 GB free (after a decode of >= 50 tokens) they are repurposed before use, and the compute demand-faults them one hard fault at a time (the doubled page reads and the 3k reads/s of the counters). A thread bounded to the compute's progress (the layer gate: only while the compute is within `LLAMA_LM_ENGRAM_PF_LAYERS` = 1 layers of the Engram layer; the window: at most `LLAMA_LM_ENGRAM_PF_AHEAD` units past the unit the compute waits for) removes it. Why the trim also worked: it makes 46 GB free, so the early prefetches survive. The cause of the slow decode-side behaviour of the memory-priority knob is separate (it re-reads expert pages) and unchanged.
+
+**What ships (bin-srv47):** window 2 by default, window 1 when the machine still has < `LLAMA_LM_TRIM_AVAIL_MIB` (8,192 MiB) available after the optional trim and the window was not set by the environment (`mem_tight`); the trim stays a knob whose default is decided by round 70 (below). Not exercised yet at 50k-250k prompts (the window bounds the prefetch volume there, which the unbounded thread could not do; unmeasured).
+
+**Decision D-HX-15 (autonomous, reversible):** the root-cause fix is the bounded lookahead; the trim is demoted to a second line of defence pending round 70.
+
+**Round 70 (bin-srv47, adaptive window; A B B A; three distinct 10k requests x 160 tokens each, hybrid server, `--ctx-checkpoints 0`; A = `LLAMA_LM_TRIM_WS=0`, B = the trim default (conditional)).** Pre-registered rule (written in `queue-r70.sh` before the first run): B stays the default only if its mean wall of requests 2-3 is lower than A's by more than the A-arms' spread; otherwise the trim becomes opt-in.
+
+| arm | passes 1 / 2 / 3 | request wall 1 / 2 / 3 (prefill + decode) | decode tok/s |
+|---|---|---|---|
+| A1 (trim off) | 49.3 / 49.2 / **54.7** s | 107.9 / 101.3 / 99.2 s | 2.75 / 3.09 / 3.62 |
+| B1 (trim default) | 49.3 / 49.2 / 49.4 s | 105.5 / 102.0 / 96.7 s | 2.86 / 3.31 / 3.75 |
+| B2 | 49.3 / 49.3 / 49.1 s | 104.4 / 99.2 / 100.2 s | 2.92 / 3.53 / 3.45 |
+| A2 (trim off) | 49.4 / 49.2 / **52.7** s | 104.3 / 101.5 / 98.4 s | 2.93 / 3.07 / 3.53 |
+
+- Mean wall of requests 2-3: A 100.2 / 100.0 s (mean 100.1), B 99.3 / 99.7 s (mean 99.5): **B is 0.6 s (0.6%) lower; the A-A spread is 0.2 s, the larger within-arm spread 0.4 s: the rule is met, B stays the default**, with the honest reading that the difference is at the noise floor of a 100 s request: the 4 s of the trim is paid back by a pass that is 3-5 s shorter in the third request of the trim-off arms (54.7 and 52.7 s: a small residual of the one-unit window / memory pressure) and by decodes that run 0-15% faster. The trim is therefore a neutral second line of defence on this workload, not a win.
+- Unchanged caveats: n = 2 arms per condition on one machine; request 3's text slice is the longest (10,938 tokens); no 24k-250k arm of the full default (conditional trim + adaptive window) was run.
+
+**Decision D-HX-16 (autonomous, reversible; rule-based):** `LLAMA_LM_TRIM_WS` stays ON by default for V4.1 (conditional on < 8 GiB available), `LLAMA_LM_ENGRAM_PF_AHEAD` default 2 (1 while memory is tight), `LLAMA_LM_ENGRAM_PF_LAYERS` default 1. If a future measurement shows the trim costing more than it returns (long prompts, short decodes), switching it to opt-in is a one-line default change.
