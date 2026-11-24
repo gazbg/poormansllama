@@ -7,11 +7,48 @@
 //   TIMED     a pass boundary armed a trim for `timed_at_us` (points 2 and 4): it fires when the time has come, whatever the server is doing;
 //   PRESSURE  the machine's available memory is below the threshold and the cool-down is over: it fires whatever the server is doing (that is the point: the stalls come in the middle of a decode);
 //   IDLE      point 1: the server has reported every slot idle (busy != 1), no pass is pending, something happened since the last trim (dirty) and `idle_us` of quiet have passed.
+// PRESSURE has a second form, the PREDICTIVE one (llama_hybrid_trim_pred below): a smoothed fall speed of the available memory, a trim when the floor is less than `tau` seconds away or the memory is under a hard level.
 // After a PRESSURE trim the gap to the next one doubles (up to 2 minutes) while the trim did not lift the available memory above the threshold (another process holds it), and returns to 10 s once it did.
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+
+// The PREDICTIVE trigger (plan 12.25; an alternative to a fixed threshold): the available memory is sampled every tick, the speed at which it FALLS is smoothed (EWMA of the signed speed, so noise
+// averages out and a rising memory gives a negative slope), and a trim is started when the memory would reach the floor (the lowest level the machine runs at, ~0.3 GiB here) within `tau` seconds, the
+// time a trim needs to give pages back. A fixed threshold T trims when avail < T; the predictive rule trims at avail ~ floor + slope x tau: earlier on a machine whose working set regrows fast, later on
+// one that regrows slowly (the inferred law T* ~ F + r x t_relief of 12.24). It acts only below `pred_cap_bytes`. The caller resets it after its own trim (the jump would read as a huge rising slope).
+struct llama_hybrid_trim_pred {
+    double  slope_bps  = 0.0;      // smoothed falling speed of the available memory, bytes per second (negative: rising)
+    int64_t prev_avail = -1;
+    int64_t prev_us    = 0;
+};
+
+static inline void llama_hybrid_trim_pred_update(llama_hybrid_trim_pred * p, int64_t avail, int64_t now_us) {
+    if (avail < 0) {
+        return;
+    }
+    if (p->prev_avail >= 0 && now_us > p->prev_us) {
+        const double dt    = (double) (now_us - p->prev_us) / 1e6;
+        double rate        = (double) (p->prev_avail - avail) / dt;      // > 0 while the memory falls
+        // one tick cannot move the slope by more than alpha x 3 GiB/s: a step allocation (a pass start, a pinned buffer) or the jump after a trim is not a trend (analyst of plan 12.25; the regrowth measured is ~1.3 GiB/s)
+        const double cap   = 3.0 * 1073741824.0;
+        rate = rate > cap ? cap : (rate < -cap ? -cap : rate);
+        const double alpha = 0.2;
+        p->slope_bps = alpha * rate + (1.0 - alpha) * p->slope_bps;
+    }
+    p->prev_avail = avail;
+    p->prev_us    = now_us;
+}
+
+// seconds until the available memory reaches the floor at the current speed; -1 when it is not falling (slower than 20 MiB/s) or unknown, 0 when it is at or below the floor already
+static inline double llama_hybrid_trim_pred_eta(const llama_hybrid_trim_pred & p, int64_t avail, int64_t floor_bytes) {
+    if (avail < 0 || p.slope_bps < 20.0 * 1048576.0) {
+        return -1.0;
+    }
+    const double room = (double) (avail - floor_bytes);
+    return room <= 0.0 ? 0.0 : room / p.slope_bps;
+}
 
 enum llama_hybrid_trim_action {
     LLAMA_HYBRID_TRIM_NONE     = 0,
@@ -32,6 +69,10 @@ struct llama_hybrid_trim_in {
     int     srv_busy      = -1;    // -1: the server never said, 0: every slot idle, 1: a slot is processing
     int64_t last_touch_us = 0;
     int64_t idle_us       = 0;
+    double  pred_tau_s    = 0.0;   // the predictive trigger: > 0 switches it on (seconds a trim needs)
+    double  pred_eta_s    = -1.0;  // llama_hybrid_trim_pred_eta of the current sample
+    int64_t pred_cap_bytes = 0;    // it acts only below this available memory
+    int64_t pred_hard_bytes = 0;   // below this level it fires whatever the slope (the stall state is FLAT at the floor: the memory is not falling any more, 12.18; 0 = off)
 };
 
 static inline int llama_hybrid_trim_decide(const llama_hybrid_trim_in & s) {
@@ -39,6 +80,10 @@ static inline int llama_hybrid_trim_decide(const llama_hybrid_trim_in & s) {
         return LLAMA_HYBRID_TRIM_TIMED;
     }
     if (s.thr_bytes > 0 && s.now_us >= s.cool_until_us && s.avail_bytes >= 0 && s.avail_bytes < s.thr_bytes) {
+        return LLAMA_HYBRID_TRIM_PRESSURE;
+    }
+    if (s.pred_tau_s > 0.0 && s.now_us >= s.cool_until_us && s.avail_bytes >= 0 && s.avail_bytes < s.pred_cap_bytes
+        && ((s.pred_eta_s >= 0.0 && s.pred_eta_s < s.pred_tau_s) || (s.pred_hard_bytes > 0 && s.avail_bytes < s.pred_hard_bytes))) {
         return LLAMA_HYBRID_TRIM_PRESSURE;
     }
     if ((s.pts & 1) == 0 || !s.dirty || s.lm_pending || s.srv_busy == 1) {

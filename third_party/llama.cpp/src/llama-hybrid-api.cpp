@@ -433,6 +433,9 @@ static int64_t              g_trim_avail_mib = 0;     // LLAMA_HYBRID_TRIM_AVAIL
 static int64_t              g_trim_cool_us  = 0;
 static int64_t              g_trim_cool_len_us = 10000000;
 static std::atomic<int>     g_srv_busy{-1};           // -1: the server never said (decode-hook heartbeat only); 0: every slot idle; 1: a slot is processing
+static double               g_pred_tau_s    = 0.0;    // LLAMA_HYBRID_TRIM_PREDICT_S: the predictive trigger (plan 12.25), the seconds a trim needs to give pages back; 0 = off
+static int64_t              g_pred_floor_b  = 300LL << 20;   // LLAMA_HYBRID_TRIM_FLOOR_MIB: the level the available memory bottoms out at (0.29 GiB measured)
+static int64_t              g_pred_cap_b    = 16384LL << 20; // the predictive trigger acts only below 16 GiB
 static std::atomic<bool>    g_idle_started{false};
 static std::atomic<bool>    g_idle_stop{false};
 static std::atomic<int64_t> g_idle_last_us{0};
@@ -463,6 +466,14 @@ static inline void hybrid_idle_touch() {
 }
 
 static int64_t g_trim_prev_end_us = 0;           // the end of the previous trim, any trigger
+static llama_hybrid_trim_pred g_pred;            // the predictive trigger's smoothed falling speed
+#ifdef _WIN32
+static void * g_debug_private = nullptr;        // LLAMA_HYBRID_DEBUG_PRIVATE_MIB: a measurement-only block of private pageable memory (plan 12.25)
+static SIZE_T g_debug_touch_b = 0;              // LLAMA_HYBRID_DEBUG_PRIVATE_TOUCH_MIB: the part of that block read again every 5 s (a hot private set: the cost of a soft or hard fault after a trim)
+static int    g_debug_tick    = 0;
+static int64_t g_debug_touch_us = 0;
+static int    g_debug_touch_n = 0;
+#endif
 static int64_t g_trim_min_avail   = INT64_MAX;   // the lowest available memory the watcher has seen since the previous trim
 
 // the working set and the PRIVATE working set (resident private pages: pinned, compute buffers, saved prompts...) of this process, -1 when unknown
@@ -491,6 +502,7 @@ static int64_t hybrid_idle_trim_now(const char * why, int64_t quiet_us, int64_t 
     const int64_t lowest  = g_trim_min_avail == INT64_MAX ? a0 : std::min<int64_t>(g_trim_min_avail, a0);
     g_trim_prev_end_us = hybrid_idle_now_us();
     g_trim_min_avail   = INT64_MAX;
+    g_pred             = llama_hybrid_trim_pred();      // every trim (any trigger) restarts the slope: the jump after it is not a trend
     if (trim_us_out != nullptr) {
         *trim_us_out = us;
     }
@@ -509,14 +521,37 @@ static void hybrid_idle_watch(double idle_s) {
     LLAMA_LOG_WARN("hybrid-moe: idle trim: on, points %d (1 = between requests after %.1f s of quiet while the server reports every slot idle, 2 = %.1f s after a pass begins, 4 = %.1f s after a pass ends)\n", g_trim_pts, idle_s, (double) g_trim_delay_us/1e6, (double) g_trim_delay_us/1e6);
     while (!g_idle_stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+#ifdef _WIN32
+        if (g_debug_private != nullptr && g_debug_touch_b > 0 && (g_debug_tick++ % 50) == 0) {
+            const int64_t t0 = hybrid_idle_now_us();
+            unsigned char sink = 0;
+            for (SIZE_T o = 0; o < g_debug_touch_b; o += 4096) {
+                sink ^= ((volatile unsigned char *) g_debug_private)[o];
+            }
+            const int64_t dt = hybrid_idle_now_us() - t0;
+            g_debug_touch_us += dt;
+            ++g_debug_touch_n;
+            if (dt > 50000 || sink == 255) {
+                LLAMA_LOG_WARN("hybrid-moe: DEBUG: re-read of %lld MiB of the private block took %.0f ms (touch %d, mean %.0f ms)\n", (long long) (g_debug_touch_b >> 20), (double) dt/1000.0, g_debug_touch_n, (double) g_debug_touch_us/1000.0/g_debug_touch_n);
+            }
+        }
+#endif
         llama_hybrid_trim_in s;
         s.now_us        = hybrid_idle_now_us();
         s.timed_at_us   = g_trim_at_us.load();
         s.thr_bytes     = g_trim_avail_mib*1048576;
-        s.avail_bytes   = s.thr_bytes > 0 ? llama_moe_hybrid_avail_phys_impl() : -1;      // read every tick when the pressure trigger is on: the lowest value since the last trim is logged and a recovery ends a back-off
+        const int64_t eff_thr = s.thr_bytes > 0 ? s.thr_bytes : (g_pred_tau_s > 0.0 ? 4*g_pred_floor_b : 0);      // what 'recovered' and 'did not help' are measured against: the fixed threshold, or four floors with the predictive rule alone
+        s.avail_bytes   = (s.thr_bytes > 0 || g_pred_tau_s > 0.0) ? llama_moe_hybrid_avail_phys_impl() : -1;      // read every tick when the pressure trigger is on: the lowest value since the last trim is logged and a recovery ends a back-off
         if (s.avail_bytes >= 0) {
             g_trim_min_avail = std::min<int64_t>(g_trim_min_avail, s.avail_bytes);
-            llama_hybrid_trim_forgive(s.avail_bytes, s.thr_bytes, &g_trim_cool_len_us, &g_trim_cool_us, g_trim_prev_end_us);
+            llama_hybrid_trim_forgive(s.avail_bytes, eff_thr, &g_trim_cool_len_us, &g_trim_cool_us, g_trim_prev_end_us);
+        }
+        if (g_pred_tau_s > 0.0) {
+            llama_hybrid_trim_pred_update(&g_pred, s.avail_bytes, s.now_us);
+            s.pred_tau_s     = g_pred_tau_s;
+            s.pred_eta_s     = llama_hybrid_trim_pred_eta(g_pred, s.avail_bytes, g_pred_floor_b);
+            s.pred_cap_bytes = g_pred_cap_b;
+            s.pred_hard_bytes = 4*g_pred_floor_b;
         }
         s.cool_until_us = g_trim_cool_us;
         s.pts           = g_trim_pts;
@@ -532,10 +567,16 @@ static void hybrid_idle_watch(double idle_s) {
                 break;
             case LLAMA_HYBRID_TRIM_PRESSURE: {
                 int64_t trim_us = 0;
-                const int64_t after = hybrid_idle_trim_now("low available memory", 0, &trim_us);
+                const bool    predicted = s.pred_tau_s > 0.0 && !(s.thr_bytes > 0 && s.avail_bytes < s.thr_bytes);
+                const double  slope0    = g_pred.slope_bps;
+                const double  eta0      = s.pred_eta_s;
+                const int64_t after = hybrid_idle_trim_now(predicted ? "predicted low memory" : "low available memory", 0, &trim_us);
+                if (predicted) {
+                    LLAMA_LOG_WARN("hybrid-moe: idle trim: predictive rule: the available memory was falling at %.0f MiB/s (smoothed), the floor %lld MiB was %.1f s away (tau %.1f s)\n", slope0/1048576.0, (long long) (g_pred_floor_b >> 20), eta0, g_pred_tau_s);
+                }
                 // 10 s between trims and at least 3 times the trim's own duration (a duty cycle of at most 25%); when a trim leaves the available memory below the threshold anyway the gap doubles up to 2 minutes
                 // (another process holds the memory) and is forgotten once the memory has recovered to twice the threshold
-                g_trim_cool_len_us = llama_hybrid_trim_cool_gap(after, s.thr_bytes, g_trim_cool_len_us, trim_us);
+                g_trim_cool_len_us = llama_hybrid_trim_cool_gap(after, eff_thr, g_trim_cool_len_us, trim_us);
                 g_trim_cool_us     = hybrid_idle_now_us() + g_trim_cool_len_us;
                 break;
             }
@@ -741,7 +782,35 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
     // the watcher runs when either trigger is asked for: LLAMA_HYBRID_IDLE_TRIM_S (between requests, points 1/2/4) or LLAMA_HYBRID_TRIM_AVAIL_MIB (whenever the available memory is low; measured best at 4096 on a 61.7 GiB machine, plan 12.18-12.19)
     const double  idle_s_env = getenv("LLAMA_HYBRID_IDLE_TRIM_S") != nullptr ? atof(getenv("LLAMA_HYBRID_IDLE_TRIM_S")) : 0.0;
     const int64_t avail_env  = hybrid_env_mib("LLAMA_HYBRID_TRIM_AVAIL_MIB");
-    if ((idle_s_env > 0.0 || avail_env > 0) && !g_idle_started.exchange(true)) {
+    const double  pred_env   = getenv("LLAMA_HYBRID_TRIM_PREDICT_S") != nullptr ? atof(getenv("LLAMA_HYBRID_TRIM_PREDICT_S")) : 0.0;      // plan 12.25: the predictive trigger, the seconds a trim needs (3 is a first guess: a trim takes 2-3 s to give pages back, plan 12.24; round 120 tests it)
+#ifdef _WIN32
+    if (const char * v = getenv("LLAMA_HYBRID_DEBUG_PRIVATE_MIB"); v != nullptr && atoll(v) > 0 && g_debug_private == nullptr) {
+        // MEASUREMENT ONLY (plan 12.25): a block of private pageable memory that the process holds and never touches again, a stand-in for a large private set (saved prompts, host buffers) that a
+        // whole-process trim sends to the modified list and the pagefile
+        const SIZE_T n = (SIZE_T) atoll(v) << 20;
+        g_debug_private = VirtualAlloc(nullptr, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (g_debug_private != nullptr) {
+            memset(g_debug_private, 1, n);
+            LLAMA_LOG_WARN("hybrid-moe: DEBUG: %lld MiB of private pageable memory held (measurement only)\n", (long long) atoll(v));
+            if (const char * tv = getenv("LLAMA_HYBRID_DEBUG_PRIVATE_TOUCH_MIB"); tv != nullptr && atoll(tv) > 0) {
+                g_debug_touch_b = std::min<SIZE_T>(n, (SIZE_T) atoll(tv) << 20);
+                g_debug_tick = 0;
+                g_debug_touch_us = 0;
+                g_debug_touch_n = 0;
+                LLAMA_LOG_WARN("hybrid-moe: DEBUG: %lld MiB of it are read again every 5 s\n", (long long) (g_debug_touch_b >> 20));
+            }
+        } else {
+            LLAMA_LOG_WARN("hybrid-moe: DEBUG: could not commit %lld MiB\n", (long long) atoll(v));
+        }
+    }
+#endif
+    if ((idle_s_env > 0.0 || avail_env > 0 || pred_env > 0.0) && !g_idle_started.exchange(true)) {
+        g_pred_tau_s   = pred_env > 0.0 ? std::max(0.2, std::min(pred_env, 30.0)) : 0.0;      // below 0.2 s a 100 ms tick could not act on it, above 30 s it would trim at 16 GiB whatever the speed
+        g_pred_floor_b = (hybrid_env_mib("LLAMA_HYBRID_TRIM_FLOOR_MIB") > 0 ? hybrid_env_mib("LLAMA_HYBRID_TRIM_FLOOR_MIB") : 300)*1048576;
+        g_pred         = llama_hybrid_trim_pred();
+        if (g_pred_tau_s > 0.0) {
+            LLAMA_LOG_WARN("hybrid-moe: idle trim: predictive rule on: tau %.1f s, floor %lld MiB (hard level %lld MiB), acts below %lld MiB\n", g_pred_tau_s, (long long) (g_pred_floor_b >> 20), (long long) ((4*g_pred_floor_b) >> 20), (long long) (g_pred_cap_b >> 20));
+        }
         g_idle_stop = false;
         g_idle_on   = true;
         g_trim_mode      = getenv("LLAMA_HYBRID_IDLE_TRIM_MODE") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_MODE")) : 0;
@@ -840,6 +909,15 @@ void llama_hybrid_shutdown(void) {
     }
     g_srv_busy = -1;
     g_idle_started = false;
+    g_pred_tau_s = 0.0;
+    g_pred = llama_hybrid_trim_pred();
+#ifdef _WIN32
+    if (g_debug_private != nullptr) {
+        VirtualFree(g_debug_private, 0, MEM_RELEASE);
+        g_debug_private = nullptr;
+        g_debug_touch_b = 0;
+    }
+#endif
     g_trim_cool_len_us = 10000000;
     g_trim_cool_us     = 0;
     llama_kv_lazy_pressure_cb = nullptr;

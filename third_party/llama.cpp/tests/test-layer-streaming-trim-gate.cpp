@@ -179,6 +179,100 @@ int main() {
         }
         CHECK(first_after >= 100 * S && first_after <= 125 * S, "after the recovery the next trim comes at %lld s (without the forgiveness it would wait for the 120 s back-off to run out)", (long long) (first_after / S));
     }
+    // ---- the predictive trigger
+    {
+        const int64_t floor_b = 300 * MIB, cap_b = 16384 * MIB;
+        struct run_t { int64_t at; int n; };
+        // the available memory falls from start_mib at rate_mib_s (floor 200 MiB), sampled every 100 ms with +-jitter_mib of noise: the level (MiB) at which the first trim comes
+        auto first_trigger = [&](double start_mib, double rate_mib_s, double tau_s, int64_t cap, double jitter_mib) -> run_t {
+            llama_hybrid_trim_pred pr;
+            llama_hybrid_trim_in s;
+            s.pred_tau_s = tau_s; s.pred_cap_bytes = cap; s.pred_hard_bytes = 4 * floor_b;
+            int n = 0; int64_t at = -1;
+            unsigned seed = 12345u;
+            for (int64_t t = 0; t < 120 * S; t += S / 10) {
+                double a = start_mib - rate_mib_s * (double) t / (double) S;
+                if (a < 200.0) a = 200.0;
+                if (jitter_mib > 0.0) { seed = seed * 1664525u + 1013904223u; a += ((double) (seed >> 8) / (double) (1u << 24) - 0.5) * 2.0 * jitter_mib; }
+                s.now_us = t;
+                s.avail_bytes = (int64_t) (a * (double) MIB);
+                llama_hybrid_trim_pred_update(&pr, s.avail_bytes, t);
+                s.pred_eta_s = llama_hybrid_trim_pred_eta(pr, s.avail_bytes, floor_b);
+                if (llama_hybrid_trim_decide(s) == LLAMA_HYBRID_TRIM_PRESSURE) { ++n; if (at < 0) at = s.avail_bytes / MIB; s.cool_until_us = t + 1000 * S; }
+            }
+            return { at, n };
+        };
+        const run_t r13 = first_trigger(20480.0, 1331.0, 3.0, cap_b, 0.0);
+        CHECK(r13.at >= 4000 && r13.at <= 4900, "regrowth 1.3 GiB/s, tau 3 s: the first trim comes at %lld MiB (about floor + 3 s x 1.3 GiB/s = 4.2 GiB, the optimum of the sweep)", (long long) r13.at);
+        const run_t r07 = first_trigger(20480.0, 666.0, 3.0, cap_b, 0.0);
+        CHECK(r07.at >= 2000 && r07.at <= 2700, "a slower regrowth (0.65 GiB/s) trims later, at %lld MiB (about 2.3 GiB)", (long long) r07.at);
+        const run_t r26 = first_trigger(20480.0, 2662.0, 3.0, cap_b, 0.0);
+        CHECK(r26.at >= 7400 && r26.at <= 8900, "a faster regrowth (2.6 GiB/s) trims earlier, at %lld MiB (about 8.3 GiB)", (long long) r26.at);
+        CHECK(r26.at > r13.at && r13.at > r07.at, "the trigger level follows the regrowth speed (the point of an adaptive rule)");
+        const run_t flat = first_trigger(3000.0, 0.0, 3.0, cap_b, 0.0);
+        CHECK(flat.n == 0, "a flat available memory below the cap never fires (%d)", flat.n);
+        const run_t noisy = first_trigger(3000.0, 0.0, 3.0, cap_b, 50.0);
+        CHECK(noisy.n == 0, "+-50 MiB of noise on a flat memory below the cap never fires (%d)", noisy.n);
+        const run_t capped = first_trigger(20480.0, 2000.0, 3.0, 3000 * MIB, 0.0);
+        CHECK(capped.at >= 2600 && capped.at < 3000, "a fall of 2 GiB/s is acted on only below the 3,000 MiB cap, at %lld MiB", (long long) capped.at);
+        const run_t nocap = first_trigger(20480.0, 2000.0, 3.0, 40000 * MIB, 0.0);
+        CHECK(nocap.at >= 6000 && nocap.at <= 6700, "negative control: without the cap the same fall fires at %lld MiB (floor + 3 s x 2 GiB/s = 6.4 GiB)", (long long) nocap.at);
+        // a step is not a trend: one 2 GiB drop in one tick, then flat at 5,952 MiB, never fires; the same step through an UNCLAMPED slope does (the broken version of the analyst's finding 2)
+        {
+            llama_hybrid_trim_pred good, bad;
+            llama_hybrid_trim_in st;
+            st.pred_tau_s = 3.0; st.pred_cap_bytes = cap_b; st.pred_hard_bytes = 4 * floor_b;
+            int fired_good = 0, fired_bad = 0;
+            for (int64_t t = 0; t < 30 * S; t += S / 10) {
+                const int64_t avail = (t < 5 * S ? 8000 : 5952) * MIB;
+                st.now_us = t; st.avail_bytes = avail;
+                llama_hybrid_trim_pred_update(&good, avail, t);
+                st.pred_eta_s = llama_hybrid_trim_pred_eta(good, avail, floor_b);
+                fired_good += llama_hybrid_trim_decide(st) == LLAMA_HYBRID_TRIM_PRESSURE;
+                if (bad.prev_avail >= 0) {                                 // unclamped EWMA
+                    bad.slope_bps = 0.2 * ((double) (bad.prev_avail - avail) / ((double) (t - bad.prev_us) / 1e6)) + 0.8 * bad.slope_bps;
+                }
+                bad.prev_avail = avail; bad.prev_us = t;
+                st.pred_eta_s = llama_hybrid_trim_pred_eta(bad, avail, floor_b);
+                fired_bad += llama_hybrid_trim_decide(st) == LLAMA_HYBRID_TRIM_PRESSURE;
+            }
+            CHECK(fired_good == 0, "a single 2 GiB step does not fire the rule (%d)", fired_good);
+            CHECK(fired_bad > 0, "negative control: an unclamped slope fires on the same step");
+        }
+        // the stall state is flat at the floor: no slope, no eta, and the memory is not falling any more (analyst finding 1)
+        {
+            llama_hybrid_trim_in fl;
+            fl.pred_tau_s = 3.0; fl.pred_cap_bytes = cap_b; fl.pred_hard_bytes = 4 * floor_b; fl.avail_bytes = 290 * MIB; fl.pred_eta_s = -1.0; fl.now_us = 100 * S;
+            CHECK(llama_hybrid_trim_decide(fl) == LLAMA_HYBRID_TRIM_PRESSURE, "flat at the floor (290 MiB, no slope): the hard level fires");
+            fl.pred_hard_bytes = 0;
+            CHECK(llama_hybrid_trim_decide(fl) == LLAMA_HYBRID_TRIM_NONE, "negative control: without the hard level the rule is blind there");
+            fl.pred_hard_bytes = 4 * floor_b; fl.avail_bytes = 1300 * MIB;
+            CHECK(llama_hybrid_trim_decide(fl) == LLAMA_HYBRID_TRIM_NONE, "flat just above the hard level: no trim");
+            fl.avail_bytes = 290 * MIB; fl.cool_until_us = 120 * S;
+            CHECK(llama_hybrid_trim_decide(fl) == LLAMA_HYBRID_TRIM_NONE, "the hard level obeys the cool-down");
+        }
+        const run_t off = first_trigger(20480.0, 1331.0, 0.0, cap_b, 0.0);
+        CHECK(off.n == 0, "tau 0 switches the predictive trigger off (%d)", off.n);
+        const run_t again = first_trigger(20480.0, 1331.0, 3.0, cap_b, 0.0);
+        CHECK(again.at == r13.at, "deterministic");
+        llama_hybrid_trim_in s;
+        s.pred_tau_s = 3.0; s.pred_cap_bytes = cap_b; s.avail_bytes = 2000 * MIB; s.pred_eta_s = 1.0; s.now_us = 50 * S; s.cool_until_us = 60 * S;
+        CHECK(llama_hybrid_trim_decide(s) == LLAMA_HYBRID_TRIM_NONE, "inside the cool-down the predictive trigger does not fire");
+        s.cool_until_us = 40 * S;
+        CHECK(llama_hybrid_trim_decide(s) == LLAMA_HYBRID_TRIM_PRESSURE, "after the cool-down it fires");
+        s.avail_bytes = -1;
+        CHECK(llama_hybrid_trim_decide(s) == LLAMA_HYBRID_TRIM_NONE, "an unknown memory never fires");
+        s.avail_bytes = 2000 * MIB; s.pred_eta_s = 3.0;
+        CHECK(llama_hybrid_trim_decide(s) == LLAMA_HYBRID_TRIM_NONE, "an eta equal to tau does not fire (strictly less)");
+        s.pred_eta_s = -1.0;
+        CHECK(llama_hybrid_trim_decide(s) == LLAMA_HYBRID_TRIM_NONE, "no eta (not falling) does not fire");
+        llama_hybrid_trim_pred pr2;
+        llama_hybrid_trim_pred_update(&pr2, 1000 * MIB, 0);
+        llama_hybrid_trim_pred_update(&pr2, 1000 * MIB + 5 * MIB, S / 10);
+        CHECK(pr2.slope_bps < 0.0, "a rising memory gives a negative slope");
+        CHECK(llama_hybrid_trim_pred_eta(pr2, 1000 * MIB, floor_b) < 0.0, "a negative slope has no eta");
+        CHECK(llama_hybrid_trim_pred_eta(llama_hybrid_trim_pred(), 1000 * MIB, floor_b) < 0.0, "no samples yet: no eta");
+    }
     // ---- a session: decay, trim, idle burst
     {
         llama_hybrid_trim_in s;

@@ -105,6 +105,7 @@ def main():
     ap.add_argument("--idle-trim", type=float, default=0.0, help="after every request but the last: trim the SERVER's working set from outside (SetProcessWorkingSetSize -1,-1: its pages go to the standby list and the memory counts as available again) and then wait this many seconds, an emulated idle gap in which the server could have trimmed itself (r['idle_trim_s'] = the trim's duration)")
     ap.add_argument("--idle-gap", type=float, default=0.0, help="after every request but the last: wait this many seconds WITHOUT trimming (the control of --idle-trim: separates the gap from the trim)")
     ap.add_argument("--cache-prompt", action="store_true", help="send cache_prompt TRUE with every request (default for --sequence is false: every request prefills in full): a conversation that comes back after others is then served from the server's host prompt cache, r['cache_n'] shows the hit")
+    ap.add_argument("--tail-wait", type=float, default=0.0, help="after the last request: keep the server running idle for this many seconds before it is stopped (an idle tail: the watcher with nothing to do)")
     ap.add_argument("--perf", action="store_true", help="record Windows memory counters (standby cache, page reads, the server's page faults) once a second next to --out (typeperf)")
     a = ap.parse_args()
 
@@ -227,6 +228,8 @@ def main():
                 time.sleep(a.idle_trim)
             if k > 0:
                 print(f"needle {a.tokens} request {k + 1}: prefill {r['prompt_ms'] / 1000:.1f} s ({r['prompt_per_second']:.1f} tok/s) | decode {r['predicted_n']} tok @ {(r['predicted_per_second'] or 0):.2f} tok/s | answer {r['content'].strip()[:40].encode('ascii', 'replace').decode()!r}")
+        if a.tail_wait > 0:
+            time.sleep(a.tail_wait)
         res.update(res["requests"][0])
         res["needle"] = a.long or all("7391" in r["content"] for r in res["requests"])
         rc = 0 if res["needle"] else 1
