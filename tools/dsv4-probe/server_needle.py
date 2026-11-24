@@ -118,7 +118,10 @@ def main():
     perf = None
     if a.perf:
         counters = [r"\Memory\Standby Cache Normal Priority Bytes", r"\Memory\Standby Cache Reserve Bytes", r"\Memory\Modified Page List Bytes", r"\Memory\Available MBytes",
-                    r"\Memory\Page Reads/sec", r"\Process(llama-server)\Page Faults/sec", r"\Process(llama-server)\Working Set", r"\PhysicalDisk(_Total)\Disk Read Bytes/sec"]
+                    r"\Memory\Page Reads/sec", r"\Process(llama-server)\Page Faults/sec", r"\Process(llama-server)\Working Set", r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
+                    # appended 2026-11-24 (plan 12.22): the free list itself, the paging counters and the kind of fault (columns 9-15)
+                    r"\Memory\Free & Zero Page List Bytes", r"\Memory\Pages Output/sec", r"\Memory\Page Writes/sec", r"\Memory\Transition Faults/sec", r"\Memory\Demand Zero Faults/sec",
+                    r"\Memory\Transition Pages RePurposed/sec", r"\Paging File(_Total)\% Usage"]
         try:
             perf = subprocess.Popen(["typeperf", *counters, "-si", "1", "-o", a.out + ".perf.csv", "-y"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError as e:
