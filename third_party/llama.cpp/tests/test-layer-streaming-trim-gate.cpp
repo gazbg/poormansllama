@@ -288,6 +288,30 @@ int main() {
         CHECK(llama_hybrid_trim_default_thr_mib(0, 132 * G, true) == 0, "unknown RAM: no trigger");
         CHECK(llama_hybrid_trim_default_thr_mib(63181LL * MIB, 0, true) == 0, "unknown model size: no trigger");
     }
+    // ---- the no-op self-check (plan 12.30)
+    {
+        const int64_t G = 1073741824LL;
+        int streak = 0;
+        CHECK(!llama_hybrid_trim_noop_update(&streak, 18 * G, 68 * MIB) && streak == 1, "round 137: 18 GiB out, 68 MiB gained: a no-op, streak 1");
+        CHECK(!llama_hybrid_trim_noop_update(&streak, 12 * G, 82 * MIB) && streak == 2, "the second no-op: streak 2");
+        CHECK(llama_hybrid_trim_noop_update(&streak, 12 * G, 82 * MIB) && streak == 3, "the third in a row switches the trigger off");
+        streak = 0;
+        CHECK(!llama_hybrid_trim_noop_update(&streak, 30 * G, 30 * G) && streak == 0, "a real V4.1 trim (30 GiB out, 30 GiB gained) is not a no-op");
+        streak = 2;
+        CHECK(!llama_hybrid_trim_noop_update(&streak, 30 * G, 28 * G) && streak == 0, "a good trim resets a streak of 2");
+        streak = 2;
+        CHECK(!llama_hybrid_trim_noop_update(&streak, 1 * G, 0) && streak == 2, "a trim that released < 2 GiB is not judged: the streak stays");
+        streak = 0;
+        CHECK(!llama_hybrid_trim_noop_update(&streak, 8 * G, 2 * G) && streak == 0, "gain of exactly 25% of the release is NOT a no-op (the line is 'less than a quarter')");
+        CHECK(!llama_hybrid_trim_noop_update(&streak, 8 * G, 2 * G - 1) && streak == 1, "one byte under a quarter is a no-op");
+        streak = 0;
+        for (int i = 0; i < 20; ++i) { llama_hybrid_trim_noop_update(&streak, 10 * G, 6 * G); }
+        CHECK(streak == 0, "twenty good trims never trip it");
+        streak = 0;
+        llama_hybrid_trim_noop_update(&streak, 10 * G, 0); llama_hybrid_trim_noop_update(&streak, 10 * G, 0);
+        llama_hybrid_trim_noop_update(&streak, 10 * G, 8 * G); llama_hybrid_trim_noop_update(&streak, 10 * G, 0); llama_hybrid_trim_noop_update(&streak, 10 * G, 0);
+        CHECK(streak == 2, "two no-ops, a good trim, two no-ops: streak 2, not off (the streak must be CONSECUTIVE)");
+    }
     // ---- a session: decay, trim, idle burst
     {
         llama_hybrid_trim_in s;

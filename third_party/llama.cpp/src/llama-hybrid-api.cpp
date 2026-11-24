@@ -447,8 +447,8 @@ static int64_t hybrid_env_mib(const char * name) {
     const char * v = getenv(name);
     int64_t out = 0;
     switch (llama_hybrid_parse_mib(v, llama_moe_hybrid_total_phys_impl(), &out)) {
-        case 2: LLAMA_LOG_WARN("hybrid-moe: %s=%s is not a number of MiB: ignored\n", name, v); break;
-        case 3: LLAMA_LOG_WARN("hybrid-moe: %s=%s MiB is more than half of the installed memory: ignored\n", name, v); break;
+        case 2: LLAMA_LOG_WARN("hybrid-moe: %s=%s is not a number of MiB: ignored (the trigger then stays OFF: unset the variable to get the default)\n", name, v); break;
+        case 3: LLAMA_LOG_WARN("hybrid-moe: %s=%s MiB is more than half of the installed memory: ignored (the trigger then stays OFF: unset the variable to get the default)\n", name, v); break;
         default: break;
     }
     return out;
@@ -467,6 +467,10 @@ static inline void hybrid_idle_touch() {
 
 static int64_t g_trim_prev_end_us = 0;           // the end of the previous trim, any trigger
 static llama_hybrid_trim_pred g_pred;            // the predictive trigger's smoothed falling speed
+static int64_t g_last_ws_drop    = 0;            // the last trim's working-set release and available-memory gain, bytes (the no-op self-check)
+static int64_t g_last_avail_gain = 0;
+static int     g_noop_streak     = 0;
+static bool    g_trim_selfcheck  = false;        // LLAMA_HYBRID_TRIM_SELFCHECK: default ON when the trigger was armed by default, OFF for an explicit threshold
 #ifdef _WIN32
 static void * g_debug_private = nullptr;        // LLAMA_HYBRID_DEBUG_PRIVATE_MIB: a measurement-only block of private pageable memory (plan 12.25)
 static SIZE_T g_debug_touch_b = 0;              // LLAMA_HYBRID_DEBUG_PRIVATE_TOUCH_MIB: the part of that block read again every 5 s (a hot private set: the cost of a soft or hard fault after a trim)
@@ -503,6 +507,8 @@ static int64_t hybrid_idle_trim_now(const char * why, int64_t quiet_us, int64_t 
     g_trim_prev_end_us = hybrid_idle_now_us();
     g_trim_min_avail   = INT64_MAX;
     g_pred             = llama_hybrid_trim_pred();      // every trim (any trigger) restarts the slope: the jump after it is not a trend
+    g_last_ws_drop     = (ws0 >= 0 && ws1 >= 0) ? ws0 - ws1 : 0;
+    g_last_avail_gain  = (a0 >= 0 && a1 >= 0) ? a1 - a0 : 0;
     if (trim_us_out != nullptr) {
         *trim_us_out = us;
     }
@@ -571,6 +577,10 @@ static void hybrid_idle_watch(double idle_s) {
                 const double  slope0    = g_pred.slope_bps;
                 const double  eta0      = s.pred_eta_s;
                 const int64_t after = hybrid_idle_trim_now(predicted ? "predicted low memory" : "low available memory", 0, &trim_us);
+                if (g_trim_selfcheck && !predicted && trim_us >= 0 && llama_hybrid_trim_noop_update(&g_noop_streak, g_last_ws_drop, g_last_avail_gain)) {
+                    LLAMA_LOG_WARN("hybrid-moe: idle trim: the last 3 trims took memory out of the working set but the available memory did not follow (private or locked memory?): the pressure trigger is SWITCHED OFF (LLAMA_HYBRID_TRIM_SELFCHECK=0 keeps it)\n");
+                    g_trim_avail_mib = 0;
+                }
                 if (predicted) {
                     LLAMA_LOG_WARN("hybrid-moe: idle trim: predictive rule: the available memory was falling at %.0f MiB/s (smoothed), the floor %lld MiB was %.1f s away (tau %.1f s)\n", slope0/1048576.0, (long long) (g_pred_floor_b >> 20), eta0, g_pred_tau_s);
                 }
@@ -806,6 +816,7 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
 #endif
     // plan 12.30: with none of the trim variables set the pressure trigger is ARMED BY DEFAULT for a model that does not fit the RAM (llama_hybrid_trim_default_thr_mib); LLAMA_HYBRID_TRIM_AVAIL_MIB=0 turns it off
     int64_t avail_mib = avail_env;
+    bool    trim_defaulted = false;
     {
         const char * ae = getenv("LLAMA_HYBRID_TRIM_AVAIL_MIB");
         if ((ae == nullptr || *ae == '\0') && getenv("LLAMA_HYBRID_TRIM_PREDICT_S") == nullptr && getenv("LLAMA_HYBRID_IDLE_TRIM_S") == nullptr && ctx != nullptr) {
@@ -817,6 +828,7 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
             const int64_t ram   = llama_moe_hybrid_total_phys_impl();
             const int64_t model = (int64_t) llama_model_size(llama_get_model(ctx));
             avail_mib = llama_hybrid_trim_default_thr_mib(ram, model, win);
+            trim_defaulted = avail_mib > 0;
             if (avail_mib > 0) {
                 LLAMA_LOG_WARN("hybrid-moe: the working-set trim is ARMED BY DEFAULT: threshold %lld MiB (the model, %.1f GiB, does not fit the installed memory, %.1f GiB; LLAMA_HYBRID_TRIM_AVAIL_MIB=0 turns it off, plan 12.30)\n",
                                (long long) avail_mib, (double) model / 1073741824.0, (double) ram / 1073741824.0);
@@ -834,6 +846,8 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
         g_idle_on   = true;
         g_trim_mode      = getenv("LLAMA_HYBRID_IDLE_TRIM_MODE") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_MODE")) : 0;
         g_trim_avail_mib = avail_mib;
+        g_noop_streak    = 0;
+        g_trim_selfcheck = getenv("LLAMA_HYBRID_TRIM_SELFCHECK") != nullptr && *getenv("LLAMA_HYBRID_TRIM_SELFCHECK") != '\0' ? atoi(getenv("LLAMA_HYBRID_TRIM_SELFCHECK")) != 0 : trim_defaulted;
         g_trim_pts      = getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS")) : (idle_s_env > 0.0 ? 1 : 0);      // the pressure trigger alone leaves the boundary points off
         g_trim_delay_us = getenv("LLAMA_HYBRID_IDLE_TRIM_DELAY_S") != nullptr ? (int64_t) (std::max(0.0, atof(getenv("LLAMA_HYBRID_IDLE_TRIM_DELAY_S")))*1e6) : 1000000;
         g_trim_at_us.store(0);
@@ -928,6 +942,8 @@ void llama_hybrid_shutdown(void) {
     }
     g_srv_busy = -1;
     g_idle_started = false;
+    g_noop_streak = 0;
+    g_trim_selfcheck = false;
     g_pred_tau_s = 0.0;
     g_pred = llama_hybrid_trim_pred();
 #ifdef _WIN32
