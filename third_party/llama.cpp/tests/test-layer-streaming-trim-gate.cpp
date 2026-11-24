@@ -273,6 +273,21 @@ int main() {
         CHECK(llama_hybrid_trim_pred_eta(pr2, 1000 * MIB, floor_b) < 0.0, "a negative slope has no eta");
         CHECK(llama_hybrid_trim_pred_eta(llama_hybrid_trim_pred(), 1000 * MIB, floor_b) < 0.0, "no samples yet: no eta");
     }
+    // ---- the default threshold (plan 12.30)
+    {
+        const int64_t G = 1073741824LL;
+        CHECK(llama_hybrid_trim_default_thr_mib(63181LL * MIB, 132 * G, true) == 4096, "V4.1 (132 GiB) on the 61.7 GiB machine: 4096 MiB (the optimum of the sweep), got %lld", (long long) llama_hybrid_trim_default_thr_mib(63181LL * MIB, 132 * G, true));
+        CHECK(llama_hybrid_trim_default_thr_mib(63181LL * MIB, 21 * G, true) == 0, "Qwen Q4_K_S (21 GiB) fits the RAM: no trigger");
+        CHECK(llama_hybrid_trim_default_thr_mib(63181LL * MIB, 63181LL * MIB, true) == 0, "a model exactly the size of the RAM fits (by the owner's rule): no trigger");
+        CHECK(llama_hybrid_trim_default_thr_mib(63181LL * MIB, 63181LL * MIB + 1, true) == 4096, "one byte larger than the RAM does not fit: the trigger");
+        CHECK(llama_hybrid_trim_default_thr_mib(63181LL * MIB, 70 * G, true) == 4096, "a 70 GiB model on the 61.7 GiB machine does not fit: the trigger");
+        CHECK(llama_hybrid_trim_default_thr_mib(63181LL * MIB, 36 * G, true) == 0, "Qwen Q8_K_XL (36 GiB) fits: no trigger");
+        CHECK(llama_hybrid_trim_default_thr_mib(32768LL * MIB, 120 * G, true) == 2048, "a 32 GiB machine: clamped up to 2048 MiB");
+        CHECK(llama_hybrid_trim_default_thr_mib(131072LL * MIB, 400 * G, true) == 8192, "a 128 GiB machine: clamped to 8192 MiB");
+        CHECK(llama_hybrid_trim_default_thr_mib(63181LL * MIB, 132 * G, false) == 0, "not Windows: no trigger");
+        CHECK(llama_hybrid_trim_default_thr_mib(0, 132 * G, true) == 0, "unknown RAM: no trigger");
+        CHECK(llama_hybrid_trim_default_thr_mib(63181LL * MIB, 0, true) == 0, "unknown model size: no trigger");
+    }
     // ---- a session: decay, trim, idle burst
     {
         llama_hybrid_trim_in s;

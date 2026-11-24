@@ -114,6 +114,20 @@ static inline void llama_hybrid_trim_forgive(int64_t avail, int64_t thr_bytes, i
     }
 }
 
+// THE DEFAULT of the pressure threshold when LLAMA_HYBRID_TRIM_AVAIL_MIB, LLAMA_HYBRID_TRIM_PREDICT_S and LLAMA_HYBRID_IDLE_TRIM_S are all unset (plan 12.30): 0 = no trigger. The decode of a model that does not fit the RAM is
+// page-in bound and stalls when the available memory sits at the floor (plans 12.14-12.28); the trim removed the stalls on the one machine measured (4096 MiB = 6.65% of 61.7 GiB was the optimum of the sweep; -17..-22% per request,
+// a 109-minute soak clean; the model there was 3.8 x the RAM). The owner's rule (2026-11-24): for models that DO NOT FIT the system RAM. So: Windows only, only when the model is LARGER THAN the installed RAM, the threshold 6.65% of the RAM
+// rounded down to 512 MiB and clamped to 2048..8192 MiB. A model that fits (Qwen 21 GB on 61.7 GiB: its private-memory trim relieved nothing, plan 12.30) never arms it.
+// LLAMA_HYBRID_TRIM_AVAIL_MIB=0 switches it off. The model is the tensor bytes of the loaded model (llama_model_size).
+static inline int64_t llama_hybrid_trim_default_thr_mib(int64_t total_ram_bytes, int64_t model_bytes, bool windows) {
+    if (!windows || total_ram_bytes <= 0 || model_bytes <= total_ram_bytes) {
+        return 0;
+    }
+    int64_t mib = (int64_t) ((double) (total_ram_bytes >> 20) * 0.0665);
+    mib = (mib / 512) * 512;
+    return std::min<int64_t>(8192, std::max<int64_t>(2048, mib));
+}
+
 // a megabyte count from the environment: 0 ok (*out set; 0 = off), 1 unset or empty, 2 not a plain non-negative number (a unit such as 'GiB' is refused: atoll would have read '4GiB' as 4 MiB),
 // 3 more than half of `total_bytes` (when known, > 0)
 static inline int llama_hybrid_parse_mib(const char * v, int64_t total_bytes, int64_t * out) {

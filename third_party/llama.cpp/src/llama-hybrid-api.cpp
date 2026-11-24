@@ -804,7 +804,26 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
         }
     }
 #endif
-    if ((idle_s_env > 0.0 || avail_env > 0 || pred_env > 0.0) && !g_idle_started.exchange(true)) {
+    // plan 12.30: with none of the trim variables set the pressure trigger is ARMED BY DEFAULT for a model that does not fit the RAM (llama_hybrid_trim_default_thr_mib); LLAMA_HYBRID_TRIM_AVAIL_MIB=0 turns it off
+    int64_t avail_mib = avail_env;
+    {
+        const char * ae = getenv("LLAMA_HYBRID_TRIM_AVAIL_MIB");
+        if ((ae == nullptr || *ae == '\0') && getenv("LLAMA_HYBRID_TRIM_PREDICT_S") == nullptr && getenv("LLAMA_HYBRID_IDLE_TRIM_S") == nullptr && ctx != nullptr) {
+#ifdef _WIN32
+            const bool win = true;
+#else
+            const bool win = false;
+#endif
+            const int64_t ram   = llama_moe_hybrid_total_phys_impl();
+            const int64_t model = (int64_t) llama_model_size(llama_get_model(ctx));
+            avail_mib = llama_hybrid_trim_default_thr_mib(ram, model, win);
+            if (avail_mib > 0) {
+                LLAMA_LOG_WARN("hybrid-moe: the working-set trim is ARMED BY DEFAULT: threshold %lld MiB (the model, %.1f GiB, does not fit the installed memory, %.1f GiB; LLAMA_HYBRID_TRIM_AVAIL_MIB=0 turns it off, plan 12.30)\n",
+                               (long long) avail_mib, (double) model / 1073741824.0, (double) ram / 1073741824.0);
+            }
+        }
+    }
+    if ((idle_s_env > 0.0 || avail_mib > 0 || pred_env > 0.0) && !g_idle_started.exchange(true)) {
         g_pred_tau_s   = pred_env > 0.0 ? std::max(0.2, std::min(pred_env, 30.0)) : 0.0;      // below 0.2 s a 100 ms tick could not act on it, above 30 s it would trim at 16 GiB whatever the speed
         g_pred_floor_b = (hybrid_env_mib("LLAMA_HYBRID_TRIM_FLOOR_MIB") > 0 ? hybrid_env_mib("LLAMA_HYBRID_TRIM_FLOOR_MIB") : 300)*1048576;
         g_pred         = llama_hybrid_trim_pred();
@@ -814,7 +833,7 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
         g_idle_stop = false;
         g_idle_on   = true;
         g_trim_mode      = getenv("LLAMA_HYBRID_IDLE_TRIM_MODE") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_MODE")) : 0;
-        g_trim_avail_mib = hybrid_env_mib("LLAMA_HYBRID_TRIM_AVAIL_MIB");
+        g_trim_avail_mib = avail_mib;
         g_trim_pts      = getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS")) : (idle_s_env > 0.0 ? 1 : 0);      // the pressure trigger alone leaves the boundary points off
         g_trim_delay_us = getenv("LLAMA_HYBRID_IDLE_TRIM_DELAY_S") != nullptr ? (int64_t) (std::max(0.0, atof(getenv("LLAMA_HYBRID_IDLE_TRIM_DELAY_S")))*1e6) : 1000000;
         g_trim_at_us.store(0);
