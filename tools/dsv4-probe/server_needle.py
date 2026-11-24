@@ -104,6 +104,7 @@ def main():
     ap.add_argument("--n-probs", type=int, default=0, help="/completion n_probs: record the top-N logprobs of the FIRST generated token of every request (r['first_top']), for a first-token comparison between two server configurations")
     ap.add_argument("--idle-trim", type=float, default=0.0, help="after every request but the last: trim the SERVER's working set from outside (SetProcessWorkingSetSize -1,-1: its pages go to the standby list and the memory counts as available again) and then wait this many seconds, an emulated idle gap in which the server could have trimmed itself (r['idle_trim_s'] = the trim's duration)")
     ap.add_argument("--idle-gap", type=float, default=0.0, help="after every request but the last: wait this many seconds WITHOUT trimming (the control of --idle-trim: separates the gap from the trim)")
+    ap.add_argument("--cache-prompt", action="store_true", help="send cache_prompt TRUE with every request (default for --sequence is false: every request prefills in full): a conversation that comes back after others is then served from the server's host prompt cache, r['cache_n'] shows the hit")
     ap.add_argument("--perf", action="store_true", help="record Windows memory counters (standby cache, page reads, the server's page faults) once a second next to --out (typeperf)")
     a = ap.parse_args()
 
@@ -121,7 +122,7 @@ def main():
                     r"\Memory\Page Reads/sec", r"\Process(llama-server)\Page Faults/sec", r"\Process(llama-server)\Working Set", r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
                     # appended 2026-11-24 (plan 12.22): the free list itself, the paging counters and the kind of fault (columns 9-15)
                     r"\Memory\Free & Zero Page List Bytes", r"\Memory\Pages Output/sec", r"\Memory\Page Writes/sec", r"\Memory\Transition Faults/sec", r"\Memory\Demand Zero Faults/sec",
-                    r"\Memory\Transition Pages RePurposed/sec", r"\Paging File(_Total)\% Usage"]
+                    r"\Memory\Transition Pages RePurposed/sec", r"\Paging File(_Total)\% Usage", r"\Process(llama-server)\Private Bytes"]
         try:
             perf = subprocess.Popen(["typeperf", *counters, "-si", "1", "-o", a.out + ".perf.csv", "-y"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError as e:
@@ -173,7 +174,7 @@ def main():
                 extra = read_doc(SRC[1])[:int((a.append_tokens or 200) * CHARS_PER_TOKEN)].replace("\\", "/")
                 prompt = prompts_sent[-1] + res["requests"][-1]["content"] + "\n\nAdditional context for the next question: " + extra + "\n"
             prompts_sent.append(prompt)
-            cache_on = a.append_tokens > 0 or a.rollback_tokens > 0 or a.chat_turns > 0 or a.continue_generated
+            cache_on = a.append_tokens > 0 or a.rollback_tokens > 0 or a.chat_turns > 0 or a.continue_generated or a.cache_prompt
             if a.chat_turns > 0:
                 msgs = [{"role": "system", "content": "You are a helpful assistant."}]
                 per = int(a.tokens * CHARS_PER_TOKEN) // a.chat_turns

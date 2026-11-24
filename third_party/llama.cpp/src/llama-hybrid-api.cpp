@@ -5,6 +5,7 @@
 
 #ifdef LLAMA_LAYER_STREAMING
 #include "llama-moe-hybrid.h"
+#include "llama-hybrid-trim.h"        // the watcher's decisions (tested on the host: tests/test-layer-streaming-trim-gate.cpp)
 extern void (*llama_kv_lazy_pressure_cb)(llama_context * lctx, int64_t commit_bytes);   // llama-kv-cache.cpp
 extern void (*llama_hybrid_decode_hook)(llama_context * ctx, int32_t n_tokens);          // llama-context.cpp
 extern void (*llama_hybrid_batch_hook)(llama_context * ctx, const llama_batch & batch);   // llama-context.cpp
@@ -32,6 +33,7 @@ extern void (*llama_lm_stash_copy_hook)(int il, const char * const * srcs, const
 #endif
 #include <windows.h>
 #include <dbghelp.h>
+#include <psapi.h>
 #pragma comment(lib, "dbghelp.lib")
 #endif
 
@@ -440,21 +442,13 @@ static std::atomic<bool>    g_idle_on{false};
 // a megabyte count from the environment: digits only (a trailing unit such as 'GiB' is refused, atoll would have read '4GiB' as 4 MiB), at most half of the installed memory
 static int64_t hybrid_env_mib(const char * name) {
     const char * v = getenv(name);
-    if (v == nullptr || *v == '\0') {
-        return 0;
+    int64_t out = 0;
+    switch (llama_hybrid_parse_mib(v, llama_moe_hybrid_total_phys_impl(), &out)) {
+        case 2: LLAMA_LOG_WARN("hybrid-moe: %s=%s is not a number of MiB: ignored\n", name, v); break;
+        case 3: LLAMA_LOG_WARN("hybrid-moe: %s=%s MiB is more than half of the installed memory: ignored\n", name, v); break;
+        default: break;
     }
-    char * end = nullptr;
-    const long long n = strtoll(v, &end, 10);
-    if (end == v || (*end != '\0' && *end != ' ') || n < 0) {
-        LLAMA_LOG_WARN("hybrid-moe: %s=%s is not a number of MiB: ignored\n", name, v);
-        return 0;
-    }
-    const int64_t total = llama_moe_hybrid_total_phys_impl();
-    if (total > 0 && n > (long long) (total >> 21)) {
-        LLAMA_LOG_WARN("hybrid-moe: %s=%lld MiB is more than half of the installed memory: ignored\n", name, n);
-        return 0;
-    }
-    return (int64_t) n;
+    return out;
 }
 
 static int64_t hybrid_idle_now_us() {
@@ -468,18 +462,44 @@ static inline void hybrid_idle_touch() {
     }
 }
 
-static int64_t hybrid_idle_trim_now(const char * why, int64_t quiet_us) {
-    const int64_t a0 = llama_moe_hybrid_avail_phys_impl();
-    const int64_t us = g_trim_mode == 1 ? llama_moe_hybrid_trim_expert_ranges_impl() : llama_moe_hybrid_trim_working_set_impl();
-    const int64_t a1 = llama_moe_hybrid_avail_phys_impl();
+static int64_t g_trim_prev_end_us = 0;           // the end of the previous trim, any trigger
+static int64_t g_trim_min_avail   = INT64_MAX;   // the lowest available memory the watcher has seen since the previous trim
+
+// the working set and the PRIVATE working set (resident private pages: pinned, compute buffers, saved prompts...) of this process, -1 when unknown
+static void hybrid_ws_info(int64_t * ws, int64_t * pws) {
+    *ws = -1;
+    *pws = -1;
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX2 pmc = {};
+    pmc.cb = sizeof(pmc);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *) &pmc, sizeof(pmc))) {
+        *ws  = (int64_t) pmc.WorkingSetSize;
+        *pws = (int64_t) pmc.PrivateWorkingSetSize;
+    }
+#endif
+}
+
+static int64_t hybrid_idle_trim_now(const char * why, int64_t quiet_us, int64_t * trim_us_out = nullptr) {
+    int64_t ws0, pws0, ws1, pws1;
+    hybrid_ws_info(&ws0, &pws0);
+    const int64_t a0      = llama_moe_hybrid_avail_phys_impl();
+    const int64_t t_start = hybrid_idle_now_us();
+    const int64_t us      = g_trim_mode == 1 ? llama_moe_hybrid_trim_expert_ranges_impl() : llama_moe_hybrid_trim_working_set_impl();
+    const int64_t a1      = llama_moe_hybrid_avail_phys_impl();
+    hybrid_ws_info(&ws1, &pws1);
+    const double  since   = g_trim_prev_end_us > 0 ? (double) (t_start - g_trim_prev_end_us)/1e6 : -1.0;
+    const int64_t lowest  = g_trim_min_avail == INT64_MAX ? a0 : std::min<int64_t>(g_trim_min_avail, a0);
+    g_trim_prev_end_us = hybrid_idle_now_us();
+    g_trim_min_avail   = INT64_MAX;
+    if (trim_us_out != nullptr) {
+        *trim_us_out = us;
+    }
+    const double G = 1073741824.0;
     if (us < 0) {
         LLAMA_LOG_WARN("hybrid-moe: idle trim: the trim FAILED (%s, code %lld), available %lld MiB\n", why, (long long) us, (long long) (a0 >> 20));
     } else {
-        if (quiet_us > 0) {
-            LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms (%s, %.1f s after the trigger), available %lld -> %lld MiB\n", (double) us/1000.0, why, (double) quiet_us/1e6, (long long) (a0 >> 20), (long long) (a1 >> 20));
-        } else {
-            LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms (%s), available %lld -> %lld MiB\n", (double) us/1000.0, why, (long long) (a0 >> 20), (long long) (a1 >> 20));
-        }
+        LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms (%s%s), available %lld -> %lld MiB, working set %.1f -> %.1f GiB (private %.1f -> %.1f GiB), %.1f s since the previous trim, lowest available %lld MiB\n",
+                       (double) us/1000.0, why, quiet_us > 0 ? ", after the trigger" : "", (long long) (a0 >> 20), (long long) (a1 >> 20), (double) ws0/G, (double) ws1/G, (double) pws0/G, (double) pws1/G, since, (long long) (lowest >> 20));
     }
     return a1;
 }
@@ -489,31 +509,43 @@ static void hybrid_idle_watch(double idle_s) {
     LLAMA_LOG_WARN("hybrid-moe: idle trim: on, points %d (1 = between requests after %.1f s of quiet while the server reports every slot idle, 2 = %.1f s after a pass begins, 4 = %.1f s after a pass ends)\n", g_trim_pts, idle_s, (double) g_trim_delay_us/1e6, (double) g_trim_delay_us/1e6);
     while (!g_idle_stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        const int64_t at = g_trim_at_us.load();
-        if (at != 0 && hybrid_idle_now_us() >= at) {
-            g_trim_at_us.store(0);
-            hybrid_idle_trim_now("pass boundary", g_trim_delay_us);
-            continue;
+        llama_hybrid_trim_in s;
+        s.now_us        = hybrid_idle_now_us();
+        s.timed_at_us   = g_trim_at_us.load();
+        s.thr_bytes     = g_trim_avail_mib*1048576;
+        s.avail_bytes   = s.thr_bytes > 0 ? llama_moe_hybrid_avail_phys_impl() : -1;      // read every tick when the pressure trigger is on: the lowest value since the last trim is logged and a recovery ends a back-off
+        if (s.avail_bytes >= 0) {
+            g_trim_min_avail = std::min<int64_t>(g_trim_min_avail, s.avail_bytes);
+            llama_hybrid_trim_forgive(s.avail_bytes, s.thr_bytes, &g_trim_cool_len_us, &g_trim_cool_us, g_trim_prev_end_us);
         }
-        if (g_trim_avail_mib > 0 && hybrid_idle_now_us() >= g_trim_cool_us) {
-            const int64_t av = llama_moe_hybrid_avail_phys_impl();
-            if (av >= 0 && av < g_trim_avail_mib*1048576) {
-                const int64_t after = hybrid_idle_trim_now("low available memory", 0);
-                // 10 s between trims; when a trim leaves the available memory below the threshold anyway the gap doubles up to 2 minutes (another process holds the memory), and returns to 10 s once a trim works
-                g_trim_cool_len_us = (after >= 0 && after < g_trim_avail_mib*1048576) ? std::min<int64_t>(g_trim_cool_len_us*2, 120000000) : 10000000;
+        s.cool_until_us = g_trim_cool_us;
+        s.pts           = g_trim_pts;
+        s.dirty         = g_idle_dirty.load();
+        s.lm_pending    = llama_lm_prefill_pending;
+        s.srv_busy      = g_srv_busy.load();
+        s.last_touch_us = g_idle_last_us.load();
+        s.idle_us       = idle_us;
+        switch (llama_hybrid_trim_decide(s)) {
+            case LLAMA_HYBRID_TRIM_TIMED:
+                g_trim_at_us.store(0);
+                hybrid_idle_trim_now("pass boundary", g_trim_delay_us);
+                break;
+            case LLAMA_HYBRID_TRIM_PRESSURE: {
+                int64_t trim_us = 0;
+                const int64_t after = hybrid_idle_trim_now("low available memory", 0, &trim_us);
+                // 10 s between trims and at least 3 times the trim's own duration (a duty cycle of at most 25%); when a trim leaves the available memory below the threshold anyway the gap doubles up to 2 minutes
+                // (another process holds the memory) and is forgotten once the memory has recovered to twice the threshold
+                g_trim_cool_len_us = llama_hybrid_trim_cool_gap(after, s.thr_bytes, g_trim_cool_len_us, trim_us);
                 g_trim_cool_us     = hybrid_idle_now_us() + g_trim_cool_len_us;
-                continue;
+                break;
             }
+            case LLAMA_HYBRID_TRIM_IDLE:
+                g_idle_dirty.store(false);
+                hybrid_idle_trim_now("idle", s.now_us - s.last_touch_us);
+                break;
+            default:
+                break;
         }
-        if ((g_trim_pts & 1) == 0 || !g_idle_dirty.load() || llama_lm_prefill_pending || g_srv_busy.load() == 1) {
-            continue;      // point 1 is off, nothing happened since the last trim, a pass is pending, or the server says a slot is processing
-        }
-        const int64_t quiet = hybrid_idle_now_us() - g_idle_last_us.load();
-        if (quiet < idle_us) {
-            continue;
-        }
-        g_idle_dirty.store(false);
-        hybrid_idle_trim_now("idle", quiet);
     }
 }
 

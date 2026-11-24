@@ -31,13 +31,37 @@ def main():
     ap.add_argument("--stop-file", required=True)
     ap.add_argument("--min-avail-gib", type=float, default=6.0)
     ap.add_argument("--max-seconds", type=float, default=7200.0)
+    ap.add_argument("--lock", action="store_true", help="LOCK the pages (VirtualLock after raising the minimum working set): the memory is really taken from the machine and Windows cannot trim or page it out, a closer stand-in for a smaller RAM than the default pageable ballast")
     a = ap.parse_args()
     if os.path.exists(a.stop_file):
         os.remove(a.stop_file)
     held = []
     step = 1 << 30
     got = 0.0
-    while got < a.gib:
+    if a.lock:
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.VirtualAlloc.restype = ctypes.c_void_p
+        k.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
+        k.VirtualLock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        k.SetProcessWorkingSetSizeEx.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_ulong]
+        total = int(a.gib * (1 << 30))
+        # a locked page counts against the minimum working set: raise it (a plain user may, SeIncreaseWorkingSetPrivilege is granted to Users by default)
+        if not k.SetProcessWorkingSetSizeEx(k.GetCurrentProcess(), total + (256 << 20), total + (512 << 20), 0x1 | 0x8):   # HARDWS_MIN_ENABLE | HARDWS_MAX_DISABLE
+            print("ballast: SetProcessWorkingSetSizeEx failed (error %d): cannot lock" % ctypes.get_last_error(), flush=True)
+            return
+        while got < a.gib:
+            if avail_gib() - 1.0 < a.min_avail_gib:
+                print("ballast: stopping at %.0f GiB, the next GiB would leave less than %.1f GiB available" % (got, a.min_avail_gib), flush=True)
+                break
+            p = k.VirtualAlloc(None, step, 0x3000, 0x04)       # MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE
+            if not p or not k.VirtualLock(p, step):
+                print("ballast: VirtualLock of GiB %.0f failed (error %d)" % (got, ctypes.get_last_error()), flush=True)
+                break
+            ctypes.memset(p, 1, step)
+            held.append(p)
+            got += 1.0
+    while got < a.gib and not a.lock:
         if avail_gib() - 1.0 < a.min_avail_gib:
             print("ballast: stopping at %.0f GiB, the next GiB would leave less than %.1f GiB available" % (got, a.min_avail_gib), flush=True)
             break

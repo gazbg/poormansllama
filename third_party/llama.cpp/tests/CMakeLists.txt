@@ -527,6 +527,11 @@ if (LLAMA_LAYER_STREAMING)
     llama_build_and_test(test-layer-streaming-epf-gate.cpp)
     target_compile_definitions(test-layer-streaming-epf-gate PRIVATE LLAMA_LAYER_STREAMING)
 
+    # Plan 12.23 (the final audit: no test covered the working-set trim watcher): host-only proof of the watcher's decisions (src/llama-hybrid-trim.h): the three triggers, their order,
+    # the back-off against a bystander, a simulated session and the environment parse, with negative controls. No OS call, no model.
+    llama_build_and_test(test-layer-streaming-trim-gate.cpp)
+    target_compile_definitions(test-layer-streaming-trim-gate PRIVATE LLAMA_LAYER_STREAMING)
+
     # G14: host-only BITWISE equivalence of the lean host expert leg of the
     # hybrid MoE decode (src/llama-moe-lean.h) against the ggml graph it
     # replaces, over the quantization types a model may use, every miss count,
