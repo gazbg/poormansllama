@@ -51,6 +51,7 @@ void llama_moe_hybrid_set_keep_stats(bool keep);
 // G31s: ids == nullptr: report the engine's geometry; otherwise fold the routing of K prompt tokens (ids [K][n_layer][n_used], -1 = none) into the popularity statistics. False when there is no engine.
 bool llama_moe_hybrid_seed_impl(const int32_t * ids, int K, int * n_layer, int * n_used);
 int64_t llama_moe_hybrid_trim_working_set_impl();
+int64_t llama_moe_hybrid_trim_expert_ranges_impl();      // unlocks (removes from the working set) only the mapped host expert pages
 // the popularity scores of every layer (n_layer x n_expert doubles, engine layer order): get copies them out, set replaces them (both join the helper thread that reads them first); false without exactly one engine or on a size mismatch
 bool llama_moe_hybrid_scores_impl(std::vector<double> * get, const std::vector<double> * set, int * n_layer, int * n_expert);
 // T-HX-12 stash (pinned copies of the experts of the next regrow, taken from the pass's resident banks): begin before a pass, copy per layer from the pass's bank reader, poll between decodes

@@ -426,6 +426,9 @@ static std::thread *        g_idle_th = nullptr;      // heap, never destroyed a
 static std::atomic<int64_t> g_trim_at_us{0};          // a timed trim armed by a pass boundary (points 2 and 4 below), 0 = none
 static int                  g_trim_pts      = 1;      // LLAMA_HYBRID_IDLE_TRIM_POINTS, a bit mask of the moments at which the working set is trimmed: 1 = between requests (every slot idle for the quiet time), 2 = the delay after a pass BEGINS, 4 = the delay after a pass ENDS (2 and 4 ignore the busy state). Default 1
 static int64_t              g_trim_delay_us = 1000000; // LLAMA_HYBRID_IDLE_TRIM_DELAY_S for points 2 and 4 (the heartbeat version of rounds 98-103 trimmed 1.0-1.1 s after those boundaries)
+static int                  g_trim_mode     = 0;      // LLAMA_HYBRID_IDLE_TRIM_MODE: 0 = SetProcessWorkingSetSize(-1,-1) on the whole process, 1 = VirtualUnlock over the mapped host expert pages only
+static int64_t              g_trim_avail_mib = 0;     // LLAMA_HYBRID_TRIM_AVAIL_MIB: also trim whenever the machine's available memory falls below this (checked every 100 ms, at most once per 10 s), whatever the server is doing
+static int64_t              g_trim_cool_us  = 0;
 static std::atomic<int>     g_srv_busy{-1};           // -1: the server never said (decode-hook heartbeat only); 0: every slot idle; 1: a slot is processing
 static std::atomic<bool>    g_idle_started{false};
 static std::atomic<bool>    g_idle_stop{false};
@@ -446,7 +449,7 @@ static inline void hybrid_idle_touch() {
 
 static void hybrid_idle_trim_now(const char * why, int64_t quiet_us) {
     const int64_t a0 = llama_moe_hybrid_avail_phys_impl();
-    const int64_t us = llama_moe_hybrid_trim_working_set_impl();
+    const int64_t us = g_trim_mode == 1 ? llama_moe_hybrid_trim_expert_ranges_impl() : llama_moe_hybrid_trim_working_set_impl();
     LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms (%s, %.1f s after the trigger), available %lld -> %lld MiB\n", (double) us/1000.0, why, (double) quiet_us/1e6, (long long) (a0 >> 20), (long long) (llama_moe_hybrid_avail_phys_impl() >> 20));
 }
 
@@ -460,6 +463,14 @@ static void hybrid_idle_watch(double idle_s) {
             g_trim_at_us.store(0);
             hybrid_idle_trim_now("pass boundary", g_trim_delay_us);
             continue;
+        }
+        if (g_trim_avail_mib > 0 && hybrid_idle_now_us() >= g_trim_cool_us) {
+            const int64_t av = llama_moe_hybrid_avail_phys_impl();
+            if (av >= 0 && av < g_trim_avail_mib*1048576) {
+                g_trim_cool_us = hybrid_idle_now_us() + 10000000;
+                hybrid_idle_trim_now("low available memory", 0);
+                continue;
+            }
         }
         if ((g_trim_pts & 1) == 0 || !g_idle_dirty.load() || llama_lm_prefill_pending || g_srv_busy.load() == 1) {
             continue;      // point 1 is off, nothing happened since the last trim, a pass is pending, or the server says a slot is processing
@@ -653,15 +664,26 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
         }
     }
 #endif
-    if (const char * it = getenv("LLAMA_HYBRID_IDLE_TRIM_S"); it != nullptr && atof(it) > 0.0 && !g_idle_started.exchange(true)) {
+    if (const char * m = getenv("LLAMA_HYBRID_WS_MAX_GIB"); m != nullptr && atof(m) > 0.0) {
+        // a SOFT working-set maximum: the memory manager trims the process back to it when memory is short, and lets it grow beyond it when memory is plentiful
+        const SIZE_T mx = (SIZE_T) (atof(m)*1073741824.0);
+        const BOOL   ok = SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T) (256ull << 20), mx, QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
+        LLAMA_LOG_WARN("hybrid-moe: soft working-set maximum %.1f GiB: %s (error %lu)\n", atof(m), ok ? "set" : "FAILED", ok ? 0UL : (unsigned long) GetLastError());
+    }
+    // the watcher runs when either trigger is asked for: LLAMA_HYBRID_IDLE_TRIM_S (between requests, points 1/2/4) or LLAMA_HYBRID_TRIM_AVAIL_MIB (whenever the available memory is low; measured best at 4096 on a 61.7 GiB machine, plan 12.18-12.19)
+    const double  idle_s_env = getenv("LLAMA_HYBRID_IDLE_TRIM_S") != nullptr ? atof(getenv("LLAMA_HYBRID_IDLE_TRIM_S")) : 0.0;
+    const int64_t avail_env  = getenv("LLAMA_HYBRID_TRIM_AVAIL_MIB") != nullptr ? atoll(getenv("LLAMA_HYBRID_TRIM_AVAIL_MIB")) : 0;
+    if ((idle_s_env > 0.0 || avail_env > 0) && !g_idle_started.exchange(true)) {
         g_idle_stop = false;
         g_idle_on   = true;
-        g_trim_pts      = getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS")) : 1;
+        g_trim_mode      = getenv("LLAMA_HYBRID_IDLE_TRIM_MODE") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_MODE")) : 0;
+        g_trim_avail_mib = getenv("LLAMA_HYBRID_TRIM_AVAIL_MIB") != nullptr ? atoll(getenv("LLAMA_HYBRID_TRIM_AVAIL_MIB")) : 0;
+        g_trim_pts      = getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS")) : (idle_s_env > 0.0 ? 1 : 0);      // the pressure trigger alone leaves the boundary points off
         g_trim_delay_us = getenv("LLAMA_HYBRID_IDLE_TRIM_DELAY_S") != nullptr ? (int64_t) (std::max(0.0, atof(getenv("LLAMA_HYBRID_IDLE_TRIM_DELAY_S")))*1e6) : 1000000;
         g_trim_at_us.store(0);
         hybrid_idle_touch();
         llama_hybrid_decode_hook = hybrid_decode_hook;
-        g_idle_th = new std::thread(hybrid_idle_watch, std::max(0.5, atof(it)));      // not below 0.5 s: a smaller value would trim between the tokens of a decode
+        g_idle_th = new std::thread(hybrid_idle_watch, std::max(0.5, idle_s_env > 0.0 ? idle_s_env : 1.0));      // not below 0.5 s: a smaller value would trim between the tokens of a decode
     }
     if (const char * w = getenv("LLAMA_HYBRID_FREE_WATCH_MS"); w != nullptr && atoi(w) > 0 && !g_watch_started.exchange(true)) {
         g_watch_stop = false;

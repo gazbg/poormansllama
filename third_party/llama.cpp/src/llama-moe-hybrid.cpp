@@ -116,6 +116,9 @@ using moe_clock = std::chrono::steady_clock;
 
 constexpr int MOE_HYBRID_K = 8; // candidate pairs per layer and token
 
+// the page-aligned ranges of the host (mapped) expert tensors, merged: filled by the engine's constructor, read by the trim that unlocks only these pages (llama_moe_hybrid_trim_expert_ranges_impl)
+static std::vector<std::pair<uintptr_t, uintptr_t>> g_moe_hybrid_host_ranges;
+
 static double moe_hybrid_us(moe_clock::time_point t0) {
     return std::chrono::duration<double, std::micro>(moe_clock::now() - t0).count();
 }
@@ -1131,6 +1134,10 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
         if (!pin_all) {
             LLAMA_LOG_WARN("%s: moe_hybrid: the host expert ranges are %.1f GiB, above the pin budget of %.1f GiB (LLAMA_MOE_HYBRID_PIN_MIB): nothing is page-locked, "
                            "promotions copy from pageable memory\n", __func__, (double) merged_bytes/1073741824.0, (double) pin_budget/1073741824.0);
+        }
+        g_moe_hybrid_host_ranges.clear();
+        for (const range & r : merged) {
+            g_moe_hybrid_host_ranges.push_back({ r.lo, r.hi });
         }
         for (const range & r : merged) {
             if (!pin_all) {
@@ -3827,6 +3834,22 @@ bool llama_moe_hybrid_scores_impl(std::vector<double> * get, const std::vector<d
 // T-HX-8: hand the process's resident pages (the expert pages the host leg faulted in through the model mapping) back to the standby list, so that the next big reader (the layer-major pass)
 // finds free memory at once instead of waiting for the working-set trimmer; the pages stay in the cache and a later decode takes them back with soft faults. Returns the time taken in us.
 // Returns -2 when the call failed.
+// VirtualUnlock on pages that are not locked removes them from the working set (the documented side effect: it fails with ERROR_NOT_LOCKED): the file-backed expert pages only, the private memory stays
+int64_t llama_moe_hybrid_trim_expert_ranges_impl() {
+#ifdef _WIN32
+    if (g_moe_hybrid_host_ranges.empty()) {
+        return -3;
+    }
+    const auto t0 = moe_clock::now();
+    for (const auto & r : g_moe_hybrid_host_ranges) {
+        VirtualUnlock((LPVOID) r.first, (SIZE_T) (r.second - r.first));
+    }
+    return (int64_t) moe_hybrid_us(t0);
+#else
+    return 0;
+#endif
+}
+
 int64_t llama_moe_hybrid_trim_working_set_impl() {
 #ifdef _WIN32
     const auto t0 = moe_clock::now();
