@@ -851,3 +851,40 @@ All runs: 10k tokens, A B A, flags off, `--ctx-checkpoints 0`, `--perf`, same ma
 - **Decision D-HX-35 (autonomous, reversible):** the recommended opt-in form stays the whole-process pressure trigger, `LLAMA_HYBRID_TRIM_AVAIL_MIB=4096` (machine-specific; sweep it on another machine); the hard cap is the no-thread alternative (`LLAMA_HYBRID_WS_MAX_GIB=40..44` with `LLAMA_HYBRID_WS_MAX_HARD=1`, about half the gain); `MODE=1` is not recommended; the soft cap does nothing. Defaults unchanged (off).
 - **Validation on the fixed sources:** host suite 79/79; `test-moe-hybrid-dup-ids` 80 checks, 0 failures; the final-form sanity run `p111-a4g` and the reference `p112-a4g3` ran without error.
 - **Open, not run:** the ETW capture (the direct test of the stall cause), a combination of a hard cap near 46 GiB with a lower-threshold trigger, other machines and RAM sizes, np > 1, long decodes beyond 400 tokens, the cost to other processes and the pagefile with a large private memory (`--no-mmap`, large `--cache-ram`).
+
+### 12.21 The remaining open items (round 114, bin-srv67; 14 runs, 3.3 h; decision D-HX-36)
+
+**A. The mechanism with per-thread wait reasons (no administrator rights, so no ETW: `tools/dsv4-probe/thread_sampler.py`, `NtQuerySystemInformation(SystemProcessInformation)` at ~19 Hz next to a control and a 4096 run, 400-token decodes).** Pre-registered reading: free-page shortages would show threads waiting with FreePage / PageIn / WrFreePage / WrPageIn / WrVirtualMemory / WrPageOut inside the stall windows and not outside them. **Result: not supported at the thread level.**
+
+| control `p114-A-n6` (1,560 stall samples, 4,694 other decode samples) | in a stall window | outside |
+|---|---|---|
+| samples with any thread in a memory wait reason | 10% | 3% |
+| mean threads waiting in WrPageIn | 0.1 | 0.0 |
+| available memory | 312 MiB | 1,274 MiB |
+| hard faults/s, page faults/s | 6.4k, 81k | 15.2k, 197k |
+| threads running or ready | 13.7 | 10.7 |
+| threads in Executive wait | 2.3 | 5.3 |
+
+The ~44 threads in wait reason 37 (WrAlertByThreadId) are the parked worker threads of the pool. So: during a stall the available memory is at the floor and the fault rate falls to 40%, but no memory-manager wait reason dominates the threads' states (a soft fault that waits for free pages is not necessarily reported as a PageIn wait), more threads run (the host-leg workers spin), and **in the trimmed run `p114-A-a4g4` the few remaining stalls (213 samples) happen at 6.0 GiB available**: a second kind of stall exists that the trim does not touch. The mechanism therefore stays a correlation between stalls and an empty free list; it is not proven, and the ETW capture (administrator rights) is still the direct test.
+
+**B. A smaller machine, emulated (a 12 GiB bystander for the whole run, `ram_ballast.py`; 400-token decodes):** control 169.0 / 161.8 / 159.6 s; 2048: 147.4 / 139.2 / 136.7 s; **4096: 135.3 / 129.1 / 149.1 s**; 6144: 142.1 / 134.7 / 138.9 s. Every threshold still helps (means over the three requests: control 163.5 s, 2048 141.1 s (-13.7%), 4096 137.8 s (-15.7%), 6144 138.6 s (-15.2%)); the optimum does not move visibly, 4096 stays at the front or tied; single runs per arm, so no ordering among the three is claimed.
+
+**C. Longer decodes (sequence A, B; 1,200-token decodes at 10k): control 378.4 / 355.7 s with 28 and 47 stalls (71 s and 103 s of stall time) against 4096: 279.0 / 295.1 s with 0 and 2 stalls (0 and 6.6 s): -99.4 s (-26.3%) and -60.6 s (-17.0%)**, 18 trims in the run (passes 49.2-49.3 s). The pressure trigger keeps working over a long decode, where the boundary trims faded; the gain is a rate (about 0.1 s per generated token at this size), not a one-off.
+
+**D. Second pairs (4096):** 50k (100-token decodes): control 161.0 / 146.4 / 169.5 s against 150.5 / 130.0 / 169.6 s: -10.5 / -16.4 / +0.1 s; both runs had a slow third pass (127.8 s control, 134.1 s trigger: an unexplained pass slowdown in the 50k runs, the control's modified list 4.6 GiB, the trigger's 7.5 GiB), so request 3 carries no information; with the first pair (2048) requests 1 and 2 gain 8-10 s and 12-16 s in both pairs. 100k: control 284.1 / 292.1 / 279.8 s against 272.1 / 281.7 / 271.3 s: **-12.0 / -10.4 / -8.5 s (-4.2%, -3.6%, -3.0%)**; with the first pair all six requests gain (-3.5% to -4.7% on four of them, -1.6% on one), the mean of the six is about -3.6%, passes within 0.6%.
+
+**E. Threshold replicates, 10k, 400-token decodes (run means over request 1 / 2 / 3; controls: six runs, 164.9 / 156.3 (one 194.6 s outlier excluded) / 165.6 s):**
+
+| `TRIM_AVAIL_MIB` | runs | request 1 / 2 / 3 (s) | gain over the controls |
+|---|---|---|---|
+| 1024 | 2 | 159.3 / 135.0 / 144.2 | -5.6 / -21.3 / -21.4 s |
+| 2048 | 3 | 150.3 / 136.0 / 144.4 | -14.6 / -20.3 / -21.2 s |
+| **4096** | **5** | **137.0 / 128.4 / 131.0** | **-27.9 / -27.9 / -34.6 s (-16.9%, -17.8%, -20.9%)** |
+| 6144 | 2 | 147.7 / 135.2 / 141.2 | -17.2 / -21.1 / -24.4 s |
+| 8192 | 1 | 146.3 / 136.4 / 135.9 | -18.6 / -19.9 / -29.7 s |
+
+4096 is the best of the five thresholds on all three requests, with the most runs behind it; 6144 and 1024 repeated their first results (stalls 0 at 6144, 2-5 per request at 1024).
+
+- **Not run, with reasons:** `np > 1` (the V4.1 harness is single-stream; a concurrent client for this model does not exist, `tools/server_mt.py` targets the Qwen server), the ETW capture (administrator rights are needed and are not taken), a second RAM size on real hardware (only the 12 GiB bystander emulation), pagefile counters (the modified page list was recorded: 0.3-13 GiB peaks in controls and trigger runs alike), decodes beyond 1,200 tokens.
+- **Decision D-HX-36 (autonomous, reversible):** the recommendation stands (`LLAMA_HYBRID_TRIM_AVAIL_MIB=4096`, opt-in, default off) and is stronger for long decodes (-17 to -26% at 1,200 tokens); the stopping rule of D-HX-26 is applied again: remaining items need administrator rights, other hardware or a concurrent client, none of which this session has.
+- **Requirements for the value to hold (final):** Windows; a mapped model much larger than RAM (here 132 GB on 61.7 GiB) so that the working set fills the machine; a threshold swept on the machine (4096 MiB here, robust to a 12 GiB bystander); decodes long enough for stalls to matter (the gain grows with the decode: -9% at 100 tokens, -17 to -22% at 400, -17 to -26% at 1,200) and shrinks with the prompt (-7% at 50k, -3.6% at 100k); each trim costs 5-7.6 s of background work, 18 trims in a 12-minute run; unmeasured: other hardware, np > 1, the cost to other processes.
