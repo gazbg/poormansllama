@@ -129,6 +129,17 @@ def main():
         except OSError as e:
             print(f"typeperf not started: {e}")
     srv = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
+    if sys.platform == "win32" and os.environ.get("SERVER_AFFINITY_MASK"):
+        # an emulated smaller CPU (plan 12.29, audit): the process may use only these logical CPUs; its threads inherit the mask and the engine sizes its team from the physical cores it may use
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        hp = k32.OpenProcess(0x0200 | 0x0400, False, srv.pid)
+        mask = int(os.environ["SERVER_AFFINITY_MASK"], 16)
+        ok = bool(hp) and bool(k32.SetProcessAffinityMask(ctypes.c_void_p(hp), ctypes.c_size_t(mask)))
+        print(f"server affinity mask 0x{mask:x}: {'set' if ok else 'FAILED'}")
+        if hp:
+            k32.CloseHandle(ctypes.c_void_p(hp))
     rc = 2
     res = {"cmd": cmd, "tokens_target": a.tokens, "depth": a.depth}
     try:

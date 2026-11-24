@@ -444,7 +444,7 @@ struct moe_hybrid_engine {
     int                           xd_ntok = 0;
     std::string                   xd_path;
     int                           scan_mult = 1;        // token rows of the step the pairs will overlap: the promotion budget B is per token, so a verify step promotes up to B*scan_mult
-    int                           scan_cpu  = 20;       // LLAMA_MOE_HYBRID_SCAN_CPU: logical CPU of the helper (-1 = unpinned); 20 is on the second CCD, away from the engine's CPUs 0,2,..,14
+    int                           scan_cpu  = 20;       // LLAMA_MOE_HYBRID_SCAN_CPU: logical CPU of the helper (-1 = unpinned); 20 was chosen on the second CCD, away from the engine's CPUs 0,2,..,14 of the first versions; the default team list (2,4,...,30) now includes CPU 20, and the helper is only used with LLAMA_MOE_HYBRID_SCAN > 0
     std::vector<moe_hybrid_pair>  scan_out;
     bool                          scan_have = false;    // main thread only: scan_out holds (or will hold, after the join) a result not yet applied
     std::thread                   scan_th;
@@ -2190,10 +2190,15 @@ void moe_hybrid_engine::run(std::promise<std::string> ready) {
             const auto pin = [pin_mode](int cpu_id) {
 #ifdef _WIN32
                 if (cpu_id >= 0 && cpu_id < 64) {
+                    static std::atomic<int> n_failed{0};      // reported once: a hint or a mask the OS refused (a CPU outside the process affinity, a processor group)
+                    bool ok = true;
                     if (pin_mode == 1) {
-                        SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cpu_id);
+                        ok = SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cpu_id) != 0;
                     } else if (pin_mode == 2) {
-                        SetThreadIdealProcessor(GetCurrentThread(), (DWORD) cpu_id);
+                        ok = SetThreadIdealProcessor(GetCurrentThread(), (DWORD) cpu_id) != (DWORD) -1;
+                    }
+                    if (!ok && n_failed.fetch_add(1) == 0) {
+                        LLAMA_LOG_WARN("moe_hybrid: the lean team's affinity call (mode %d) failed for logical CPU %d (error %lu); further failures are not reported\n", pin_mode, cpu_id, (unsigned long) GetLastError());
                     }
                 }
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -2203,7 +2208,9 @@ void moe_hybrid_engine::run(std::promise<std::string> ready) {
             };
             lean_team = std::make_unique<moe_lean::team>((int) cpus.size(), n_embd, lean_n_ff, lean_pf_k > 0 ? n_expert : 0, [cpus, pin](int ith) { pin(cpus[(size_t) ith - 1]); }, lean_spin_us, lean_prof != 0);
             pin(cpus.back()); // the engine thread is thread 0 of the team
+#ifdef _WIN32
             LLAMA_LOG_WARN("%s: moe_hybrid: lean team affinity mode %d (2 = ideal processor, 1 = hard mask, 0 = none; LLAMA_MOE_HYBRID_LEAN_PIN)\n", __func__, pin_mode);
+#endif
             lean_team->set_stall_logger((double) moe_hybrid_env_int("LLAMA_MOE_HYBRID_LEAN_STALL_US", 3000), [](const char * s) { LLAMA_LOG_WARN("%s\n", s); });
             lean_y.assign((size_t) n_embd, 0.0f);
             std::string list;
