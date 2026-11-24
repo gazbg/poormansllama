@@ -35,8 +35,7 @@ def main():
     ap.add_argument("--request-timeout", type=int, default=3600)
     ap.add_argument("--long", action="store_true")
     ap.add_argument("--perf", action="store_true")
-    ap.add_argument("--hybrid-log", default="")
-    a, _unknown = ap.parse_known_args()
+    a = ap.parse_args()
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     cmd = [a.exe, "-m", a.model, "--port", str(a.port), "-c", str(a.ctx)] + shlex.split(a.server_args, posix=False)
     env = dict(os.environ)
@@ -76,7 +75,11 @@ def main():
             def worker(cid):
                 body = {"prompt": prompts[cid], "n_predict": a.n_predict, "temperature": 0, "cache_prompt": False}
                 t1 = time.time()
-                st, d = sn.http(base + "/completion", body, timeout=a.request_timeout)
+                try:
+                    st, d = sn.http(base + "/completion", body, timeout=a.request_timeout)
+                except Exception as e:      # a failed request is recorded, not swallowed by the thread
+                    out[cid] = {"wall_s": round(time.time() - t1, 2), "error": str(e)}
+                    return
                 t = d.get("timings", {})
                 out[cid] = {"wall_s": round(time.time() - t1, 2), "prompt_n": t.get("prompt_n"), "prompt_ms": t.get("prompt_ms"), "predicted_n": t.get("predicted_n"),
                             "predicted_per_second": t.get("predicted_per_second"), "status": st, "content": d.get("content", "")[:160]}
@@ -88,6 +91,11 @@ def main():
             for th in ths:
                 th.join()
             res["rounds"].append({"round": r + 1, "wall_s": round(time.time() - t_round, 2), "A": out.get("A"), "B": out.get("B")})
+            json.dump(res, open(a.out + ".json", "w", encoding="utf-8"), indent=1, ensure_ascii=True)      # after every round: a killed run keeps its results
+            if any("error" in (out.get(c) or {}) for c in "AB"):
+                res["error"] = "a request failed"
+                rc = 2
+                break
             print("round %d: wall %.1f s | A %s s %s tok | B %s s %s tok" % (r + 1, time.time() - t_round, out.get("A", {}).get("wall_s"), out.get("A", {}).get("predicted_n"),
                                                                        out.get("B", {}).get("wall_s"), out.get("B", {}).get("predicted_n")))
             time.sleep(1.0)

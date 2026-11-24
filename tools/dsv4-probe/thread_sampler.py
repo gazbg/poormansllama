@@ -5,7 +5,7 @@
   python -I tools/dsv4-probe/thread_sampler.py --name llama-server.exe --out build/dsv4-probe/srv/<tag>.threads.jsonl --stop-file <file> --hz 20
 
 One JSON line per sample: t (epoch seconds), avail (MiB), ws (bytes), prv (private bytes), pf (page faults, cumulative), hf (hard faults, cumulative), run (threads running or ready),
-wr ({wait reason: number of waiting threads}), top (the up to 6 non-spin waiters as [tid, reason, wait ms]). Waits until the process exists; stops when the stop file exists or the process is gone.
+wr ({wait reason: number of waiting threads}), top (the up to 6 threads in a memory wait as [tid, reason]). Waits until the process exists; stops when the stop file exists or the process is gone.
 Wait reasons (KWAIT_REASON): 0 Executive, 1 FreePage, 2 PageIn, 3 PoolAllocation, 4 DelayExecution, 5 Suspended, 6 UserRequest, 7 WrExecutive, 8 WrFreePage, 9 WrPageIn, 10 WrPoolAllocation, 11 WrDelayExecution,
 12 WrSuspended, 13 WrUserRequest, 14 WrEventPair, 15 WrQueue, 16 WrLpcReceive, 17 WrLpcReply, 18 WrVirtualMemory, 19 WrPageOut, 20 WrRendezvous.
 """
@@ -95,8 +95,8 @@ def sample(raw, off):
             run += 1
         elif state == 5:
             wr[reason] = wr.get(reason, 0) + 1
-            if wait_ms > 200 and len(top) < 6:
-                top.append([int(tid), int(reason), int(wait_ms)])
+            if reason in (1, 2, 8, 9, 18, 19) and len(top) < 6:      # the memory waits only (WaitTime is an absolute tick count, not a duration: it is not recorded)
+                top.append([int(tid), int(reason)])
     return {"ws": ws, "prv": prv, "pf": pf, "hf": hf, "run": run, "wr": wr, "top": top}
 
 

@@ -437,6 +437,26 @@ static std::atomic<int64_t> g_idle_last_us{0};
 static std::atomic<bool>    g_idle_dirty{false};
 static std::atomic<bool>    g_idle_on{false};
 
+// a megabyte count from the environment: digits only (a trailing unit such as 'GiB' is refused, atoll would have read '4GiB' as 4 MiB), at most half of the installed memory
+static int64_t hybrid_env_mib(const char * name) {
+    const char * v = getenv(name);
+    if (v == nullptr || *v == '\0') {
+        return 0;
+    }
+    char * end = nullptr;
+    const long long n = strtoll(v, &end, 10);
+    if (end == v || (*end != '\0' && *end != ' ') || n < 0) {
+        LLAMA_LOG_WARN("hybrid-moe: %s=%s is not a number of MiB: ignored\n", name, v);
+        return 0;
+    }
+    const int64_t total = llama_moe_hybrid_total_phys_impl();
+    if (total > 0 && n > (long long) (total >> 21)) {
+        LLAMA_LOG_WARN("hybrid-moe: %s=%lld MiB is more than half of the installed memory: ignored\n", name, n);
+        return 0;
+    }
+    return (int64_t) n;
+}
+
 static int64_t hybrid_idle_now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -455,7 +475,11 @@ static int64_t hybrid_idle_trim_now(const char * why, int64_t quiet_us) {
     if (us < 0) {
         LLAMA_LOG_WARN("hybrid-moe: idle trim: the trim FAILED (%s, code %lld), available %lld MiB\n", why, (long long) us, (long long) (a0 >> 20));
     } else {
-        LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms (%s, %.1f s after the trigger), available %lld -> %lld MiB\n", (double) us/1000.0, why, (double) quiet_us/1e6, (long long) (a0 >> 20), (long long) (a1 >> 20));
+        if (quiet_us > 0) {
+            LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms (%s, %.1f s after the trigger), available %lld -> %lld MiB\n", (double) us/1000.0, why, (double) quiet_us/1e6, (long long) (a0 >> 20), (long long) (a1 >> 20));
+        } else {
+            LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms (%s), available %lld -> %lld MiB\n", (double) us/1000.0, why, (long long) (a0 >> 20), (long long) (a1 >> 20));
+        }
     }
     return a1;
 }
@@ -684,12 +708,12 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
 #endif
     // the watcher runs when either trigger is asked for: LLAMA_HYBRID_IDLE_TRIM_S (between requests, points 1/2/4) or LLAMA_HYBRID_TRIM_AVAIL_MIB (whenever the available memory is low; measured best at 4096 on a 61.7 GiB machine, plan 12.18-12.19)
     const double  idle_s_env = getenv("LLAMA_HYBRID_IDLE_TRIM_S") != nullptr ? atof(getenv("LLAMA_HYBRID_IDLE_TRIM_S")) : 0.0;
-    const int64_t avail_env  = getenv("LLAMA_HYBRID_TRIM_AVAIL_MIB") != nullptr ? atoll(getenv("LLAMA_HYBRID_TRIM_AVAIL_MIB")) : 0;
+    const int64_t avail_env  = hybrid_env_mib("LLAMA_HYBRID_TRIM_AVAIL_MIB");
     if ((idle_s_env > 0.0 || avail_env > 0) && !g_idle_started.exchange(true)) {
         g_idle_stop = false;
         g_idle_on   = true;
         g_trim_mode      = getenv("LLAMA_HYBRID_IDLE_TRIM_MODE") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_MODE")) : 0;
-        g_trim_avail_mib = getenv("LLAMA_HYBRID_TRIM_AVAIL_MIB") != nullptr ? atoll(getenv("LLAMA_HYBRID_TRIM_AVAIL_MIB")) : 0;
+        g_trim_avail_mib = hybrid_env_mib("LLAMA_HYBRID_TRIM_AVAIL_MIB");
         g_trim_pts      = getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS")) : (idle_s_env > 0.0 ? 1 : 0);      // the pressure trigger alone leaves the boundary points off
         g_trim_delay_us = getenv("LLAMA_HYBRID_IDLE_TRIM_DELAY_S") != nullptr ? (int64_t) (std::max(0.0, atof(getenv("LLAMA_HYBRID_IDLE_TRIM_DELAY_S")))*1e6) : 1000000;
         g_trim_at_us.store(0);
@@ -784,6 +808,8 @@ void llama_hybrid_shutdown(void) {
     }
     g_srv_busy = -1;
     g_idle_started = false;
+    g_trim_cool_len_us = 10000000;
+    g_trim_cool_us     = 0;
     llama_kv_lazy_pressure_cb = nullptr;
     llama_lm_vram_hook = nullptr;
     llama_lm_seed_hook = nullptr;
