@@ -2183,9 +2183,10 @@ void moe_hybrid_engine::run(std::promise<std::string> ready) {
         if (cpus.empty()) {
             err = "LLAMA_MOE_HYBRID_LEAN_CPUS names no CPU";
         } else {
-            // LLAMA_MOE_HYBRID_LEAN_PIN (plan 12.29): 1 = hard affinity mask (default, the behaviour of rounds 98-128), 0 = no affinity (the OS places the thread), 2 = ideal processor only (a soft preference).
-            // Measurement option: the stragglers of the decode sit on the team threads pinned to logical CPUs 2/4/6/8 (plan 12.27); a hard mask keeps a readied thread on a CPU that something else holds.
-            const int pin_mode = moe_hybrid_env_int("LLAMA_MOE_HYBRID_LEAN_PIN", 1);
+            // LLAMA_MOE_HYBRID_LEAN_PIN (plan 12.29): 2 = ideal processor only, a soft preference (DEFAULT since 2026-11-24), 1 = hard affinity mask (the behaviour of rounds 98-128), 0 = no affinity (the OS places the thread).
+            // The stragglers of the decode sat on the team threads hard-pinned to logical CPUs 2/4/6/8 (plan 12.27); a hard mask keeps a readied thread on a CPU that something else holds. Measured on one machine
+            // (Ryzen 9 9955HX): V4.1 decode +11..13% (122.9 s against 132.5 s per request with the trim, 3 runs per mode, 3 of 3 pairs), Qwen with a forced host leg +4.9% (114.3 against 109.0 tok/s).
+            const int pin_mode = moe_hybrid_env_int("LLAMA_MOE_HYBRID_LEAN_PIN", 2);
             const auto pin = [pin_mode](int cpu_id) {
 #ifdef _WIN32
                 if (cpu_id >= 0 && cpu_id < 64) {
@@ -2202,6 +2203,7 @@ void moe_hybrid_engine::run(std::promise<std::string> ready) {
             };
             lean_team = std::make_unique<moe_lean::team>((int) cpus.size(), n_embd, lean_n_ff, lean_pf_k > 0 ? n_expert : 0, [cpus, pin](int ith) { pin(cpus[(size_t) ith - 1]); }, lean_spin_us, lean_prof != 0);
             pin(cpus.back()); // the engine thread is thread 0 of the team
+            LLAMA_LOG_WARN("%s: moe_hybrid: lean team affinity mode %d (2 = ideal processor, 1 = hard mask, 0 = none; LLAMA_MOE_HYBRID_LEAN_PIN)\n", __func__, pin_mode);
             lean_team->set_stall_logger((double) moe_hybrid_env_int("LLAMA_MOE_HYBRID_LEAN_STALL_US", 3000), [](const char * s) { LLAMA_LOG_WARN("%s\n", s); });
             lean_y.assign((size_t) n_embd, 0.0f);
             std::string list;
