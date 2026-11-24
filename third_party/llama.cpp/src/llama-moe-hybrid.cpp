@@ -2183,14 +2183,21 @@ void moe_hybrid_engine::run(std::promise<std::string> ready) {
         if (cpus.empty()) {
             err = "LLAMA_MOE_HYBRID_LEAN_CPUS names no CPU";
         } else {
-            const auto pin = [](int cpu_id) {
+            // LLAMA_MOE_HYBRID_LEAN_PIN (plan 12.29): 1 = hard affinity mask (default, the behaviour of rounds 98-128), 0 = no affinity (the OS places the thread), 2 = ideal processor only (a soft preference).
+            // Measurement option: the stragglers of the decode sit on the team threads pinned to logical CPUs 2/4/6/8 (plan 12.27); a hard mask keeps a readied thread on a CPU that something else holds.
+            const int pin_mode = moe_hybrid_env_int("LLAMA_MOE_HYBRID_LEAN_PIN", 1);
+            const auto pin = [pin_mode](int cpu_id) {
 #ifdef _WIN32
                 if (cpu_id >= 0 && cpu_id < 64) {
-                    SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cpu_id);
+                    if (pin_mode == 1) {
+                        SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cpu_id);
+                    } else if (pin_mode == 2) {
+                        SetThreadIdealProcessor(GetCurrentThread(), (DWORD) cpu_id);
+                    }
                 }
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 #else
-                (void) cpu_id;
+                (void) cpu_id; (void) pin_mode;
 #endif
             };
             lean_team = std::make_unique<moe_lean::team>((int) cpus.size(), n_embd, lean_n_ff, lean_pf_k > 0 ? n_expert : 0, [cpus, pin](int ith) { pin(cpus[(size_t) ith - 1]); }, lean_spin_us, lean_prof != 0);
