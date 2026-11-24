@@ -429,6 +429,7 @@ static int64_t              g_trim_delay_us = 1000000; // LLAMA_HYBRID_IDLE_TRIM
 static int                  g_trim_mode     = 0;      // LLAMA_HYBRID_IDLE_TRIM_MODE: 0 = SetProcessWorkingSetSize(-1,-1) on the whole process, 1 = VirtualUnlock over the mapped host expert pages only
 static int64_t              g_trim_avail_mib = 0;     // LLAMA_HYBRID_TRIM_AVAIL_MIB: also trim whenever the machine's available memory falls below this (checked every 100 ms, at most once per 10 s), whatever the server is doing
 static int64_t              g_trim_cool_us  = 0;
+static int64_t              g_trim_cool_len_us = 10000000;
 static std::atomic<int>     g_srv_busy{-1};           // -1: the server never said (decode-hook heartbeat only); 0: every slot idle; 1: a slot is processing
 static std::atomic<bool>    g_idle_started{false};
 static std::atomic<bool>    g_idle_stop{false};
@@ -447,10 +448,16 @@ static inline void hybrid_idle_touch() {
     }
 }
 
-static void hybrid_idle_trim_now(const char * why, int64_t quiet_us) {
+static int64_t hybrid_idle_trim_now(const char * why, int64_t quiet_us) {
     const int64_t a0 = llama_moe_hybrid_avail_phys_impl();
     const int64_t us = g_trim_mode == 1 ? llama_moe_hybrid_trim_expert_ranges_impl() : llama_moe_hybrid_trim_working_set_impl();
-    LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms (%s, %.1f s after the trigger), available %lld -> %lld MiB\n", (double) us/1000.0, why, (double) quiet_us/1e6, (long long) (a0 >> 20), (long long) (llama_moe_hybrid_avail_phys_impl() >> 20));
+    const int64_t a1 = llama_moe_hybrid_avail_phys_impl();
+    if (us < 0) {
+        LLAMA_LOG_WARN("hybrid-moe: idle trim: the trim FAILED (%s, code %lld), available %lld MiB\n", why, (long long) us, (long long) (a0 >> 20));
+    } else {
+        LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms (%s, %.1f s after the trigger), available %lld -> %lld MiB\n", (double) us/1000.0, why, (double) quiet_us/1e6, (long long) (a0 >> 20), (long long) (a1 >> 20));
+    }
+    return a1;
 }
 
 static void hybrid_idle_watch(double idle_s) {
@@ -467,8 +474,10 @@ static void hybrid_idle_watch(double idle_s) {
         if (g_trim_avail_mib > 0 && hybrid_idle_now_us() >= g_trim_cool_us) {
             const int64_t av = llama_moe_hybrid_avail_phys_impl();
             if (av >= 0 && av < g_trim_avail_mib*1048576) {
-                g_trim_cool_us = hybrid_idle_now_us() + 10000000;
-                hybrid_idle_trim_now("low available memory", 0);
+                const int64_t after = hybrid_idle_trim_now("low available memory", 0);
+                // 10 s between trims; when a trim leaves the available memory below the threshold anyway the gap doubles up to 2 minutes (another process holds the memory), and returns to 10 s once a trim works
+                g_trim_cool_len_us = (after >= 0 && after < g_trim_avail_mib*1048576) ? std::min<int64_t>(g_trim_cool_len_us*2, 120000000) : 10000000;
+                g_trim_cool_us     = hybrid_idle_now_us() + g_trim_cool_len_us;
                 continue;
             }
         }
@@ -664,12 +673,15 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
         }
     }
 #endif
+#ifdef _WIN32
     if (const char * m = getenv("LLAMA_HYBRID_WS_MAX_GIB"); m != nullptr && atof(m) > 0.0) {
-        // a SOFT working-set maximum: the memory manager trims the process back to it when memory is short, and lets it grow beyond it when memory is plentiful
-        const SIZE_T mx = (SIZE_T) (atof(m)*1073741824.0);
-        const BOOL   ok = SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T) (256ull << 20), mx, QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
-        LLAMA_LOG_WARN("hybrid-moe: soft working-set maximum %.1f GiB: %s (error %lu)\n", atof(m), ok ? "set" : "FAILED", ok ? 0UL : (unsigned long) GetLastError());
+        // SOFT by default (the memory manager trims the process back to it when memory is short and lets it grow beyond it when memory is plentiful; measured inert, plan 12.18); LLAMA_HYBRID_WS_MAX_HARD=1 makes it a hard limit
+        const bool   hard = getenv("LLAMA_HYBRID_WS_MAX_HARD") != nullptr && atoi(getenv("LLAMA_HYBRID_WS_MAX_HARD")) != 0;
+        const SIZE_T mx   = (SIZE_T) (atof(m)*1073741824.0);
+        const BOOL   ok   = SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T) (256ull << 20), mx, (hard ? QUOTA_LIMITS_HARDWS_MAX_ENABLE : QUOTA_LIMITS_HARDWS_MAX_DISABLE) | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
+        LLAMA_LOG_WARN("hybrid-moe: %s working-set maximum %.1f GiB: %s (error %lu)\n", hard ? "HARD" : "soft", atof(m), ok ? "set" : "FAILED", ok ? 0UL : (unsigned long) GetLastError());
     }
+#endif
     // the watcher runs when either trigger is asked for: LLAMA_HYBRID_IDLE_TRIM_S (between requests, points 1/2/4) or LLAMA_HYBRID_TRIM_AVAIL_MIB (whenever the available memory is low; measured best at 4096 on a 61.7 GiB machine, plan 12.18-12.19)
     const double  idle_s_env = getenv("LLAMA_HYBRID_IDLE_TRIM_S") != nullptr ? atof(getenv("LLAMA_HYBRID_IDLE_TRIM_S")) : 0.0;
     const int64_t avail_env  = getenv("LLAMA_HYBRID_TRIM_AVAIL_MIB") != nullptr ? atoll(getenv("LLAMA_HYBRID_TRIM_AVAIL_MIB")) : 0;
