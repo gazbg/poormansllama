@@ -13,8 +13,9 @@
 
 namespace {
 
-bool flint_package(const llama_model * /*model*/, int il, const llama_layer & src,
-                   llama_ls_package & out, std::string & err) {
+// `who` names the architecture in the error message (Flint and Laguna share the package rule: the complete routed-expert bank of a MoE layer, the dense FFN of a leading dense layer)
+bool moe_bank_package(const char * who, int il, const llama_layer & src,
+                      llama_ls_package & out, std::string & err) {
     out.members.clear();
     auto add = [&](ggml_tensor * llama_layer::* m) {
         llama_ls_member e;
@@ -53,7 +54,7 @@ bool flint_package(const llama_model * /*model*/, int il, const llama_layer & sr
         }
     }
     if (present != expected) {
-        err = std::string("flint: incomplete ") + (moe ? "routed-expert bank" : "dense FFN") + " in layer " + std::to_string(il) +
+        err = std::string(who) + ": incomplete " + (moe ? "routed-expert bank" : "dense FFN") + " in layer " + std::to_string(il) +
               " (" + std::to_string(present) + "/" + std::to_string(expected) + " tensors present)";
         out.members.clear();
         return false;
@@ -62,6 +63,14 @@ bool flint_package(const llama_model * /*model*/, int il, const llama_layer & sr
     out.excludes_static = true;
     out.excludes_state  = true;
     return true;
+}
+
+bool flint_package(const llama_model * /*model*/, int il, const llama_layer & src, llama_ls_package & out, std::string & err) {
+    return moe_bank_package("flint", il, src, out, err);
+}
+
+bool laguna_package(const llama_model * /*model*/, int il, const llama_layer & src, llama_ls_package & out, std::string & err) {
+    return moe_bank_package("laguna", il, src, out, err);
 }
 
 // merge_resident: a slot bundle is the resident layer with ONLY the package members replaced by device slot tensors.
@@ -75,10 +84,24 @@ const llama_ls_adapter adapter_flint = {
     nullptr,
 };
 
+// Laguna (plan 12.34): the same rule; the routed experts' gating, bias and shared expert stay resident
+const llama_ls_adapter adapter_laguna = {
+    "laguna",
+    "moe-expert-bank",
+    /*merge_resident=*/true,
+    /*causal_implicit=*/true,
+    laguna_package,
+    nullptr,
+};
+
 } // anonymous namespace
 
 const llama_ls_adapter * llama_ls_flint_adapter() {
     return &adapter_flint;
+}
+
+const llama_ls_adapter * llama_ls_laguna_adapter() {
+    return &adapter_laguna;
 }
 
 #endif // LLAMA_LAYER_STREAMING

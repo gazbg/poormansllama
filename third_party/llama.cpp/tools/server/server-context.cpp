@@ -2021,12 +2021,24 @@ private:
                 // --lm-prefill-batch is never touched; LLAMA_LM_V41_BATCH=0 keeps the old default.
                 const char * off = getenv("LLAMA_LM_V41_BATCH");
                 const bool   on  = off == nullptr || atoi(off) != 0;
-                const int32_t nb = on ? llama_lm_batch::default_batch(lm_gguf_arch(params_base.model.path) == "deepseek41", params_base.n_batch_set, params_base.lm_prefill_canonical,
+                const std::string gguf_arch = lm_gguf_arch(params_base.model.path);
+                const int32_t nb = on ? llama_lm_batch::default_batch(gguf_arch == "deepseek41" || gguf_arch == "laguna", params_base.n_batch_set, params_base.lm_prefill_canonical,
                                                                        params_base.n_parallel, params_base.n_batch, params_base.n_ctx) : params_base.n_batch;
                 if (nb != params_base.n_batch) {
-                    SRV_INF("lm-prefill: DeepSeek V4.1: logical batch size (-b) %d -> %d (the context, capped at %d): one sweep of the expert banks per prompt up to that length (-b or --lm-prefill-batch sets it, LLAMA_LM_V41_BATCH=0 keeps %d)\n",
-                            params_base.n_batch, nb, llama_lm_batch::V41_CAP_TOKENS, params_base.n_batch);
+                    SRV_INF("lm-prefill: %s: logical batch size (-b) %d -> %d (the context, capped at %d): one sweep of the expert banks per prompt up to that length (-b or --lm-prefill-batch sets it, LLAMA_LM_V41_BATCH=0 keeps %d)\n",
+                            gguf_arch == "laguna" ? "Laguna" : "DeepSeek V4.1", params_base.n_batch, nb, llama_lm_batch::V41_CAP_TOKENS, params_base.n_batch);
                     params_base.n_batch = nb;
+                }
+                // Laguna (plan 12.34): a batch longer than the activation-slab segment sweeps the banks once per SEGMENT (26k tokens at the default 16,384: two sweeps, 44.4 s against 22.6 s with one segment);
+                // the device slab grows with the segment (768 MiB in f32 at 32,768), so the default follows the batch up to 32,768 as G42 does. An explicit --lm-prefill-segment is never touched
+                // (16,384, the default, means 'not given'); V4.1 keeps its own measured configuration.
+                if (gguf_arch == "laguna" && params_base.lm_prefill_segment == 16384 && params_base.n_batch > 16384 && params_base.lm_prefill_ubatch >= 1) {
+                    const int32_t ub  = params_base.lm_prefill_ubatch;
+                    const int32_t seg = std::min<int32_t>(((params_base.n_batch + ub - 1) / ub) * ub, std::max<int32_t>(16384, (32768 / ub) * ub));
+                    if (seg > 16384) {
+                        SRV_INF("lm-prefill: Laguna: activation-slab segment %d -> %d tokens (one sweep of the expert banks per batch up to that length; --lm-prefill-segment sets it)\n", params_base.lm_prefill_segment, seg);
+                        params_base.lm_prefill_segment = seg;
+                    }
                 }
             }
             if (params_base.lm_prefill_canonical) {
@@ -2127,24 +2139,32 @@ private:
                 // verify batches on the ordinary path (with a minimum of 1 every decode token swept all banks: 61 s per token).
                 char arch[64] = { 0 };
                 const bool is_dsv41 = llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 && std::string(arch) == "deepseek41";
-                if (!params_base.lm_prefill_min_set && is_dsv41) {
+                // Laguna (plan 12.34): 59.9 GiB of banks that the page cache cannot hold next to the model: every batch of a prompt is one disk sweep (22 s here), the ordinary path computes the experts on
+                // the CPU (126 s for 397 tokens at -ub 512, 121 s for 2,158 tokens at -ub 4096)
+                const bool is_laguna = std::string(arch) == "laguna";
+                const bool disk_swept = is_dsv41 || is_laguna;
+                const char * arch_label = is_dsv41 ? "DeepSeek V4.1" : "Laguna";
+                // Laguna keeps 64 like V4.1. A pass costs ~22 s whatever its size. The ORDINARY path of a follow-up batch on a WARM server took 13.9 s for 64 new tokens, 19.7 s for 136, 26.3 s for 231 and
+                // 58.6 s for 505 (round 165): a minimum of 256 would gain at most ~8 s per short follow-up; but a COLD fresh prompt of 178 tokens took 62.2 s and 110.6 s on the ordinary path (rounds 163, 167)
+                // against 22 s on the pass, a loss of 40-90 s. The regret is lopsided, so the default stays at 64 (--lm-prefill-min N sets it; plan 12.34, decision D-HX-73).
+                if (!params_base.lm_prefill_min_set && disk_swept) {
                     params_base.lm_prefill_min = 64;
                 }
                 // a pass sweeps every expert bank once per decode call (132 GB for the UD-IQ1_M file), and the server hands a prompt over in calls of at most n_batch tokens: a 51k-token
                 // prompt at -b 32768 took two sweeps (62.6 + 51.1 s, the second 20 s waiting for the disk) where one would do (measured 2026-11-22)
-                if (is_dsv41 && params_base.n_ctx_checkpoints > 0) {
+                if (disk_swept && params_base.n_ctx_checkpoints > 0) {
                     // D-DV-24: the prompt's tail batch behind a checkpoint runs on the ordinary path (or a second pass), i.e. a second sweep of the banks per request (measured 86.7 s against
                     // 57.2 s at 4k with the tail on the CPU); append-only conversations keep their prefix without checkpoints, a rollback re-prefills
-                    SRV_WRN("--lm-prefill: DeepSeek V4.1 with context checkpoints (%d) costs a second sweep of the expert banks per prompt; --ctx-checkpoints 0 is recommended\n", params_base.n_ctx_checkpoints);
+                    SRV_WRN("--lm-prefill: %s with context checkpoints (%d) costs a second sweep of the expert banks per prompt; --ctx-checkpoints 0 is recommended\n", arch_label, params_base.n_ctx_checkpoints);
                 }
                 if (is_dsv41 && params_base.n_parallel > 1) {
                     // plan 12.22: the V4.1 cache builds one KV stream per sequence and the pass needs one contiguous block (lm_block refuses n_stream != 1): at -np 2 every batch was declined
                     // and a 10k prompt took 22.7 minutes on the ordinary path (27 times slower). A second client waits for the pass anyway (it blocks the loop), so -np 1 loses nothing.
                     SRV_WRN("--lm-prefill: DeepSeek V4.1 with -np %d: the layer-major pass declines its batches (one KV stream per sequence) and a prompt runs on the ordinary path, 27 times slower in the measured case: use -np 1\n", params_base.n_parallel);
                 }
-                if (is_dsv41 && llama_n_batch(ctx_tgt) < llama_n_ctx(ctx_tgt)) {
-                    SRV_WRN("--lm-prefill: DeepSeek V4.1 reads all expert banks once per batch of a prompt; with -b %u a prompt longer than %u tokens takes several sweeps of the disk: use -b %u (the context size) or more (a batch above 131,072 tokens pins more than ~10 GB of host slab; -np 1 without -b picks min(context, 131,072) itself)\n",
-                            llama_n_batch(ctx_tgt), llama_n_batch(ctx_tgt), llama_n_ctx(ctx_tgt));
+                if (disk_swept && llama_n_batch(ctx_tgt) < llama_n_ctx(ctx_tgt)) {
+                    SRV_WRN("--lm-prefill: %s reads all expert banks once per batch of a prompt; with -b %u a prompt longer than %u tokens takes several sweeps of the disk: use -b %u (the context size) or more (a batch above 131,072 tokens pins more than ~10 GB of host slab; -np 1 without -b picks min(context, 131,072) itself)\n",
+                            arch_label, llama_n_batch(ctx_tgt), llama_n_batch(ctx_tgt), llama_n_ctx(ctx_tgt));
                 }
             }
             // before the expert cache is sized: the slot window is allocated once here and freed at once, the cache then takes the rest

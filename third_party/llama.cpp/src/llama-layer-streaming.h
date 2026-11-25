@@ -182,6 +182,8 @@ LLAMA_API const llama_ls_adapter * llama_ls_qwen35moe_adapter();
 // routed-expert bank for one MoE layer; the leading dense layers carry their dense FFN as a
 // descriptor only (they are never paged).
 LLAMA_API const llama_ls_adapter * llama_ls_flint_adapter();
+// The Laguna MoE adapter (the same file): the same package rule as Flint's (plan 12.34); serves the server's --lm-prefill only.
+LLAMA_API const llama_ls_adapter * llama_ls_laguna_adapter();
 
 // The DeepSeek V4.1 adapters (src/models/llama-layer-streaming-deepseek41.cpp, docs/plans/deepseek-v41-support-plan.md P1). `deepseek41` pages the complete
 // routed-expert bank of a layer ("moe-expert-bank", everything else of the layer stays resident); `deepseek41-full` pages the whole layer ("full-layer", the crowded mode).

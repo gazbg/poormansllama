@@ -141,6 +141,8 @@ const llama_ls_adapter * llama_ls_select_adapter(llm_arch arch, std::string & re
             return llama_ls_qwen35moe_adapter();
         case LLM_ARCH_FLINT:
             return llama_ls_flint_adapter();
+        case LLM_ARCH_LAGUNA:
+            return llama_ls_laguna_adapter();
         case LLM_ARCH_DEEPSEEK41:
             return llama_ls_deepseek41_adapter();
         default:
@@ -174,6 +176,12 @@ std::string llama_ls_probe_capability(const char * model_path, llama_ls_capabili
         // the Flint adapter serves the server's --lm-prefill (src/llama-lm-prefill.cpp); the layer-streaming runner has no Flint graph, so it must not report the architecture as supported
         cap.supported = false;
         cap.reason = "the Flint adapter serves the server's --lm-prefill only (the layer-streaming runner has no Flint graph)";
+        return "off";
+    }
+    if (adapter != nullptr && llm_arch_from_string(arch_name) == LLM_ARCH_LAGUNA) {
+        // the Laguna adapter serves the server's --lm-prefill (src/llama-lm-prefill.cpp); the layer-streaming runner has no Laguna graph, so it must not report the architecture as supported
+        cap.supported = false;
+        cap.reason = "the Laguna adapter serves the server's --lm-prefill only (the layer-streaming runner has no Laguna graph)";
         return "off";
     }
     if (adapter != nullptr && llm_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41) {

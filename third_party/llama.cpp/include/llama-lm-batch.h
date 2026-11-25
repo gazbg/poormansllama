@@ -7,7 +7,7 @@
 // 25k-token prompt takes two sweeps (round 145: 99.7 / 100.5 s against 54.3 / 54.1 s in one pass), a 100k prompt seven; measured 2026-11-23 (11.16): one pass over 100k tokens 230.8 s against 285.5 s
 // through -b 32768 (four passes plus a tail). The server already WARNS when -b is below the context; this chooses the default so that the warning is not needed.
 //
-// RULE. Only DeepSeek V4.1, only with -np 1, only when neither -b nor --lm-prefill-batch was given (the incoming batch is still the 16,384 default), only without --lm-prefill-canonical (it needs
+// RULE. Only DeepSeek V4.1 and Laguna (the pass is bound by one sweep of the expert banks from disk: 132 GB, 22.6 s for Laguna's 64 GB, plan 12.34), only with -np 1, only when neither -b nor --lm-prefill-batch was given (the incoming batch is still the 16,384 default), only without --lm-prefill-canonical (it needs
 // -b to be a multiple of its chunk size), and only when the context is longer than the current batch: the batch becomes min(context, cap). Everything else returns the batch unchanged.
 // -np 1 only: with several sequences the pass declines its batches (one KV stream per sequence, plan 12.22), so a bigger batch would only block the server loop for longer on the ordinary path.
 // The cap bounds the WORST batch: a prompt of that many tokens takes the pinned host-slab mode of the pass (about 8 GB per 100k tokens measured in 11.16, ~10.5 GB at the cap, plus the bank ring);
@@ -22,8 +22,9 @@ namespace llama_lm_batch {
 constexpr int32_t V41_CAP_TOKENS = 131072;
 constexpr int32_t LM_PREFILL_BATCH_DEFAULT = 16384;   // common_params::lm_prefill_batch (common/common.h): the batch --lm-prefill uses when -b is not given
 
-inline int32_t default_batch(bool is_v41, bool n_batch_set, bool canonical, int32_t n_parallel, int32_t n_batch, int32_t n_ctx, int32_t cap = V41_CAP_TOKENS) {
-    if (!is_v41 || n_batch_set || canonical || n_parallel != 1 || n_batch != LM_PREFILL_BATCH_DEFAULT || n_ctx <= n_batch || cap <= n_batch) {
+inline int32_t default_batch(bool sweep_bound, bool n_batch_set, bool canonical, int32_t n_parallel, int32_t n_batch, int32_t n_ctx, int32_t cap = V41_CAP_TOKENS) {
+    // sweep_bound: DeepSeek V4.1 or Laguna (see the comment above)
+    if (!sweep_bound || n_batch_set || canonical || n_parallel != 1 || n_batch != LM_PREFILL_BATCH_DEFAULT || n_ctx <= n_batch || cap <= n_batch) {
         return n_batch;
     }
     return std::min(n_ctx, cap);

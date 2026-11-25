@@ -153,7 +153,172 @@ std::unique_ptr<llm_graph_context> llama_model_laguna::build_arch_graph(const ll
     return std::make_unique<graph>(*this, params);
 }
 
-llama_model_laguna::graph::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+const llama_layer & llama_model_laguna::graph::layer(int il) const {
+#ifdef LLAMA_LAYER_STREAMING
+    if (lm != nullptr && lm->layer != nullptr) {
+        return *lm->layer;
+    }
+#endif
+    return model.layers[il];
+}
+
+// The attention half of layer il on the normed input `cur`: q/k/v, the gate projection (from the pre-attention hidden state), QK-norm, the per-layer-type RoPE, the (sliding-window or full)
+// attention, the softplus output gate, the output projection. Shared by the ordinary graph and the layer-major pass's pieces (plan docs/plans/dsv4-exclusive-expert-tiers-plan.md 12.34), so the
+// arithmetic is one piece of code. `inp_attn_iswa` is set for a model with sliding-window layers, `inp_attn_kv` otherwise.
+ggml_tensor * llama_model_laguna::graph::build_layer_attn(llm_graph_input_attn_kv * inp_attn_kv, llm_graph_input_attn_kv_iswa * inp_attn_iswa, ggml_tensor * cur, ggml_tensor * inp_pos, int il) {
+    const int64_t n_embd_head = hparams.n_embd_head_v();
+    const float   kq_scale    = 1.0f / sqrtf(float(n_embd_head));
+    const bool    has_swa     = hparams.swa_type != LLAMA_SWA_TYPE_NONE;
+
+    const bool    is_swa_il    = hparams.is_swa(il);
+    const int64_t n_head_il    = hparams.n_head(il);
+    const int64_t n_head_kv_il = hparams.n_head_kv(il);
+
+    // Per-layer-type RoPE config. SWA layers run plain rope (no YaRN),
+    // achieved by zeroing the YaRN ext/beta params for those layers.
+    const int   n_rot_l       = is_swa_il ? hparams.n_rot_swa : n_rot;
+    const float freq_base_l   = is_swa_il ? hparams.rope_freq_base_train_swa : freq_base;
+    const float freq_scale_l  = is_swa_il ? hparams.rope_freq_scale_train_swa : freq_scale;
+    const float ext_factor_l  = is_swa_il ? 0.0f : ext_factor;
+    // YaRN magnitude scaling (mscale) is already handled by the framework:
+    // llama_context pre-divides cparams.yarn_attn_factor by (1 + 0.1*ln(factor))
+    // to cancel ggml rope_yarn's internal mscale *= 1 + 0.1*ln(1/freq_scale).
+    // Pass attn_factor straight through (like every other arch); SWA layers run
+    // plain RoPE (ext_factor 0, no mscale) so force 1.0 there.
+    const float attn_factor_l = is_swa_il ? 1.0f : attn_factor;
+    const float beta_fast_l   = is_swa_il ? 0.0f : beta_fast;
+    const float beta_slow_l   = is_swa_il ? 0.0f : beta_slow;
+    const int   n_ctx_orig_l  = is_swa_il ? hparams.n_ctx_train : n_ctx_orig;
+
+    ggml_tensor * attn_inp = cur;  // saved for the gate projection
+
+    auto [Qcur, Kcur, Vcur] = build_qkv(layer(il), cur,
+            n_embd_head, n_head_il, n_head_kv_il, il);
+
+    // g_proj on the *pre-attention* hidden state (matches HF
+    // reference: gate is computed from the same `hidden_states`
+    // input as q/k/v, not from the attn output).
+    ggml_tensor * gate = build_lora_mm(layer(il).wqkv_gate, attn_inp);
+    cb(gate, "attn_gate_proj", il);
+
+    // QK RMSNorm at head_dim level (Qwen3 style)
+    Qcur = build_norm(Qcur, layer(il).attn_q_norm, NULL, LLM_NORM_RMS, il);
+    Kcur = build_norm(Kcur, layer(il).attn_k_norm, NULL, LLM_NORM_RMS, il);
+    cb(Qcur, "Qcur_normed", il);
+    cb(Kcur, "Kcur_normed", il);
+
+    Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr,
+            n_rot_l, rope_type, n_ctx_orig_l, freq_base_l, freq_scale_l,
+            ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
+    Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr,
+            n_rot_l, rope_type, n_ctx_orig_l, freq_base_l, freq_scale_l,
+            ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
+    cb(Qcur, "Qcur_rope", il);
+    cb(Kcur, "Kcur_rope", il);
+
+    cur = has_swa
+        ? build_attn(inp_attn_iswa,
+                NULL, NULL, NULL,    // o_proj deferred until after gating
+                Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il)
+        : build_attn(inp_attn_kv,
+                NULL, NULL, NULL,
+                Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+    cb(cur, "attn_out", il);
+
+    // Softplus output gate (the unary kernel computes softplus in fp32
+    // and casts back). Two shapes, distinguished by the g_proj output
+    // dim (matching the load-time detection):
+    //   XS.2 per-head     : gate [n_head_il, n_tokens] -> reshape to
+    //                       [1, n_head_il, n_tokens] and broadcast over
+    //                       head_dim against cur [head_dim, n_head, T].
+    //   M.1  per-element  : gate [n_head_il*head_dim, n_tokens] spans the
+    //                       full attention output -> direct ggml_mul.
+    gate = ggml_softplus(ctx0, gate);
+    cb(gate, "attn_gate_softplus", il);
+
+    const int64_t n_tokens = cur->ne[1];
+    if (layer(il).wqkv_gate->ne[1] == n_head_il) {
+        cur  = ggml_reshape_3d(ctx0, cur,  n_embd_head, n_head_il, n_tokens);
+        gate = ggml_reshape_3d(ctx0, gate, 1,           n_head_il, n_tokens);
+        cur  = ggml_mul(ctx0, cur, gate);
+        cur  = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head_il, n_tokens);
+    } else {
+        cur = ggml_mul(ctx0, cur, gate);
+    }
+    cb(cur, "attn_gated", il);
+
+    cur = build_lora_mm(layer(il).wo, cur, layer(il).wo_s);
+    cb(cur, "attn_o_proj", il);
+    return cur;
+}
+
+// The FFN half of layer il on the normed attention output `cur`: a dense FFN on the leading layers, else the routed experts plus the shared expert. The caller adds the residual.
+ggml_tensor * llama_model_laguna::graph::build_layer_ffn(ggml_tensor * cur, int il) {
+    if ((uint32_t)il >= hparams.n_layer_dense_lead) {
+        // MoE: sigmoid routing + score-correction bias + sum-norm +
+        // routed_scaling_factor (all handled by build_moe_ffn).
+        ggml_tensor * moe_pub = nullptr;
+        ggml_tensor * moe_out = nullptr;
+#ifdef LLAMA_LAYER_STREAMING
+        // opt-in hybrid decode (env LLAMA_MOE_HYBRID): the routed experts from the VRAM cache, the misses on the host (flint.cpp and qwen35moe.cpp have the same call).
+        // Laguna's router has a score-correction bias, which the hook must be given (it aborts otherwise); plan docs/plans/dsv4-exclusive-expert-tiers-plan.md 12.33.
+        if (layer_streaming == nullptr && lm == nullptr) {
+            moe_out = llama_moe_hybrid_build_ffn(*this, model, il, cur, &moe_pub, nullptr, layer(il).ffn_exp_probs_b);
+        }
+#endif
+        if (moe_out == nullptr) {
+            moe_out = build_moe_ffn(cur,
+                    layer(il).ffn_gate_inp,
+                    layer(il).ffn_up_exps,
+                    layer(il).ffn_gate_exps,
+                    layer(il).ffn_down_exps,
+                    layer(il).ffn_exp_probs_b,
+                    n_expert, n_expert_used,
+                    LLM_FFN_SILU,
+                    hparams.expert_weights_norm,
+                    hparams.expert_weights_scale,
+                    (llama_expert_gating_func_type) hparams.expert_gating_func,
+                    il);
+        }
+        cb(moe_out, "ffn_moe_out", il);
+
+        // Always-on shared expert, summed in parallel.
+        ggml_tensor * ffn_shexp = build_ffn(cur,
+                layer(il).ffn_up_shexp,   NULL, NULL,
+                layer(il).ffn_gate_shexp, NULL, NULL,
+                layer(il).ffn_down_shexp, NULL, NULL,
+                NULL,
+                LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(ffn_shexp, "ffn_shexp", il);
+
+        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        cb(cur, "ffn_out", il);
+#ifdef LLAMA_LAYER_STREAMING
+        if (moe_pub != nullptr) {
+            // the host engine's sum over the experts that missed the VRAM cache
+            cur = llama_moe_hybrid_build_wait(*this, cur, moe_pub);
+        }
+#endif
+    } else {
+        // Dense FFN for the leading n_layer_dense_lead layers (XS.2: 1, M.1: 3)
+        cur = build_ffn(cur,
+                layer(il).ffn_up,   NULL, NULL,
+                layer(il).ffn_gate, NULL, NULL,
+                layer(il).ffn_down, NULL, NULL,
+                NULL,
+                LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(cur, "ffn_out", il);
+    }
+    return cur;
+}
+
+llama_model_laguna::graph::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params), model(model) {
+#ifdef LLAMA_LAYER_STREAMING
+    if (params.lm != nullptr) {
+        build_lm_graph();
+        return;
+    }
+#endif
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -171,97 +336,15 @@ llama_model_laguna::graph::graph(const llama_model & model, const llm_graph_para
     llm_graph_input_attn_kv_iswa * inp_attn_iswa = has_swa ? build_attn_inp_kv_iswa() : nullptr;
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
-
     for (int il = 0; il < n_layer; ++il) {
-        const bool    is_swa_il   = hparams.is_swa(il);
-        const int64_t n_head_il   = hparams.n_head(il);
-        const int64_t n_head_kv_il = hparams.n_head_kv(il);
-
-        // Per-layer-type RoPE config. SWA layers run plain rope (no YaRN),
-        // achieved by zeroing the YaRN ext/beta params for those layers.
-        const int   n_rot_l       = is_swa_il ? hparams.n_rot_swa : n_rot;
-        const float freq_base_l   = is_swa_il ? hparams.rope_freq_base_train_swa : freq_base;
-        const float freq_scale_l  = is_swa_il ? hparams.rope_freq_scale_train_swa : freq_scale;
-        const float ext_factor_l  = is_swa_il ? 0.0f : ext_factor;
-        // YaRN magnitude scaling (mscale) is already handled by the framework:
-        // llama_context pre-divides cparams.yarn_attn_factor by (1 + 0.1*ln(factor))
-        // to cancel ggml rope_yarn's internal mscale *= 1 + 0.1*ln(1/freq_scale).
-        // Pass attn_factor straight through (like every other arch); SWA layers run
-        // plain RoPE (ext_factor 0, no mscale) so force 1.0 there.
-        const float attn_factor_l = is_swa_il ? 1.0f : attn_factor;
-        const float beta_fast_l   = is_swa_il ? 0.0f : beta_fast;
-        const float beta_slow_l   = is_swa_il ? 0.0f : beta_slow;
-        const int   n_ctx_orig_l  = is_swa_il ? hparams.n_ctx_train : n_ctx_orig;
-
         ggml_tensor * inpSA = inpL;
 
         // Pre-norm
-        cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
+        cur = build_norm(inpL, layer(il).attn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
         // Self-attention
-        {
-            ggml_tensor * attn_inp = cur;  // saved for the gate projection
-
-            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
-                    n_embd_head, n_head_il, n_head_kv_il, il);
-
-            // g_proj on the *pre-attention* hidden state (matches HF
-            // reference: gate is computed from the same `hidden_states`
-            // input as q/k/v, not from the attn output).
-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
-            cb(gate, "attn_gate_proj", il);
-
-            // QK RMSNorm at head_dim level (Qwen3 style)
-            Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
-            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
-            cb(Qcur, "Qcur_normed", il);
-            cb(Kcur, "Kcur_normed", il);
-
-            Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr,
-                    n_rot_l, rope_type, n_ctx_orig_l, freq_base_l, freq_scale_l,
-                    ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
-            Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr,
-                    n_rot_l, rope_type, n_ctx_orig_l, freq_base_l, freq_scale_l,
-                    ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
-            cb(Qcur, "Qcur_rope", il);
-            cb(Kcur, "Kcur_rope", il);
-
-            cur = has_swa
-                ? build_attn(inp_attn_iswa,
-                        NULL, NULL, NULL,    // o_proj deferred until after gating
-                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il)
-                : build_attn(inp_attn_kv,
-                        NULL, NULL, NULL,
-                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
-            cb(cur, "attn_out", il);
-
-            // Softplus output gate (the unary kernel computes softplus in fp32
-            // and casts back). Two shapes, distinguished by the g_proj output
-            // dim (matching the load-time detection):
-            //   XS.2 per-head     : gate [n_head_il, n_tokens] -> reshape to
-            //                       [1, n_head_il, n_tokens] and broadcast over
-            //                       head_dim against cur [head_dim, n_head, T].
-            //   M.1  per-element  : gate [n_head_il*head_dim, n_tokens] spans the
-            //                       full attention output -> direct ggml_mul.
-            gate = ggml_softplus(ctx0, gate);
-            cb(gate, "attn_gate_softplus", il);
-
-            const int64_t n_tokens = cur->ne[1];
-            if (model.layers[il].wqkv_gate->ne[1] == n_head_il) {
-                cur  = ggml_reshape_3d(ctx0, cur,  n_embd_head, n_head_il, n_tokens);
-                gate = ggml_reshape_3d(ctx0, gate, 1,           n_head_il, n_tokens);
-                cur  = ggml_mul(ctx0, cur, gate);
-                cur  = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head_il, n_tokens);
-            } else {
-                cur = ggml_mul(ctx0, cur, gate);
-            }
-            cb(cur, "attn_gated", il);
-
-            cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
-            cb(cur, "attn_o_proj", il);
-        }
+        cur = build_layer_attn(inp_attn_kv, inp_attn_iswa, cur, inp_pos, il);
 
         if (il == n_layer - 1 && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
@@ -272,64 +355,10 @@ llama_model_laguna::graph::graph(const llama_model & model, const llm_graph_para
         cb(ffn_inp, "ffn_inp", il);
 
         // Pre-norm only (no post-attn norm)
-        cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
+        cur = build_norm(ffn_inp, layer(il).ffn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
-        if ((uint32_t)il >= hparams.n_layer_dense_lead) {
-            // MoE: sigmoid routing + score-correction bias + sum-norm +
-            // routed_scaling_factor (all handled by build_moe_ffn).
-            ggml_tensor * moe_pub = nullptr;
-            ggml_tensor * moe_out = nullptr;
-#ifdef LLAMA_LAYER_STREAMING
-            // opt-in hybrid decode (env LLAMA_MOE_HYBRID): the routed experts from the VRAM cache, the misses on the host (flint.cpp and qwen35moe.cpp have the same call).
-            // Laguna's router has a score-correction bias, which the hook must be given (it aborts otherwise); plan docs/plans/dsv4-exclusive-expert-tiers-plan.md 12.33.
-            if (layer_streaming == nullptr && lm == nullptr) {
-                moe_out = llama_moe_hybrid_build_ffn(*this, model, il, cur, &moe_pub, nullptr, model.layers[il].ffn_exp_probs_b);
-            }
-#endif
-            if (moe_out == nullptr) {
-                moe_out = build_moe_ffn(cur,
-                        model.layers[il].ffn_gate_inp,
-                        model.layers[il].ffn_up_exps,
-                        model.layers[il].ffn_gate_exps,
-                        model.layers[il].ffn_down_exps,
-                        model.layers[il].ffn_exp_probs_b,
-                        n_expert, n_expert_used,
-                        LLM_FFN_SILU,
-                        hparams.expert_weights_norm,
-                        hparams.expert_weights_scale,
-                        (llama_expert_gating_func_type) hparams.expert_gating_func,
-                        il);
-            }
-            cb(moe_out, "ffn_moe_out", il);
-
-            // Always-on shared expert, summed in parallel.
-            ggml_tensor * ffn_shexp = build_ffn(cur,
-                    model.layers[il].ffn_up_shexp,   NULL, NULL,
-                    model.layers[il].ffn_gate_shexp, NULL, NULL,
-                    model.layers[il].ffn_down_shexp, NULL, NULL,
-                    NULL,
-                    LLM_FFN_SILU, LLM_FFN_PAR, il);
-            cb(ffn_shexp, "ffn_shexp", il);
-
-            cur = ggml_add(ctx0, moe_out, ffn_shexp);
-            cb(cur, "ffn_out", il);
-#ifdef LLAMA_LAYER_STREAMING
-            if (moe_pub != nullptr) {
-                // the host engine's sum over the experts that missed the VRAM cache
-                cur = llama_moe_hybrid_build_wait(*this, cur, moe_pub);
-            }
-#endif
-        } else {
-            // Dense FFN for the leading n_layer_dense_lead layers (XS.2: 1, M.1: 3)
-            cur = build_ffn(cur,
-                    model.layers[il].ffn_up,   NULL, NULL,
-                    model.layers[il].ffn_gate, NULL, NULL,
-                    model.layers[il].ffn_down, NULL, NULL,
-                    NULL,
-                    LLM_FFN_SILU, LLM_FFN_PAR, il);
-            cb(cur, "ffn_out", il);
-        }
+        cur = build_layer_ffn(cur, il);
 
         // No post-ffn norm
         cur = ggml_add(ctx0, cur, ffn_inp);
@@ -348,3 +377,79 @@ llama_model_laguna::graph::graph(const llama_model & model, const llm_graph_para
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
+
+// One piece of a layer-major prefill pass (llama-lm-prefill.cpp), built per launch; see llm_graph_lm and the same function of flint.cpp. The pieces hand the hidden state to each other through the
+// pass's slab: the embedding piece writes it, a layer piece reads it, runs ONE layer for ONE chunk and writes it back, the head piece reads the last row. A piece builds only the inputs its layer
+// reads (RoPE positions, build_attn_inp_kv_iswa_lm(): the base cache's indices for a full-attention layer, the window cache's indices and the pass's persistent window mask for a window layer).
+#ifdef LLAMA_LAYER_STREAMING
+void llama_model_laguna::graph::build_lm_graph() {
+    GGML_ASSERT(lm != nullptr);
+    // the pass is written for the sliding-window memory (a base cache and a window cache); the all-full-attention variant (M.1) has a plain cache and is refused when the pass is enabled
+    GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+
+    const int64_t n_embd_io = hparams.n_embd_inp();
+    const bool    slab_bf16 = (lm->act_type == GGML_TYPE_BF16);
+
+    auto act = [&](void * addr, int64_t rows) -> ggml_tensor * {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx0, lm->act_type, n_embd_io, rows);
+        ggml_set_name(t, "lm_act");
+        ggml_backend_tensor_alloc(lm->act_buf, t, addr);
+        return t;
+    };
+
+    ggml_tensor * cur;
+
+    if (lm->kind == 0) {
+        cur = build_inp_embd(model.tok_embd);
+        cb(cur, "model.input_embed", -1);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, cur, act(lm->act_out, n_tokens)));
+    } else if (lm->kind == 1) {
+        const int il = lm->il;
+
+        GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
+
+        auto * inp_attn = build_attn_inp_kv_iswa_lm();
+
+        ggml_tensor * inp_pos = lm->inp_pos != nullptr ? build_inp_pos_lm() : build_inp_pos();
+
+        ggml_tensor * inpSA = act(lm->act_in, n_tokens);
+        if (slab_bf16) {
+            inpSA = ggml_cast(ctx0, inpSA, GGML_TYPE_F32);
+        }
+
+        cur = build_norm(inpSA, layer(il).attn_norm, NULL, LLM_NORM_RMS, il);
+        cb(cur, "attn_norm", il);
+
+        cur = build_layer_attn(nullptr, inp_attn, cur, inp_pos, il);
+
+        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+        cb(ffn_inp, "ffn_inp", il);
+
+        cur = build_norm(ffn_inp, layer(il).ffn_norm, NULL, LLM_NORM_RMS, il);
+        cb(cur, "ffn_norm", il);
+
+        cur = build_layer_ffn(cur, il);
+        cur = ggml_add(ctx0, cur, ffn_inp);
+
+        cur = build_cvec(cur, il);
+        cb(cur, "l_out", il);
+
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, cur, act(lm->act_out, n_tokens)));
+    } else {
+        cur = act(lm->act_in, 1);
+        if (slab_bf16) {
+            cur = ggml_cast(ctx0, cur, GGML_TYPE_F32);
+        }
+
+        cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
+        cb(cur, "result_norm", -1);
+        res->t_embd = cur;
+
+        cur = build_lora_mm(model.output, cur);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+
+        ggml_build_forward_expand(gf, cur);
+    }
+}
+#endif // LLAMA_LAYER_STREAMING

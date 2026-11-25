@@ -3369,16 +3369,18 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
         return false;
     }
     const bool dense = model.arch == LLM_ARCH_QWEN35;
-    const bool flint = model.arch == LLM_ARCH_FLINT;
-    const bool dsv41 = model.arch == LLM_ARCH_DEEPSEEK41;
-    if (model.arch != LLM_ARCH_QWEN35MOE && !dense && !flint && !dsv41) {
-        err = "the layer-major prefill supports the Qwen3.5/3.6 MoE, the dense Qwen3.5/3.8, the Flint MoE and the DeepSeek V4.1 architectures only";
+    const bool flint  = model.arch == LLM_ARCH_FLINT;
+    const bool laguna = model.arch == LLM_ARCH_LAGUNA;   // plan docs/plans/dsv4-exclusive-expert-tiers-plan.md 12.34: a sliding-window MoE like Flint (base + window cache, dense leading layers, a shared expert)
+    const bool swa_moe = flint || laguna;
+    const bool dsv41  = model.arch == LLM_ARCH_DEEPSEEK41;
+    if (model.arch != LLM_ARCH_QWEN35MOE && !dense && !swa_moe && !dsv41) {
+        err = "the layer-major prefill supports the Qwen3.5/3.6 MoE, the dense Qwen3.5/3.8, the Flint MoE, the Laguna MoE and the DeepSeek V4.1 architectures only";
         return false;
     }
     const lm_mem_t mem = lm_mem_of(memory.get());
-    if (dsv41 ? mem.dsv4 == nullptr : (flint ? mem.iswa == nullptr : mem.mh == nullptr)) {
+    if (dsv41 ? mem.dsv4 == nullptr : (swa_moe ? mem.iswa == nullptr : mem.mh == nullptr)) {
         err = dsv41 ? "the context has no DeepSeek V4 (raw window + compressed) memory" :
-              flint ? "the context has no sliding-window (base + window cache) memory" : "the context has no hybrid (attention + recurrent) memory";
+              swa_moe ? "the context has no sliding-window (base + window cache) memory" : "the context has no hybrid (attention + recurrent) memory";
         return false;
     }
     if (dsv41) {
@@ -3397,6 +3399,12 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
             err = "the DeepSeek V4.1 pass does not take a context with rollback snapshots (MTP / --spec)";
             return false;
         }
+    }
+    if (laguna && cparams.n_seq_max > 1) {
+        // plan docs/plans/dsv4-exclusive-expert-tiers-plan.md 12.34 (rounds 165-166): at -np 2 -kvu the Laguna pass ran but gave a WRONG answer ('<think><think>...' against '7391-QX' of the stock server
+        // at the same settings, deterministic); the cause is not found, so the pass is validated at one sequence only and refuses to start otherwise (a wrong answer is never an option)
+        err = "the Laguna layer-major pass is validated at -np 1 only (at -np " + std::to_string(cparams.n_seq_max) + " -kvu it gave a wrong answer, plan 12.34): use -np 1";
+        return false;
     }
     if (!cparams.flash_attn || !cparams.causal_attn) {
         err = "flash attention is required (the prefill uses its implicit causal mask)";
@@ -3458,7 +3466,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
             err = "layer " + std::to_string(il) + " is not offloaded to the device (its attention weights are on the host): the layer-major pass computes everything but the routed experts on the device";
             return false;
         }
-        if (flint && il < (int) model.hparams.n_layer_dense_lead) {
+        if (swa_moe && il < (int) model.hparams.n_layer_dense_lead) {
             // a leading dense layer has no routed experts: it is resident, nothing to stream
             S->native[(size_t) il] = 1;
             native_list.push_back(il);
@@ -3469,7 +3477,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
             err = "layer " + std::to_string(il) + " has no routed-expert bank";
             return false;
         }
-        if (flint || dsv41) {
+        if (swa_moe || dsv41) {
             // the stock fit may put some tensors of a layer's expert bank on the device and the rest on the host (a partial layer); the pass stages a bank as one package, so a bank must be wholly on one side
             const ggml_tensor * bank[] = { ly.ffn_gate_exps, ly.ffn_up_exps, ly.ffn_down_exps, ly.ffn_gate_up_exps };
             int n_host = 0, n_dev = 0;
@@ -3506,7 +3514,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
             }
         }
     }
-    if (flint) {
+    if (swa_moe) {
         // a K cache and a V cache of different types have no device flash-attention kernel (the scheduler would run every attention piece on the CPU): refuse it by name
         if (mem.attn != nullptr && mem.attn->type_k() != mem.attn->type_v()) {
             err = std::string("the K cache type (") + ggml_type_name(mem.attn->type_k()) + ") and the V cache type (" + ggml_type_name(mem.attn->type_v()) +
@@ -3542,9 +3550,10 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
     // T-DV-07: V4.1 reads its banks straight from the GGUF shards into each slot's pinned staging buffer (LLAMA_LM_BANK_READER=0: copy from the pageable mapping instead,
     // the T-DV-06 feed). Either way the banks are not page-locked (see the registration below), so the slots do not use registered source spans.
     bool bank_reader_on = false;
-    if (dsv41 && (getenv("LLAMA_LM_BANK_READER") == nullptr || atoi(getenv("LLAMA_LM_BANK_READER")) != 0)) {
+    // Laguna (plan 12.34): 59.9 GiB of banks, above the pin ceiling and above what the page cache holds next to them: the same direct reader
+    if ((dsv41 || laguna) && (getenv("LLAMA_LM_BANK_READER") == nullptr || atoi(getenv("LLAMA_LM_BANK_READER")) != 0)) {
         if (model.src_paths.empty()) {
-            err = "the DeepSeek V4.1 pass reads the expert banks from the model files, but this model was not loaded from files";
+            err = "the pass reads the expert banks from the model files, but this model was not loaded from files";
             return false;
         }
         S->bank.reset(new llama_lm_bank_src());
@@ -3594,7 +3603,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
             sched_back.dropped = true;
         }
     }
-    if (!ls.init(model, p.n_slots, p.device, nullptr, 64, 256, LLAMA_PP_SCHEDULE_BATCH_MAJOR, 0, bank_reader_on && bank_ring == 0, 10, false, false, S->act_type, 1, !dsv41, model.no_hybrid)) {   // H94: the follower registers a layer's host bank only while it is staged (the leader's hybrid engine holds the pin of the whole file: the driver counts a second pin of the same pages)
+    if (!ls.init(model, p.n_slots, p.device, nullptr, 64, 256, LLAMA_PP_SCHEDULE_BATCH_MAJOR, 0, bank_reader_on && bank_ring == 0, 10, false, false, S->act_type, 1, !(dsv41 || laguna), model.no_hybrid)) {   // H94: the follower registers a layer's host bank only while it is staged (the leader's hybrid engine holds the pin of the whole file: the driver counts a second pin of the same pages)
         err = "layer streaming init failed: " + ls.error_msg;
         return false;
     }
@@ -3669,7 +3678,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
         // Order: the parameter (--lm-prefill-copy-piece / --lm-prefill-copy-window), then LLAMA_LM_COPY_PIECE_MIB / LLAMA_LM_COPY_WINDOW, then the default. A piece of 0 turns the pacing off.
         const char * e_piece = getenv("LLAMA_LM_COPY_PIECE_MIB");
         const char * e_win   = getenv("LLAMA_LM_COPY_WINDOW");
-        const int piece_mib  = p.copy_piece_mib >= 0 ? p.copy_piece_mib : (e_piece != nullptr ? atoi(e_piece) : ((flint || dsv41) ? 64 : 0));
+        const int piece_mib  = p.copy_piece_mib >= 0 ? p.copy_piece_mib : (e_piece != nullptr ? atoi(e_piece) : ((swa_moe || dsv41) ? 64 : 0));
         const int window     = p.copy_window > 0 ? p.copy_window : (e_win != nullptr ? atoi(e_win) : 2);
         if (piece_mib > 0 && p.n_slots >= 2 && !ls.set_pp_copy_pacing(((size_t) piece_mib) << 20, window)) {
             err = "layer streaming: " + ls.error_msg;
@@ -3682,7 +3691,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
     double  reg_us    = 0.0;
     // V4.1: 123 GiB of banks cannot be page-locked in host memory (and the mapping would have to be resident first): the banks are copied from the pageable mapping (T-DV-06) until the
     // pass's own reader fills a pinned ring (T-DV-07)
-    const bool reg_ok = (model.no_hybrid || dsv41) ? true : ls.register_all_pkg_sources(reg_bytes, reg_us);   // H94: the follower registers each bank while it is staged (churn mode)
+    const bool reg_ok = (model.no_hybrid || dsv41 || laguna) ? true : ls.register_all_pkg_sources(reg_bytes, reg_us);   // H94: the follower registers each bank while it is staged (churn mode)
     ls.exec_layers.clear();
     if (!reg_ok) {
         err = "page-locking the expert banks failed: " + ls.error_msg;
@@ -3693,7 +3702,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
     sched_back.restore();       // T-DV-08j: the context's scheduler comes back once the window is gone
 
     LLAMA_LOG_INFO("%s: lm-prefill: %s: %zu streamed layers, %zu with their %s on the device, %d slots, chunks of %d tokens, segments of %d tokens, %s slab, from batches of %d tokens (%.1f MiB page-locked here, %.0f ms)\n",
-                   __func__, dense ? "dense" : (flint ? "Flint MoE" : (dsv41 ? (dsv41_full ? "DeepSeek V4.1 (whole layers streamed)" : "DeepSeek V4.1") : "MoE")), streamed_list.size(), native_list.size(), dense ? "weights" : "experts", p.n_slots, p.ubatch, p.segment, p.act_bf16 ? "bf16" : "f32", p.min_tokens, (double) reg_bytes/1048576.0, reg_us/1e3);
+                   __func__, dense ? "dense" : (flint ? "Flint MoE" : (laguna ? "Laguna MoE" : (dsv41 ? (dsv41_full ? "DeepSeek V4.1 (whole layers streamed)" : "DeepSeek V4.1") : "MoE"))), streamed_list.size(), native_list.size(), dense ? "weights" : "experts", p.n_slots, p.ubatch, p.segment, p.act_bf16 ? "bf16" : "f32", p.min_tokens, (double) reg_bytes/1048576.0, reg_us/1e3);
 
     lm_state = std::move(S);
     if (mem.attn != nullptr) {
