@@ -111,7 +111,7 @@ def main():
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     ctx = a.ctx if a.ctx > 0 else (a.tokens + 2048 + 1023) // 1024 * 1024
-    cmd = [a.exe, "-m", a.model, "--port", str(a.port), "-c", str(ctx)] + shlex.split(a.server_args, posix=False)
+    cmd = [a.exe, "-m", a.model, "--port", str(a.port)] + ([] if a.ctx < 0 else ["-c", str(ctx)]) + shlex.split(a.server_args, posix=False)     # --ctx -1: no -c at all (the server's own default)
     env = dict(os.environ)
     env["LLAMA_LM_LOG"] = "1"
     log_path = a.out + ".log"

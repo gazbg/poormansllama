@@ -63,7 +63,7 @@ int main() {
     CHECK(default_batch(false, false, false, 1, DEF, 114688) == DEF, "another architecture keeps its default");
     CHECK(default_batch(true, false, true, 1, DEF, 114688) == DEF, "canonical mode keeps -b (a multiple of its chunk)");
     CHECK(default_batch(true, false, false, 2, DEF, 114688) == DEF, "-np 2: the pass declines its batches, the batch stays");
-    CHECK(default_batch(true, false, false, 4, DEF, 114688) == DEF, "-np 4 (the server's auto default) keeps the batch");
+    CHECK(default_batch(true, false, false, 4, DEF, 114688) == DEF, "-np 4 (the server's auto default for other models; V4.1 resolves to 1) keeps the batch");
     CHECK(default_batch(true, false, false, 0, DEF, 114688) == DEF, "-np 0 (nonsense) keeps the batch");
     CHECK(default_batch(true, false, false, -1, DEF, 114688) == DEF, "-np -1 (auto, unresolved) keeps the batch");
     CHECK(rule(DEF) == DEF, "context equal to the batch");

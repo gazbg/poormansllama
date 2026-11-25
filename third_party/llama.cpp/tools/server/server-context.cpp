@@ -150,6 +150,26 @@ std::string server_gguf_arch(const std::string & path) {
     return lm_gguf_arch(path);
 }
 
+// the training context length of a GGUF file without loading the model (0 when it cannot be read); the context the server takes without -c
+static int32_t lm_gguf_ctx_len(const std::string & path) {
+    const std::string arch = lm_gguf_arch(path);
+    if (arch.empty()) {
+        return 0;
+    }
+    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (g == nullptr) {
+        return 0;
+    }
+    int32_t n = 0;
+    const int64_t ic = gguf_find_key(g, (arch + ".context_length").c_str());
+    if (ic >= 0 && gguf_get_kv_type(g, ic) == GGUF_TYPE_UINT32) {
+        n = (int32_t) std::min<uint32_t>(gguf_get_val_u32(g, ic), INT32_MAX);
+    }
+    gguf_free(g);
+    return n;
+}
+
 // --lm-evict-layers N (the server defaults it to --lm-resident-layers minus 2 when it is not set): which N of the resident layers become evictable: spread evenly over the resident ones, never the last layer
 static std::vector<int> lm_pick_evict(const std::vector<int> & resident, int n_evict, int n_layer) {
     std::vector<int> pool = resident;
@@ -2026,8 +2046,13 @@ private:
                 const char * off = getenv("LLAMA_LM_V41_BATCH");
                 const bool   on  = off == nullptr || atoi(off) != 0;
                 const std::string gguf_arch = lm_gguf_arch(params_base.model.path);
+                // without -c the context is 0 here (the model's own length is filled in later), so the rule saw "context <= batch" and the plain command kept -b 16384: use the GGUF length (round 197)
+                const int32_t n_ctx_eff = params_base.n_ctx > 0 ? params_base.n_ctx : lm_gguf_ctx_len(params_base.model.path);
+                if (params_base.n_ctx == 0 && n_ctx_eff >= 524288) {
+                    SRV_WRN("--lm-prefill: no -c: the model's full context (%d tokens) is allocated, and such a start can fail with 'CUDA error: shared object initialization failed': pass -c\n", n_ctx_eff);
+                }
                 const int32_t nb = on ? llama_lm_batch::default_batch(gguf_arch == "deepseek41" || gguf_arch == "laguna", params_base.n_batch_set, params_base.lm_prefill_canonical,
-                                                                       params_base.n_parallel, params_base.n_batch, params_base.n_ctx) : params_base.n_batch;
+                                                                       params_base.n_parallel, params_base.n_batch, n_ctx_eff) : params_base.n_batch;
                 if (nb != params_base.n_batch) {
                     SRV_INF("lm-prefill: %s: logical batch size (-b) %d -> %d (the context, capped at %d): one sweep of the expert banks per prompt up to that length (-b or --lm-prefill-batch sets it, LLAMA_LM_V41_BATCH=0 keeps %d)\n",
                             gguf_arch == "laguna" ? "Laguna" : "DeepSeek V4.1", params_base.n_batch, nb, llama_lm_batch::V41_CAP_TOKENS, params_base.n_batch);

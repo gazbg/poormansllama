@@ -29,7 +29,7 @@ These are stock llama.cpp flags. The values below are the ones the record uses.
 | `-c`, `--ctx-size` | `262144` | Context length in tokens |
 | `-ctk`, `-ctv` | `q8_0` | KV cache type. q8_0 is about half the size of f16 |
 | `-fa` | `on` | Flash attention |
-| `-np`, `--parallel` | `1` | Number of slots. The fused and prearm features need `1`. With `--lm-prefill` on DeepSeek V4.1 the auto value resolves to `1` and a larger one is refused at start-up (`LLAMA_LM_ALLOW_MULTI_SEQ=1` overrides, but every prompt then runs on the ordinary path) |
+| `-np`, `--parallel` | `1` | Number of slots. The fused and prearm features need `1`. With `--lm-prefill` on DeepSeek V4.1 the auto value resolves to `1` for a local `-m` file (with `-hf` or `--model-url` pass `-np 1`) and a larger one is refused at start-up (`LLAMA_LM_ALLOW_MULTI_SEQ=1` overrides, but every prompt then runs on the ordinary path). Pass `-c` too: without it Laguna and V4.1 allocate 1M tokens and often die at start with a CUDA load error |
 | `-b`, `--batch-size` | `32768` | Logical batch. `--lm-prefill` takes `16384` if `-b` is not given |
 | `-ub`, `--ubatch-size` | not set | Physical batch. `--hybrid-moe` takes `2048` if not given |
 | `-fitt`, `--fit-target` | `16000` | Free VRAM to keep per device, in MiB. The owner's keep-free margin. Single value or comma list |
