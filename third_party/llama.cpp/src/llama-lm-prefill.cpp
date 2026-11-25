@@ -77,7 +77,7 @@ void (*llama_lm_stash_begin_hook)() = nullptr;
 void (*llama_lm_stash_copy_hook)(int il, const char * const * srcs, const ggml_tensor * const * members, int n) = nullptr;
 
 // true while llama_context::decode() has taken the batch for the layer-major pass (the hybrid prefill window must not open for it)
-bool llama_lm_prefill_pending = false;
+thread_local bool llama_lm_prefill_pending = false;   // per decode thread: one instance per device decodes on its own thread
 
 llama_lm_state::~llama_lm_state() = default;
 
@@ -871,7 +871,7 @@ bool llama_context::lm_acquire(const llama_lm_plan & pl) {
             S.armed        = false;
             S.armed_batch  = false;
             S.cur_w        = wmax;
-            S.free_pre     = lm_dev_free(lm_follower ? S.p.device : -1) + S.slot_total + (int64_t) S.slab_halves*(int64_t) S.slab_half + (int64_t) S.slab_extra + (int64_t) S.swa_alloc_bytes;
+            S.free_pre     = lm_dev_free(S.p.device) + S.slot_total + (int64_t) S.slab_halves*(int64_t) S.slab_half + (int64_t) S.slab_extra + (int64_t) S.swa_alloc_bytes;
             S.t_acquire_us = 0;
             S.n_arm_used++;
             return true;
@@ -880,10 +880,40 @@ bool llama_context::lm_acquire(const llama_lm_plan & pl) {
         lm_release();
     }
     S.plan_depth = (int64_t) pl.p0 + pl.n;     // T-DV-08: the V4.1 compute buffer grows with the depth of the batch's last token
-    return lm_acquire_n(pl.n, wmax);
+    return lm_acquire_n(pl.n, wmax, true);
 }
 
-bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
+// Opt-in (--lm-prefill-free-sched; the setup's 8g profile passes it), tried only when the memory guard cannot make room for a pass: the context's own scheduler holds ~1 GiB of compute buffers (a reserve for -ub 512 and the
+// decode graphs) that a pass does not use, because it runs on a scheduler of its own. An empty scheduler takes its place for the duration of the pass; lm_release reserves the real one again
+// (about 1.3 s). Only inside decode(): nothing else runs on this context meanwhile.
+void llama_context::lm_main_sched_free() {
+    auto & S = *lm_state;
+    synchronize();
+    const int64_t f0 = lm_dev_free(S.p.device);
+    const size_t max_nodes = gf_res_reserve ? gf_res_reserve->get_max_nodes() : this->graph_max_nodes(std::min(cparams.n_ctx, cparams.n_ubatch));
+    sched.reset();                       // frees the compute buffers (the persistent decode graphs point into them: dropped below)
+    for (auto & res : gf_res_prev) {
+        res.reset();
+    }
+    gf_res_prev_active = nullptr;
+    sched_new(max_nodes, cparams.pipeline_parallel);   // empty: no buffer until something is allocated on it
+    S.main_freed = true;
+    LLAMA_LOG_WARN("lm-prefill: gave the context's compute buffers back for the pass: free %lld -> %lld MiB\n", (long long) (f0/1048576), (long long) (lm_dev_free(S.p.device)/1048576));
+}
+
+void llama_context::lm_main_sched_back() {
+    auto & S = *lm_state;
+    if (!S.main_freed) {
+        return;
+    }
+    S.main_freed = false;
+    const int64_t t0 = ggml_time_us();
+    sched_need_reserve = true;
+    sched_reserve();
+    LLAMA_LOG_WARN("lm-prefill: the context's compute buffers are reserved again (%.0f ms), free %lld MiB\n", (double) (ggml_time_us() - t0)/1e3, (long long) (lm_dev_free(S.p.device)/1048576));
+}
+
+bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode) {
     auto & S = *lm_state;
     const auto & P = S.p;
 
@@ -1035,10 +1065,20 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
     auto * const vram_hook = lm_follower ? nullptr : llama_lm_vram_hook;     // H94: the follower's GPU has no hybrid expert cache
     static const int64_t dev_rows_env = getenv("LLAMA_LM_DEV_ROWS") != nullptr ? (int64_t) atoll(getenv("LLAMA_LM_DEV_ROWS")) : -1;
     if (vram_hook != nullptr && !vram_hook(this, need, 1)) {
-        // review 2026-11-22: device rows through the hybrid hook (ask for need + rows, fall back to need) sized the rows from all free memory after a refusal (inside the server's keep-free
-        // margin) and cost a shrink, a regrow and a second shrink per pass; with the hook the rows stay on the host until that path can be validated
-        LLAMA_LOG_WARN("%s: lm-prefill: could not make %.0f MiB of device memory available; this batch takes the ordinary path\n", __func__, (double) need/1048576.0);
-        return false;
+        bool made = false;
+        if (P.free_main_sched != 0 && in_decode && !S.main_freed && !sched_need_reserve && sched) {
+            lm_main_sched_free();
+            made = vram_hook(this, need, 1);
+            if (!made) {
+                lm_main_sched_back();
+            }
+        }
+        if (!made) {
+            // review 2026-11-22: device rows through the hybrid hook (ask for need + rows, fall back to need) sized the rows from all free memory after a refusal (inside the server's keep-free
+            // margin) and cost a shrink, a regrow and a second shrink per pass; with the hook the rows stay on the host until that path can be validated
+            LLAMA_LOG_WARN("%s: lm-prefill: could not make %.0f MiB of device memory available; this batch takes the ordinary path\n", __func__, (double) need/1048576.0);
+            return false;
+        }
     }
     if (vram_hook == nullptr) {
         // no expert cache to shrink (dense models, MoE without the hybrid engine): the room has to exist already. A pass that runs out of device memory half way has changed the cache, and the
@@ -1047,7 +1087,7 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         static const int64_t keep_free = getenv("LLAMA_LM_KEEP_FREE_MIB") != nullptr ? (int64_t) atoll(getenv("LLAMA_LM_KEEP_FREE_MIB"))*1048576 : 0;
         const int64_t margin = std::max<int64_t>((int64_t) 96*1048576, keep_free);
         const int64_t held   = dstream ? (int64_t) dstream->held_bytes() : 0;     // the decode ring of slots gives its memory back for the pass
-        const int64_t free_b = lm_dev_free(lm_follower ? P.device : -1) + held;
+        const int64_t free_b = lm_dev_free(P.device) + held;
         if (free_b < need + margin) {
             LLAMA_LOG_WARN("%s: lm-prefill: %.0f MiB of device memory are free, the pass needs %.0f MiB (slot window %.0f + slab %.0f + compute buffer %.0f + margin %.0f); this batch takes the ordinary path\n",
                            __func__, (double) free_b/1048576.0, (double) (need + margin)/1048576.0, (double) slot_total/1048576.0, 2*(double) half/1048576.0, (double) sched_est/1048576.0, (double) (margin + 64*1048576)/1048576.0);
@@ -1058,7 +1098,7 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         dstream->suspend();
         reset_graph_reuse();     // a graph built while the ring is away has no markers and must not be reused after it is back
     }
-    S.free_pre   = lm_dev_free(lm_follower ? P.device : -1);
+    S.free_pre   = lm_dev_free(P.device);
     S.slot_total = slot_total;
     S.cur_w      = wmax;
     S.vram_hooked = vram_hook != nullptr;
@@ -1078,7 +1118,7 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax) {
         static const int64_t keep_free_d  = getenv("LLAMA_LM_KEEP_FREE_MIB") != nullptr ? (int64_t) atoll(getenv("LLAMA_LM_KEEP_FREE_MIB"))*1048576 : 0;
         if (dev_rows_env != 0) {
             // the slot window is allocated already (lm_alloc_slots above); the slab's chunk buffers, the masks, the carries and the compute buffer are still to come
-            const int64_t avail = lm_dev_free(lm_follower ? P.device : -1) - (int64_t) n_halves*(int64_t) half - swa_total - (int64_t) dsv4_carry_bytes - sched_est
+            const int64_t avail = lm_dev_free(P.device) - (int64_t) n_halves*(int64_t) half - swa_total - (int64_t) dsv4_carry_bytes - sched_est
                                 - std::max<int64_t>((int64_t) 1024*1048576, keep_free_d);
             drows = std::min<int64_t>(hs_rows, std::max<int64_t>(avail, 0)/(int64_t) row_b);
             if (dev_rows_env > 0) {
@@ -1234,7 +1274,7 @@ void llama_context::lm_release() {
     // G40: what this pass really took on the device besides the slot window and the slab (the next pass asks for it)
     if (S.live && S.free_pre > 0) {
         // the V4.1 carries are part of the footprint here but are asked for apart (need), so they are taken out of the measurement (review 2026-11-22: counted twice before)
-        const int64_t var = S.free_pre - lm_dev_free(lm_follower ? S.p.device : -1) - S.slot_total - (int64_t) S.slab_halves*(int64_t) S.slab_half - (int64_t) S.slab_extra - (int64_t) S.swa_alloc_bytes
+        const int64_t var = S.free_pre - lm_dev_free(S.p.device) - S.slot_total - (int64_t) S.slab_halves*(int64_t) S.slab_half - (int64_t) S.slab_extra - (int64_t) S.swa_alloc_bytes
                           - (int64_t) S.dsv4_carry_bytes;
         // a pass of a few tokens (the 4-token tail behind a checkpoint) measures only the fixed cost; scaled by the width ratio it asked for 2 GB and starved the next pass (found 2026-10-20)
         if (var > 0 && S.cur_w >= 256) {
@@ -1296,6 +1336,7 @@ void llama_context::lm_release() {
         }
         reset_graph_reuse();
     }
+    lm_main_sched_back();     // before the expert cache takes the room back
     const int64_t t_r1 = ggml_time_us();
     if (S.vram_hooked && llama_lm_vram_hook != nullptr) {
         llama_lm_vram_hook(this, 0, 0);
@@ -3750,6 +3791,7 @@ struct llama_lm_prefill_params llama_lm_prefill_default_params(void) {
     p.copy_piece_mib = -1;
     p.copy_window    = -1;
     p.mm_batches     = 0;
+    p.free_main_sched = 0;
     return p;
 }
 

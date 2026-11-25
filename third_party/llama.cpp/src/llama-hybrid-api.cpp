@@ -11,7 +11,7 @@ extern void (*llama_hybrid_decode_hook)(llama_context * ctx, int32_t n_tokens); 
 extern void (*llama_hybrid_batch_hook)(llama_context * ctx, const llama_batch & batch);   // llama-context.cpp
 extern bool (*llama_lm_vram_hook)(llama_context * ctx, int64_t need_bytes, int begin);   // llama-lm-prefill.cpp
 extern bool (*llama_lm_seed_hook)(ggml_backend_sched_eval_callback * cb, void ** ud);   // llama-lm-prefill.cpp
-extern bool llama_lm_prefill_pending;                                                    // llama-lm-prefill.cpp
+extern thread_local bool llama_lm_prefill_pending;                                       // llama-lm-prefill.cpp
 extern void (*llama_lm_stash_begin_hook)();                                              // llama-lm-prefill.cpp
 extern void (*llama_lm_stash_copy_hook)(int il, const char * const * srcs, const ggml_tensor * const * members, int n);   // llama-lm-prefill.cpp
 #endif
@@ -24,6 +24,7 @@ extern void (*llama_lm_stash_copy_hook)(int il, const char * const * srcs, const
 #include <cstring>
 #include <list>
 #include <map>
+#include <mutex>
 #include <vector>
 #include <thread>
 
@@ -82,11 +83,12 @@ void llama_hybrid_prepare_env(int32_t initial_slots, const char * freq_path) {
 }
 
 #ifdef LLAMA_LAYER_STREAMING
-static int64_t g_hybrid_keep_free = 0;
-static int64_t g_hybrid_safety    = 0;
-static int64_t g_hybrid_slack     = 0;
-static int     g_hybrid_min_slots = 8;
-static llama_context * g_hybrid_ctx = nullptr;
+// all state below is per instance thread: --gpu-instances runs one engine, one context and one decode thread per device (load_model and the loop run on that thread)
+static thread_local int64_t g_hybrid_keep_free = 0;
+static thread_local int64_t g_hybrid_safety    = 0;
+static thread_local int64_t g_hybrid_slack     = 0;
+static thread_local int     g_hybrid_min_slots = 8;
+static thread_local llama_context * g_hybrid_ctx = nullptr;
 
 #ifdef _WIN32
 // diagnostic only (LLAMA_HYBRID_CRASH_TRACE=1): symbolised stack of an access violation
@@ -149,9 +151,9 @@ struct hybrid_prefill_state {
     double   mib_per_row = 0.0;     // measured growth of the compute buffers per extra ubatch row
     int64_t  n_begin     = 0;
 };
-static hybrid_prefill_state g_hp;
-static int  g_lm_slots_before = 0;          // T-HX-12: the expert cache's slots per layer before the pass shrank it (0: it did not shrink)
-static bool g_lm_regrow_pending = false;   // G32: the expert cache shrank for a layer-major pass and has not grown back yet
+static thread_local hybrid_prefill_state g_hp;
+static thread_local int  g_lm_slots_before = 0;          // T-HX-12: the expert cache's slots per layer before the pass shrank it (0: it did not shrink)
+static thread_local bool g_lm_regrow_pending = false;   // G32: the expert cache shrank for a layer-major pass and has not grown back yet
 
 static bool hybrid_diag() {
     static const bool d = getenv("LLAMA_HYBRID_FREE_WATCH_MS") != nullptr;
@@ -159,6 +161,12 @@ static bool hybrid_diag() {
 }
 
 static int64_t hybrid_free_bytes() {
+    {
+        size_t f = 0, t = 0;
+        if (llama_moe_hybrid_device_memory_impl(&f, &t)) {   // the device of this instance's engine, not the first GPU of the process
+            return (int64_t) f;
+        }
+    }
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         if (ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
             size_t free_b = 0, total_b = 0;
@@ -282,7 +290,7 @@ struct hybrid_seed_state {
     ggml_backend_sched_eval_callback orig_cb = nullptr;
     void *                orig_ud    = nullptr;
 };
-static hybrid_seed_state g_seed;
+static thread_local hybrid_seed_state g_seed;
 
 static bool hybrid_probe_cb(ggml_tensor * t, bool ask, void * ud) {
     GGML_UNUSED(ud);
@@ -349,7 +357,7 @@ struct hybrid_manifest_state {
     std::map<uint64_t, std::vector<double>> store;
     std::list<uint64_t>                   lru;                    // most recent first
 };
-static hybrid_manifest_state g_mf;
+static thread_local hybrid_manifest_state g_mf;   // the conversation scores of this instance's engine (--gpu-instances)
 
 static uint64_t hybrid_token_hash(const llama_token * tok, int n) {
     uint64_t h = 1469598103934665603ULL;
@@ -564,7 +572,7 @@ static void hybrid_idle_watch(double idle_s) {
         s.cool_until_us = g_trim_cool_us;
         s.pts           = g_trim_pts;
         s.dirty         = g_idle_dirty.load();
-        s.lm_pending    = llama_lm_prefill_pending;
+        s.lm_pending    = false;     // the pass flag is per decode thread (--gpu-instances) and set only around the decode hooks; this watcher thread cannot read it, srv_busy covers a server pass
         s.srv_busy      = g_srv_busy.load();
         s.in_prompt     = !g_trim_in_prefill.load() && g_in_prompt.load() && s.srv_busy == 1;      // srv_busy -1 = the server never said (a non-server caller): never suppress
         s.last_touch_us = g_idle_last_us.load();
@@ -743,6 +751,9 @@ static bool hybrid_lm_vram(llama_context * ctx, int64_t need_bytes, int begin) {
 
 static void hybrid_kv_pressure(llama_context * lctx, int64_t commit_bytes) {
     GGML_UNUSED(lctx);   // not trusted: the registered context is the one whose graphs hold the old cache tensors
+    if (g_hybrid_ctx == nullptr) {
+        return;   // no instance registered on this thread (the hook pointers are process-wide, the state is per thread)
+    }
     bool shrunk = false;
     if (!llama_moe_hybrid_make_room_impl(commit_bytes + g_hybrid_keep_free + g_hybrid_safety, g_hybrid_slack, g_hybrid_min_slots, &shrunk)) {
         LLAMA_LOG_WARN("%s: hybrid-moe: could not make room for a KV commit of %.1f MiB\n", __func__, (double) commit_bytes/1048576.0);
@@ -928,12 +939,33 @@ void llama_hybrid_set_busy(bool busy) {
 #endif
 }
 
+#ifdef LLAMA_LAYER_STREAMING
+extern "C" {
+#ifdef _WIN32
+__declspec(dllimport)
+#endif
+void ggml_backend_cuda_lazy_set_thread_device(int device);   // ggml-cuda.cu
+}
+#endif
+
+void llama_hybrid_bind_thread(int32_t cuda_ordinal) {
+#ifdef LLAMA_LAYER_STREAMING
+    ggml_backend_cuda_lazy_set_thread_device((int) cuda_ordinal);
+    llama_moe_hybrid_set_instance_thread(true);
+#else
+    GGML_UNUSED(cuda_ordinal);
+#endif
+}
+
 void llama_hybrid_shutdown(void) {
 #ifdef LLAMA_LAYER_STREAMING
-    llama_hybrid_decode_hook = nullptr;
-    g_seed = hybrid_seed_state();
+    static std::mutex shutdown_mtx;
+    std::lock_guard<std::mutex> shutdown_lock(shutdown_mtx);   // --gpu-instances: instances can shut down at the same time and the watcher threads below are process-wide
+    g_seed = hybrid_seed_state();   // the process-wide hook pointers stay: they are inert on a thread without a registered context (another instance may still run)
     llama_moe_hybrid_set_keep_stats(false);
     g_hp = hybrid_prefill_state();
+    g_lm_slots_before = 0;
+    g_mf = hybrid_manifest_state();
     g_watch_stop = true;
     if (g_watch.joinable()) {
         g_watch.join();
@@ -964,13 +996,7 @@ void llama_hybrid_shutdown(void) {
 #endif
     g_trim_cool_len_us = 10000000;
     g_trim_cool_us     = 0;
-    llama_kv_lazy_pressure_cb = nullptr;
-    llama_lm_vram_hook = nullptr;
-    llama_lm_seed_hook = nullptr;
-    llama_lm_stash_begin_hook = nullptr;
-    llama_lm_stash_copy_hook = nullptr;
     llama_moe_hybrid_stash_poll_impl(true);
-    llama_hybrid_batch_hook = nullptr;
     g_hybrid_ctx = nullptr;
 #endif
 }
