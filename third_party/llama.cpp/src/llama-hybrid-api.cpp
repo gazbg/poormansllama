@@ -471,7 +471,7 @@ static int64_t g_last_ws_drop    = 0;            // the last trim's working-set 
 static int64_t g_last_avail_gain = 0;
 static int     g_noop_streak     = 0;
 static std::atomic<bool> g_in_prompt{false};     // the last decode call was a prompt batch (>= 64 tokens); cleared by a small decode and when the server goes idle
-static bool    g_trim_in_prefill = false;        // LLAMA_HYBRID_TRIM_IN_PREFILL=1 allows pressure trims while a prompt batch is processed (default: not)
+static std::atomic<bool> g_trim_in_prefill{false};        // LLAMA_HYBRID_TRIM_IN_PREFILL=1 allows pressure trims while a prompt batch is processed (default: not)
 static bool    g_trim_selfcheck  = false;        // LLAMA_HYBRID_TRIM_SELFCHECK: default ON when the trigger was armed by default, OFF for an explicit threshold
 #ifdef _WIN32
 static void * g_debug_private = nullptr;        // LLAMA_HYBRID_DEBUG_PRIVATE_MIB: a measurement-only block of private pageable memory (plan 12.25)
@@ -518,8 +518,8 @@ static int64_t hybrid_idle_trim_now(const char * why, int64_t quiet_us, int64_t 
     if (us < 0) {
         LLAMA_LOG_WARN("hybrid-moe: idle trim: the trim FAILED (%s, code %lld), available %lld MiB\n", why, (long long) us, (long long) (a0 >> 20));
     } else {
-        LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms (%s%s), available %lld -> %lld MiB, working set %.1f -> %.1f GiB (private %.1f -> %.1f GiB), %.1f s since the previous trim, lowest available %lld MiB\n",
-                       (double) us/1000.0, why, quiet_us > 0 ? ", after the trigger" : "", (long long) (a0 >> 20), (long long) (a1 >> 20), (double) ws0/G, (double) ws1/G, (double) pws0/G, (double) pws1/G, since, (long long) (lowest >> 20));
+        LLAMA_LOG_WARN("hybrid-moe: idle trim: working set trimmed in %.1f ms (%s%s%s), available %lld -> %lld MiB, working set %.1f -> %.1f GiB (private %.1f -> %.1f GiB), %.1f s since the previous trim, lowest available %lld MiB\n",
+                       (double) us/1000.0, why, quiet_us > 0 ? ", after the trigger" : "", g_in_prompt.load() ? ", inside a prompt batch" : "", (long long) (a0 >> 20), (long long) (a1 >> 20), (double) ws0/G, (double) ws1/G, (double) pws0/G, (double) pws1/G, since, (long long) (lowest >> 20));
     }
     return a1;
 }
@@ -566,7 +566,7 @@ static void hybrid_idle_watch(double idle_s) {
         s.dirty         = g_idle_dirty.load();
         s.lm_pending    = llama_lm_prefill_pending;
         s.srv_busy      = g_srv_busy.load();
-        s.in_prompt     = !g_trim_in_prefill && g_in_prompt.load() && s.srv_busy != 0;
+        s.in_prompt     = !g_trim_in_prefill.load() && g_in_prompt.load() && s.srv_busy == 1;      // srv_busy -1 = the server never said (a non-server caller): never suppress
         s.last_touch_us = g_idle_last_us.load();
         s.idle_us       = idle_us;
         switch (llama_hybrid_trim_decide(s)) {
@@ -949,6 +949,7 @@ void llama_hybrid_shutdown(void) {
         g_idle_th = nullptr;
     }
     g_srv_busy = -1;
+    g_in_prompt.store(false);
     g_idle_started = false;
     g_noop_streak = 0;
     g_trim_selfcheck = false;
