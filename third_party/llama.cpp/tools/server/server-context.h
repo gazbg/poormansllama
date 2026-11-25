@@ -60,6 +60,9 @@ struct server_context_meta {
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
 
+// the architecture name of a GGUF file without loading the model ("" when it cannot be read)
+std::string server_gguf_arch(const std::string & path);
+
 struct server_context {
     std::unique_ptr<server_context_impl> impl;
 

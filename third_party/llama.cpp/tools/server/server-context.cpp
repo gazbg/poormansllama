@@ -146,6 +146,10 @@ static std::string lm_gguf_arch(const std::string & path) {
     return arch;
 }
 
+std::string server_gguf_arch(const std::string & path) {
+    return lm_gguf_arch(path);
+}
+
 // --lm-evict-layers N (the server defaults it to --lm-resident-layers minus 2 when it is not set): which N of the resident layers become evictable: spread evenly over the resident ones, never the last layer
 static std::vector<int> lm_pick_evict(const std::vector<int> & resident, int n_evict, int n_layer) {
     std::vector<int> pool = resident;

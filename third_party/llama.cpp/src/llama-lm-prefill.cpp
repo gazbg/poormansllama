@@ -3410,6 +3410,12 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
               " without -kvu gives every slot its own KV stream and the pass would decline every batch, plan 12.34): use -kvu (the server's default at -np auto) or -np 1";
         return false;
     }
+    // DeepSeek V4.1 keeps one KV stream per sequence even with a unified cache, and the pass needs one contiguous block (lm_block refuses n_stream != 1): with several slots EVERY batch was declined
+    // (a 10k-token prompt took 22.7 minutes on the ordinary path, 27 times slower, plan 12.22): refused here by name. LLAMA_LM_ALLOW_MULTI_SEQ=1 lifts the refusal for research.
+    if (dsv41 && cparams.n_seq_max > 1 && !allow_multi_seq) {
+        err = "the DeepSeek V4.1 layer-major pass needs one slot (-np " + std::to_string(cparams.n_seq_max) + " gives every sequence its own KV stream, with or without -kvu, and the pass would decline every batch): use -np 1";
+        return false;
+    }
     if (!cparams.flash_attn || !cparams.causal_attn) {
         err = "flash attention is required (the prefill uses its implicit causal mask)";
         return false;
