@@ -2017,13 +2017,14 @@ private:
             }
             {
                 // plan 12.32: DeepSeek V4.1 reads all its expert banks from the disk once per pass, so a prompt longer than -b takes several sweeps (24k tokens at 16,384: two, 100k: seven);
-                // without an explicit -b the batch becomes the context size (capped, see include/llama-lm-batch.h). An explicit -b is never touched; LLAMA_LM_V41_BATCH=0 keeps the old default.
+                // without an explicit -b the batch becomes the context size (capped, see include/llama-lm-batch.h), at -np 1 only (with several sequences the pass declines its batches). An explicit -b or
+                // --lm-prefill-batch is never touched; LLAMA_LM_V41_BATCH=0 keeps the old default.
                 const char * off = getenv("LLAMA_LM_V41_BATCH");
                 const bool   on  = off == nullptr || atoi(off) != 0;
                 const int32_t nb = on ? llama_lm_batch::default_batch(lm_gguf_arch(params_base.model.path) == "deepseek41", params_base.n_batch_set, params_base.lm_prefill_canonical,
-                                                                       params_base.n_batch, params_base.n_ctx) : params_base.n_batch;
+                                                                       params_base.n_parallel, params_base.n_batch, params_base.n_ctx) : params_base.n_batch;
                 if (nb != params_base.n_batch) {
-                    SRV_INF("lm-prefill: DeepSeek V4.1: logical batch size (-b) %d -> %d (the context, capped at %d): one sweep of the expert banks per prompt up to that length (-b sets it, LLAMA_LM_V41_BATCH=0 keeps %d)\n",
+                    SRV_INF("lm-prefill: DeepSeek V4.1: logical batch size (-b) %d -> %d (the context, capped at %d): one sweep of the expert banks per prompt up to that length (-b or --lm-prefill-batch sets it, LLAMA_LM_V41_BATCH=0 keeps %d)\n",
                             params_base.n_batch, nb, llama_lm_batch::V41_CAP_TOKENS, params_base.n_batch);
                     params_base.n_batch = nb;
                 }
@@ -2142,7 +2143,7 @@ private:
                     SRV_WRN("--lm-prefill: DeepSeek V4.1 with -np %d: the layer-major pass declines its batches (one KV stream per sequence) and a prompt runs on the ordinary path, 27 times slower in the measured case: use -np 1\n", params_base.n_parallel);
                 }
                 if (is_dsv41 && llama_n_batch(ctx_tgt) < llama_n_ctx(ctx_tgt)) {
-                    SRV_WRN("--lm-prefill: DeepSeek V4.1 reads all expert banks once per batch of a prompt; with -b %u a prompt longer than %u tokens takes several sweeps of the disk: use -b %u (the context size) or more\n",
+                    SRV_WRN("--lm-prefill: DeepSeek V4.1 reads all expert banks once per batch of a prompt; with -b %u a prompt longer than %u tokens takes several sweeps of the disk: use -b %u (the context size) or more (a batch above 131,072 tokens pins more than ~10 GB of host slab; -np 1 without -b picks min(context, 131,072) itself)\n",
                             llama_n_batch(ctx_tgt), llama_n_batch(ctx_tgt), llama_n_ctx(ctx_tgt));
                 }
             }
