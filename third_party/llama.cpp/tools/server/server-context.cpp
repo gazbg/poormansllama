@@ -2049,7 +2049,7 @@ private:
                 // without -c the context is 0 here (the model's own length is filled in later), so the rule saw "context <= batch" and the plain command kept -b 16384: use the GGUF length (round 197)
                 const int32_t n_ctx_eff = params_base.n_ctx > 0 ? params_base.n_ctx : lm_gguf_ctx_len(params_base.model.path);
                 if (params_base.n_ctx == 0 && n_ctx_eff >= 524288) {
-                    SRV_WRN("--lm-prefill: no -c: the model's full context (%d tokens) is allocated, and such a start can fail with 'CUDA error: shared object initialization failed': pass -c\n", n_ctx_eff);
+                    SRV_WRN("--lm-prefill: no -c: the model's full context (%d tokens) is allocated, which can need far more video memory than the card has; such a start can fail with 'CUDA error: shared object initialization failed'. Pass -c (tested: 32768 for Laguna, 114688 for DeepSeek V4.1)\n", n_ctx_eff);
                 }
                 const int32_t nb = on ? llama_lm_batch::default_batch(gguf_arch == "deepseek41" || gguf_arch == "laguna", params_base.n_batch_set, params_base.lm_prefill_canonical,
                                                                        params_base.n_parallel, params_base.n_batch, n_ctx_eff) : params_base.n_batch;
