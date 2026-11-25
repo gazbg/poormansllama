@@ -532,6 +532,9 @@ if (LLAMA_LAYER_STREAMING)
     llama_build_and_test(test-layer-streaming-trim-gate.cpp)
     target_compile_definitions(test-layer-streaming-trim-gate PRIVATE LLAMA_LAYER_STREAMING)
 
+    # Plan 12.32: host-only proof of the --lm-prefill default batch for DeepSeek V4.1 (include/llama-lm-batch.h): the rule, the cases it must not touch, bounds, negative controls.
+    llama_build_and_test(test-layer-streaming-lm-batch.cpp)
+
     # G14: host-only BITWISE equivalence of the lean host expert leg of the
     # hybrid MoE decode (src/llama-moe-lean.h) against the ggml graph it
     # replaces, over the quantization types a model may use, every miss count,
