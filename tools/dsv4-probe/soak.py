@@ -15,15 +15,18 @@ PASS CONTRACT (fixed before any long run; every item is reported, an item that c
   2. no log line matches the failure patterns (BAD below);
   3. with --lm-prefill in the server args: at least 90% as many 'lm-prefill: pass' log lines as requests (the pass really ran);
   4. wall drift: per prompt slice, the median wall of the last 10% of its needle requests <= 1.25 x the median of its first 10% (the cold first request of a slice is skipped);
-  5. decode: the median predicted_per_second of the last 10% of the long requests >= 0.8 x that of the first 10% (needs >= 6 long requests);
-  6. idle VRAM (nvidia-smi memory.used before each request): median of the last 10% minus median of the first 10% <= 100 MiB;
-  7. the server's Private Bytes: median of the last 10% of the samples <= 1.10 x the median of the first 10%; paging-file usage rises by <= 5 points (needs >= 6 samples each).
+  5. decode: the median predicted_per_second of the last 10% of the long requests >= 0.8 x that of the 10%-20% stretch (needs >= 20 long requests);
+  6. idle VRAM (nvidia-smi memory.used before each request): median of the last 10% minus median of the 10%-20% stretch <= 100 MiB (needs >= 20 requests: the first requests include the warm-up);
+  7. the server's Private Bytes: median of the last 10% of the samples <= 1.10 x the median of the 10%-20% stretch; paging-file usage rises by <= 5 points (needs >= 60 samples).
 Exit codes: 0 PASS, 1 FAIL, 2 harness error, 130 interrupted (the summary then covers the requests that ran).
 
 Run it through the GPU mutex wrapper, exactly like the smoke test (TimeoutSeconds is the mutex WAIT, not a kill timer; stop the run with Ctrl-C, the server and typeperf
 are in a Job object and die with this process even if the console is closed):
 
-  powershell -NoProfile -File tools/with-gpu-lock.ps1 -VerdictTag soak-run1 -AllowUnprovenanced -TimeoutSeconds 7200 -Command "python -I tools/dsv4-probe/soak.py --exe <llama-server.exe> --model <gguf> --tokens 4000 --ctx 32768 --hours 24 --period-s 900 --out build/dsv4-probe/soak/run1 --server-args '-ngl 99 --cpu-moe -fit off -fa on -np 1 -ub 2048 --cache-ram 0 -t 16 --lm-prefill --lm-prefill-min 64 --ctx-checkpoints 0' > build/dsv4-probe/soak/run1.txt 2>&1"
+  1. put the server arguments on ONE line in a file, e.g. build/dsv4-probe/soak/run1.args:
+       -ngl 99 --cpu-moe -fit off -fa on -np 1 -ub 2048 --cache-ram 0 -t 16 --lm-prefill --lm-prefill-min 64 --ctx-checkpoints 0
+  2. powershell -NoProfile -File tools/with-gpu-lock.ps1 -VerdictTag soak-run1 -AllowUnprovenanced -TimeoutSeconds 7200 -Command "python -I tools/dsv4-probe/soak.py --exe C:/path/llama-server.exe --model C:/path/model.gguf --tokens 4000 --ctx 32768 --hours 24 --period-s 900 --out build/dsv4-probe/soak/run1 --server-args-file build/dsv4-probe/soak/run1.args > build/dsv4-probe/soak/run1.txt 2>&1"
+  (paths without spaces; the double quotes around the whole -Command string are the only quotes)
 
 Add --hybrid-moe -fitt 1024 to the server args to soak the hybrid decode. Nothing here downloads, kills another process, or changes system settings.
 """
@@ -144,16 +147,29 @@ def med(xs):
     return statistics.median(xs) if xs else None
 
 
-def tenth(xs):
+def base_recent(xs, min_n):
+    """(baseline, recent) = the samples in 10%-20% of the run (after the model load and the first requests) and the LAST 10%; None when there are fewer than min_n samples."""
+    if len(xs) < min_n:
+        return None
     k = max(1, len(xs) // 10)
-    return xs[:k], xs[-k:]
+    return xs[k:2 * k], xs[-k:]
 
 
-def counters_check(path):
-    """Private Bytes and paging-file drift from the typeperf csv; n/a when there are too few samples."""
+def stamp_epoch(s):
+    """typeperf's naive local timestamp "MM/DD/YYYY HH:MM:SS.mmm" -> epoch seconds (the same clock as time.time(); no DST change inside a run is assumed)."""
+    try:
+        return time.mktime(time.strptime(s.strip().strip('"')[:19], "%m/%d/%Y %H:%M:%S"))
+    except ValueError:
+        return None
+
+
+def counters_check(path, after_epoch=0.0):
+    """Private Bytes and paging-file drift from the typeperf csv (samples after the server was healthy, so the model load is not in them); n/a when there are too few samples."""
     out = {"private_bytes": "n/a", "paging_file": "n/a"}
     try:
         rows = list(csv.reader(open(path, encoding="utf-8", errors="replace")))
+        h0 = next(i for i, r in enumerate(rows) if len(r) > 1 and "PDH-CSV" in r[0])        # typeperf writes a blank line first
+        rows = rows[h0:]
         head = rows[0]
         pb = next((i for i, h in enumerate(head) if "Private Bytes" in h), None)
         pf = next((i for i, h in enumerate(head) if "Paging File" in h), None)
@@ -162,19 +178,24 @@ def counters_check(path):
             v = []
             for r in rows[1:]:
                 try:
+                    ts = stamp_epoch(r[0])
+                    if ts is not None and ts < after_epoch:
+                        continue
                     v.append(float(r[i]))
                 except (ValueError, IndexError):
                     pass
             return v
         if pb is not None:
             v = col(pb)
-            if len(v) >= 60:
-                a, b = tenth(v)
+            br = base_recent(v, 60)
+            if br:
+                a, b = br
                 out["private_bytes"] = {"first": med(a), "last": med(b), "ratio": round(med(b) / med(a), 3) if med(a) else None}
         if pf is not None:
             v = col(pf)
-            if len(v) >= 60:
-                a, b = tenth(v)
+            br = base_recent(v, 60)
+            if br:
+                a, b = br
                 out["paging_file"] = {"first": med(a), "last": med(b), "rise_points": round(med(b) - med(a), 2)}
     except Exception as e:
         out["error"] = str(e)
@@ -203,20 +224,22 @@ def verdict(res, recs, a, pos_log_text, interrupted, rc):
     res["drift_ratio_per_slice"] = ratios
     checks["wall_drift"] = (max(ratios.values()) <= 1.25) if ratios else "n/a"
     pps = [r["predicted_per_second"] for r in longs if r.get("predicted_per_second")]
-    if len(pps) >= 6:
-        a_, b_ = tenth(pps)
+    br = base_recent(pps, 20)
+    if br:
+        a_, b_ = br
         res["decode_ratio"] = round(med(b_) / med(a_), 3)
         checks["decode_drift"] = res["decode_ratio"] >= 0.8
     else:
         checks["decode_drift"] = "n/a"
     vr = [r["vram_idle_mib_before"] for r in recs if r.get("vram_idle_mib_before") is not None]
-    if len(vr) >= 6:
-        a_, b_ = tenth(vr)
+    br = base_recent(vr, 20)
+    if br:
+        a_, b_ = br
         res["vram_drift_mib"] = round(med(b_) - med(a_), 1)
         checks["vram_drift"] = res["vram_drift_mib"] <= 100
     else:
         checks["vram_drift"] = "n/a"
-    c = counters_check(a.out + ".counters.csv")
+    c = counters_check(a.out + ".counters.csv", res.get("ready_epoch", 0.0))
     res["counters"] = c
     checks["private_bytes"] = (c["private_bytes"]["ratio"] <= 1.10) if isinstance(c["private_bytes"], dict) and c["private_bytes"]["ratio"] else "n/a"
     checks["paging_file"] = (c["paging_file"]["rise_points"] <= 5) if isinstance(c["paging_file"], dict) else "n/a"
@@ -251,11 +274,14 @@ def main():
     ap.add_argument("--max-consec-errors", type=int, default=2)
     ap.add_argument("--port", type=int, default=8199)
     ap.add_argument("--server-args", default="")
+    ap.add_argument("--server-args-file", default="", help="a text file holding the server arguments on one line (no shell quoting: the wrapper runs the command through cmd.exe, where nested quotes break)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--load-timeout", type=int, default=900)
     ap.add_argument("--request-timeout", type=int, default=3600)
     a = ap.parse_args()
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    if a.server_args_file:
+        a.server_args = (a.server_args + " " + open(a.server_args_file, encoding="utf-8").read().strip()).strip()
     if available_mb() is None:
         print("soak: the available-memory call failed on this machine; refusing to start (the memory columns would be empty)")
         return 2
@@ -300,6 +326,7 @@ def main():
                 pass
             time.sleep(2)
         t_start = time.time()
+        res["ready_epoch"] = t_start
         t_end = t_start + a.hours * 3600
         i = 0
         next_start = time.time()

@@ -64,7 +64,8 @@ def split(p, o, tail_s):
     close = (sp + p["regrow_s"]) - p["eval_s"]
     return {"total": total, "regrow": regrow, "tail": tail, "body": body, "closure_p": close, "closure_o": (so + o["regrow_s"]) - o["eval_s"],
             "stall_p": sum(1 for t in p["times"] if t > STALL_S), "stall_o": sum(1 for t in o["times"] if t > STALL_S),
-            "tail_tokens_p": sum(1 for t in p["times"] if t > tail_s), "tail_tokens_o": sum(1 for t in o["times"] if t > tail_s)}
+            "tail_tokens_p": sum(1 for t in p["times"] if t > tail_s), "tail_tokens_o": sum(1 for t in o["times"] if t > tail_s),
+            "median_ms_p": 1000 * statistics.median(p["times"]), "median_ms_o": 1000 * statistics.median(o["times"])}
 
 
 def main():
@@ -84,6 +85,7 @@ def main():
         for k in agg:
             agg[k] += s[k]
         worst_closure = max(worst_closure, abs(s["closure_p"]))        # the rule is about the PASS arm (the regrow is charged to its eval timer); the only arm's closure is informational
+        print("request %d: median token %.1f ms (pass) against %.1f ms (only), ratio %.3f" % (i, s["median_ms_p"], s["median_ms_o"], s["median_ms_p"] / s["median_ms_o"]))
         print("request %d: excess %.2f s = regrow %.2f + tail %.2f + body %.2f | closure pass %.3f only %.3f | stall tokens (>1.5 s) pass %d only %d | tokens > %.0f ms pass %d only %d" % (
             i, s["total"], s["regrow"], s["tail"], s["body"], s["closure_p"], s["closure_o"], s["stall_p"], s["stall_o"], a.tail_ms, s["tail_tokens_p"], s["tail_tokens_o"]))
     frac = (agg["regrow"] + agg["tail"]) / agg["total"] if agg["total"] else float("nan")

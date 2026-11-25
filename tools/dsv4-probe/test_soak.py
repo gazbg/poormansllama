@@ -66,5 +66,28 @@ p = os.path.join(tempfile.mkdtemp(), "x.log")
 open(p, "wb").write(b"fine line\nCUDA error: illegal memory access\nhalf-writ")
 off, hh = soak.scan_log(p)
 check("scan_log finds a bad line and stops before the half-written one", len(hh) == 1 and off == len(b"fine line\nCUDA error: illegal memory access\n"), f"offset {off} hits {len(hh)}")
+# typeperf writes a BLANK line before the header (found by the round-189 smoke: the check silently said n/a)
+BS = chr(92)
+CRLF = chr(13) + chr(10)
+
+
+def fake_counters(growth):
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "c.csv")
+    names = ["Memory" + BS + "Available MBytes", "Paging File(_Total)" + BS + "% Usage", "Process(llama-server)" + BS + "Private Bytes"]
+    head = ",".join(['"(PDH-CSV 4.0)"'] + ['"' + BS + BS + "M" + BS + n + '"' for n in names]) + CRLF
+    rows = []
+    for i in range(100):
+        pb = 10e9 if i < 10 else 10e9 * (1 + growth * (i - 10) / 90.0)       # a load phase (first 10%) then a plateau or a leak
+        rows.append('"11/25/2026 12:00:%02d.000","40000","12.5","%d"' % (i % 60, pb) + CRLF)
+    open(p, "wb").write((CRLF + head + "".join(rows)).encode("utf-8"))
+    return p
+
+
+c = soak.counters_check(fake_counters(0.0))
+check("counters_check reads the file with a leading blank line (flat memory)", isinstance(c["private_bytes"], dict) and abs(c["private_bytes"]["ratio"] - 1.0) < 0.01, str(c))
+c = soak.counters_check(fake_counters(0.5))
+check("counters_check sees a 50% Private Bytes leak", isinstance(c["private_bytes"], dict) and c["private_bytes"]["ratio"] > 1.2, str(c))
+check("base_recent is None below the minimum and skips the first 10%", soak.base_recent(list(range(10)), 20) is None and soak.base_recent(list(range(40)), 20) == ([4, 5, 6, 7], [36, 37, 38, 39]))
 print("FAILED: %s" % FAILS if FAILS else "ALL OK")
 sys.exit(1 if FAILS else 0)
