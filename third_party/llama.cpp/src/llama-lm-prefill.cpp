@@ -3400,10 +3400,12 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
             return false;
         }
     }
-    if (laguna && cparams.n_seq_max > 1) {
+    static const bool allow_multi_seq = getenv("LLAMA_LM_ALLOW_MULTI_SEQ") != nullptr && atoi(getenv("LLAMA_LM_ALLOW_MULTI_SEQ")) != 0;   // research switch: the multi-sequence cases are unvalidated
+    if (swa_moe && cparams.n_seq_max > 1 && !allow_multi_seq) {
         // plan docs/plans/dsv4-exclusive-expert-tiers-plan.md 12.34 (rounds 165-166): at -np 2 -kvu the Laguna pass ran but gave a WRONG answer ('<think><think>...' against '7391-QX' of the stock server
         // at the same settings, deterministic); the cause is not found, so the pass is validated at one sequence only and refuses to start otherwise (a wrong answer is never an option)
-        err = "the Laguna layer-major pass is validated at -np 1 only (at -np " + std::to_string(cparams.n_seq_max) + " -kvu it gave a wrong answer, plan 12.34): use -np 1";
+        err = std::string("the ") + (laguna ? "Laguna" : "Flint") + " layer-major pass is validated at -np 1 only (at -np " + std::to_string(cparams.n_seq_max) +
+              " -kvu it gave a wrong answer until the unified-cache mask was fixed, plan 12.34; LLAMA_LM_ALLOW_MULTI_SEQ=1 lifts this for research): use -np 1";
         return false;
     }
     if (!cparams.flash_attn || !cparams.causal_attn) {

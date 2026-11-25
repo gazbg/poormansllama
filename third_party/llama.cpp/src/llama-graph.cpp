@@ -1705,7 +1705,9 @@ bool llm_graph_context::use_implicit_causal_mask() const {
         return lm->implicit_causal &&
             cparams.causal_attn && cparams.flash_attn &&
             (hparams.swa_type == LLAMA_SWA_TYPE_NONE || (lm->kind == 1 && lm->il >= 0 && !hparams.is_swa(lm->il))) && !hparams.use_alibi &&
-            ubatch.n_seqs_unq == 1 && ubatch.equal_seqs();
+            // ONE sequence in the ubatch is what the implicit mask needs. It used to require equal_seqs() as well, which a UNIFIED cache's split_simple ubatch never has even for a single sequence: the full-attention
+            // layers of a sliding-window model then got an explicit mask that the pass never fills (wrong answers at -kvu, also at -np 1; plan docs/plans/dsv4-exclusive-expert-tiers-plan.md 12.34)
+            ubatch.n_seqs_unq == 1;
     }
     return layer_streaming != nullptr &&
         layer_streaming->use_implicit_causal_mask &&
@@ -4118,10 +4120,8 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa_lm() co
         inp->self_k_idxs = wrap(base->build_input_k_idxs(ctx0, ubatch), lm->inp_k_idxs);
         inp->self_v_idxs = wrap(base->build_input_v_idxs(ctx0, ubatch), lm->inp_v_idxs);
 
-        if (!use_implicit_causal_mask()) {
-            inp->self_kq_mask     = build_attn_inp_kq_mask(ctx0, base, ubatch, cparams);
-            inp->self_kq_mask_cnv = inp->self_kq_mask;
-        }
+        // the pass never fills an explicit mask (set_input returns early under lm_persist): a piece that cannot use the implicit one must fail loudly, not run with an uninitialised mask
+        GGML_ASSERT(use_implicit_causal_mask() && "a full-attention layer of a layer-major pass piece needs the implicit causal mask (one sequence per ubatch)");
 
         inp->self_k_rot = wrap(base->build_input_k_rot(ctx0), lm->inp_k_rot);
         inp->self_v_rot = wrap(base->build_input_v_rot(ctx0), lm->inp_v_rot);

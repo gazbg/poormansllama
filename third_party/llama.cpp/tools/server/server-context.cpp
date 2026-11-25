@@ -2040,6 +2040,13 @@ private:
                         params_base.lm_prefill_segment = seg;
                     }
                 }
+                // Laguna (plan 12.34, the value review of round 168): the sliding-window layers need context checkpoints for a follow-up request to reuse its prefix, but with the default 32 every prompt of more than
+                // ~2.1k tokens also processes the 2,052-token checkpoint tail as a SECOND pass (4,566 tokens: 46.6 s against 22.3 s), and a pass costs the same 22 s whether it re-prefills the whole prompt (up to
+                // ~26k tokens) or only a new tail: without checkpoints a follow-up re-prefills in ~22 s, the same as with them. An explicit --ctx-checkpoints is never touched (32, the default, means 'not given').
+                if (gguf_arch == "laguna" && !params_base.lm_prefill_canonical && params_base.n_ctx_checkpoints == 32 && getenv("LLAMA_LM_LAGUNA_KEEP_CKPT") == nullptr) {
+                    SRV_INF("%s", "lm-prefill: Laguna: context checkpoints 32 -> 0 (a second sweep of the banks per prompt over ~2.1k tokens otherwise; --ctx-checkpoints N sets it, LLAMA_LM_LAGUNA_KEEP_CKPT=1 keeps 32)\n");
+                    params_base.n_ctx_checkpoints = 0;
+                }
             }
             if (params_base.lm_prefill_canonical) {
                 if (params_base.n_ctx_checkpoints <= 0) {
