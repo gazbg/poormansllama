@@ -5044,13 +5044,14 @@ private:
         const bool lm_iso = params_base.lm_prefill && params_base.n_parallel > 1 && params_base.kv_unified && !spec;
         const bool lm_canon = params_base.lm_prefill && params_base.lm_prefill_canonical;   // G41
         server_slot * lm_big = nullptr;
+        std::vector<const server_slot *> lm_bigs;   // EVERY slot whose prompt is big enough for the pass (the decode turn must keep all of them out, not only lm_big)
         bool lm_prompt_turn = false;
         if (lm_iso) {
             bool any_generating = false;
             iterate(slots, [&](server_slot & slot) {
                 if (slot.state == SLOT_STATE_GENERATING) {
                     any_generating = true;
-                } else if (lm_big == nullptr && slot.is_processing() && (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) && slot.task &&
+                } else if (slot.is_processing() && (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) && slot.task &&
                            // G41b: canonical chunks: a prompt batch never shares its batch with another sequence's tokens, whatever its size (the size decides which path computes it, and a hit must take the path a fresh run takes);
                            // a slot that is about to start still counts the cached prefix that the checkpoint resume throws away
                            (lm_canon ||
@@ -5058,7 +5059,10 @@ private:
                             // with a returning or identical prompt (LCP similarity 1.0) task - cache came out negative and no prompt was isolated, so two prompts of 2.2-2.5k tokens went into ONE batch that the pass
                             // declined (355 s on the ordinary path instead of ~46 s, Laguna at -np 2 -kvu, plan 12.34 round 173). A started slot is therefore counted by its whole task: at worst a small tail is isolated.
                             (slot.state == SLOT_STATE_STARTED ? (int64_t) slot.task->n_tokens() : (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens()) >= params_base.lm_prefill_min)) {
-                    lm_big = &slot;
+                    lm_bigs.push_back(&slot);
+                    if (lm_big == nullptr) {
+                        lm_big = &slot;
+                    }
                 }
             });
             if (lm_big != nullptr) {
@@ -5222,7 +5226,8 @@ private:
                 }
 
                 // G32: a prompt turn carries the big prompt alone, a decode turn everything except it
-                if (lm_iso && lm_big != nullptr && (lm_prompt_turn ? &slot != lm_big : &slot == lm_big)) {
+                // (a decode turn keeps out EVERY big prompt: with four slots the second and third big prompts used to ride along and were batched together, one declined 4.5k-token batch per round: plan 12.34, round 181)
+                if (lm_iso && lm_big != nullptr && (lm_prompt_turn ? &slot != lm_big : std::find(lm_bigs.begin(), lm_bigs.end(), &slot) != lm_bigs.end())) {
                     return;
                 }
 
