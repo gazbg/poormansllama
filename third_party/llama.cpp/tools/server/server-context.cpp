@@ -5053,7 +5053,11 @@ private:
                 } else if (lm_big == nullptr && slot.is_processing() && (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) && slot.task &&
                            // G41b: canonical chunks: a prompt batch never shares its batch with another sequence's tokens, whatever its size (the size decides which path computes it, and a hit must take the path a fresh run takes);
                            // a slot that is about to start still counts the cached prefix that the checkpoint resume throws away
-                           (lm_canon || slot.task->n_tokens() - slot.prompt.n_tokens() >= params_base.lm_prefill_min)) {
+                           (lm_canon ||
+                            // a slot that has just been launched (SLOT_STATE_STARTED) still counts the PREVIOUS conversation's cache in prompt.n_tokens() (the prefix it will reuse is only worked out when its prompt starts):
+                            // with a returning or identical prompt (LCP similarity 1.0) task - cache came out negative and no prompt was isolated, so two prompts of 2.2-2.5k tokens went into ONE batch that the pass
+                            // declined (355 s on the ordinary path instead of ~46 s, Laguna at -np 2 -kvu, plan 12.34 round 173). A started slot is therefore counted by its whole task: at worst a small tail is isolated.
+                            (slot.state == SLOT_STATE_STARTED ? (int64_t) slot.task->n_tokens() : (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens()) >= params_base.lm_prefill_min)) {
                     lm_big = &slot;
                 }
             });

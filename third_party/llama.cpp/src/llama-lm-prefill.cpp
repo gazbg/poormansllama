@@ -3400,12 +3400,14 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
             return false;
         }
     }
-    static const bool allow_multi_seq = getenv("LLAMA_LM_ALLOW_MULTI_SEQ") != nullptr && atoi(getenv("LLAMA_LM_ALLOW_MULTI_SEQ")) != 0;   // research switch: the multi-sequence cases are unvalidated
-    if (swa_moe && cparams.n_seq_max > 1 && !allow_multi_seq) {
-        // plan docs/plans/dsv4-exclusive-expert-tiers-plan.md 12.34 (rounds 165-166): at -np 2 -kvu the Laguna pass ran but gave a WRONG answer ('<think><think>...' against '7391-QX' of the stock server
-        // at the same settings, deterministic); the cause is not found, so the pass is validated at one sequence only and refuses to start otherwise (a wrong answer is never an option)
-        err = std::string("the ") + (laguna ? "Laguna" : "Flint") + " layer-major pass is validated at -np 1 only (at -np " + std::to_string(cparams.n_seq_max) +
-              " -kvu it gave a wrong answer until the unified-cache mask was fixed, plan 12.34; LLAMA_LM_ALLOW_MULTI_SEQ=1 lifts this for research): use -np 1";
+    // plan docs/plans/dsv4-exclusive-expert-tiers-plan.md 12.34 (rounds 165-178). Several slots work with a UNIFIED KV cache (-kvu, the server's default at -np auto): the wrong answers of rounds 165-166 were an
+    // unfilled mask of the unified cache's prompt ubatch (fixed), and the merged two-prompt batch of round 173 was the server's isolation test counting a launched slot's previous cache (fixed); verified at -np 2 and
+    // -np 4 -kvu with two concurrent conversations (4 passes, 4 correct answers, no declined batch) and with two concurrent hybrid decodes (coherent text). Without -kvu every slot has its own KV stream and the pass
+    // declines every batch (130-355 s on the ordinary path): refused here by name. LLAMA_LM_ALLOW_MULTI_SEQ=1 lifts the refusal for research.
+    static const bool allow_multi_seq = getenv("LLAMA_LM_ALLOW_MULTI_SEQ") != nullptr && atoi(getenv("LLAMA_LM_ALLOW_MULTI_SEQ")) != 0;
+    if (swa_moe && cparams.n_seq_max > 1 && !cparams.kv_unified && !allow_multi_seq) {
+        err = std::string("the ") + (laguna ? "Laguna" : "Flint") + " layer-major pass needs a unified KV cache with several slots (-np " + std::to_string(cparams.n_seq_max) +
+              " without -kvu gives every slot its own KV stream and the pass would decline every batch, plan 12.34): use -kvu (the server's default at -np auto) or -np 1";
         return false;
     }
     if (!cparams.flash_attn || !cparams.causal_attn) {
