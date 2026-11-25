@@ -470,6 +470,8 @@ static llama_hybrid_trim_pred g_pred;            // the predictive trigger's smo
 static int64_t g_last_ws_drop    = 0;            // the last trim's working-set release and available-memory gain, bytes (the no-op self-check)
 static int64_t g_last_avail_gain = 0;
 static int     g_noop_streak     = 0;
+static std::atomic<bool> g_in_prompt{false};     // the last decode call was a prompt batch (>= 64 tokens); cleared by a small decode and when the server goes idle
+static bool    g_trim_in_prefill = false;        // LLAMA_HYBRID_TRIM_IN_PREFILL=1 allows pressure trims while a prompt batch is processed (default: not)
 static bool    g_trim_selfcheck  = false;        // LLAMA_HYBRID_TRIM_SELFCHECK: default ON when the trigger was armed by default, OFF for an explicit threshold
 #ifdef _WIN32
 static void * g_debug_private = nullptr;        // LLAMA_HYBRID_DEBUG_PRIVATE_MIB: a measurement-only block of private pageable memory (plan 12.25)
@@ -564,6 +566,7 @@ static void hybrid_idle_watch(double idle_s) {
         s.dirty         = g_idle_dirty.load();
         s.lm_pending    = llama_lm_prefill_pending;
         s.srv_busy      = g_srv_busy.load();
+        s.in_prompt     = !g_trim_in_prefill && g_in_prompt.load() && s.srv_busy != 0;
         s.last_touch_us = g_idle_last_us.load();
         s.idle_us       = idle_us;
         switch (llama_hybrid_trim_decide(s)) {
@@ -605,6 +608,7 @@ static void hybrid_decode_hook(llama_context * ctx, int32_t n_tokens) {
         return;
     }
     hybrid_idle_touch();
+    g_in_prompt.store(n_tokens >= 64);
     llama_moe_hybrid_stash_poll_impl(false);      // T-HX-12: frees a stash whose uploads were all published
     // a capture from the previous (prompt-like) decode folds into the statistics before the window closes and the cache is refilled, and before the first generated token
     if (g_seed.on && g_seed.valid) {
@@ -847,6 +851,7 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
         g_trim_mode      = getenv("LLAMA_HYBRID_IDLE_TRIM_MODE") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_MODE")) : 0;
         g_trim_avail_mib = avail_mib;
         g_noop_streak    = 0;
+        g_trim_in_prefill = getenv("LLAMA_HYBRID_TRIM_IN_PREFILL") != nullptr && atoi(getenv("LLAMA_HYBRID_TRIM_IN_PREFILL")) != 0;
         g_trim_selfcheck = getenv("LLAMA_HYBRID_TRIM_SELFCHECK") != nullptr && *getenv("LLAMA_HYBRID_TRIM_SELFCHECK") != '\0' ? atoi(getenv("LLAMA_HYBRID_TRIM_SELFCHECK")) != 0 : trim_defaulted;
         g_trim_pts      = getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_POINTS")) : (idle_s_env > 0.0 ? 1 : 0);      // the pressure trigger alone leaves the boundary points off
         g_trim_delay_us = getenv("LLAMA_HYBRID_IDLE_TRIM_DELAY_S") != nullptr ? (int64_t) (std::max(0.0, atof(getenv("LLAMA_HYBRID_IDLE_TRIM_DELAY_S")))*1e6) : 1000000;
@@ -912,6 +917,9 @@ void llama_hybrid_set_busy(bool busy) {
         return;
     }
     const int v = busy ? 1 : 0;
+    if (!busy) {
+        g_in_prompt.store(false);
+    }
     if (g_srv_busy.exchange(v) != v) {
         hybrid_idle_touch();      // busy -> idle starts the quiet time; idle -> busy marks the burst
     }

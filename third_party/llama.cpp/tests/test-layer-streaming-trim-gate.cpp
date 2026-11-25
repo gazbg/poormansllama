@@ -288,6 +288,22 @@ int main() {
         CHECK(llama_hybrid_trim_default_thr_mib(0, 132 * G, true) == 0, "unknown RAM: no trigger");
         CHECK(llama_hybrid_trim_default_thr_mib(63181LL * MIB, 0, true) == 0, "unknown model size: no trigger");
     }
+    // ---- no pressure trim while a prompt batch is processed (plan 12.30)
+    {
+        llama_hybrid_trim_in s;
+        s.now_us = 100 * S; s.thr_bytes = 4096 * MIB; s.avail_bytes = 100 * MIB; s.pts = 0;
+        CHECK(llama_hybrid_trim_decide(s) == LLAMA_HYBRID_TRIM_PRESSURE, "negative control: not in a prompt, below the threshold: it fires");
+        s.in_prompt = true;
+        CHECK(llama_hybrid_trim_decide(s) == LLAMA_HYBRID_TRIM_NONE, "a prompt batch is being processed: the fixed trigger does not fire");
+        s.pred_tau_s = 3.0; s.pred_cap_bytes = 16384 * MIB; s.pred_eta_s = 1.0; s.avail_bytes = 2000 * MIB; s.thr_bytes = 0;
+        CHECK(llama_hybrid_trim_decide(s) == LLAMA_HYBRID_TRIM_NONE, "nor does the predictive trigger");
+        s.pred_hard_bytes = 1200 * MIB; s.pred_eta_s = -1.0; s.avail_bytes = 290 * MIB;
+        CHECK(llama_hybrid_trim_decide(s) == LLAMA_HYBRID_TRIM_NONE, "nor does its hard level");
+        s.in_prompt = false;
+        CHECK(llama_hybrid_trim_decide(s) == LLAMA_HYBRID_TRIM_PRESSURE, "the hard level fires again once the prompt is done");
+        s.in_prompt = true; s.timed_at_us = 50 * S;
+        CHECK(llama_hybrid_trim_decide(s) == LLAMA_HYBRID_TRIM_TIMED, "a TIMED trim (a deliberate pass boundary) is not suppressed");
+    }
     // ---- the no-op self-check (plan 12.30)
     {
         const int64_t G = 1073741824LL;

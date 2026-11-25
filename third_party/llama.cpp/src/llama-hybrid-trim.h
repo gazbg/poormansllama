@@ -73,16 +73,17 @@ struct llama_hybrid_trim_in {
     double  pred_eta_s    = -1.0;  // llama_hybrid_trim_pred_eta of the current sample
     int64_t pred_cap_bytes = 0;    // it acts only below this available memory
     int64_t pred_hard_bytes = 0;   // below this level it fires whatever the slope (the stall state is FLAT at the floor: the memory is not falling any more, 12.18; 0 = off)
+    bool    in_prompt     = false; // a PROMPT batch (>= 64 tokens) is being processed: no pressure trim (plan 12.30: Qwen3.5-122B under a ballast, ordinary-path prefill +13.7% slower with the trim, decode -8%)
 };
 
 static inline int llama_hybrid_trim_decide(const llama_hybrid_trim_in & s) {
     if (s.timed_at_us != 0 && s.now_us >= s.timed_at_us) {
         return LLAMA_HYBRID_TRIM_TIMED;
     }
-    if (s.thr_bytes > 0 && s.now_us >= s.cool_until_us && s.avail_bytes >= 0 && s.avail_bytes < s.thr_bytes) {
+    if (s.thr_bytes > 0 && !s.in_prompt && s.now_us >= s.cool_until_us && s.avail_bytes >= 0 && s.avail_bytes < s.thr_bytes) {
         return LLAMA_HYBRID_TRIM_PRESSURE;
     }
-    if (s.pred_tau_s > 0.0 && s.now_us >= s.cool_until_us && s.avail_bytes >= 0 && s.avail_bytes < s.pred_cap_bytes
+    if (s.pred_tau_s > 0.0 && !s.in_prompt && s.now_us >= s.cool_until_us && s.avail_bytes >= 0 && s.avail_bytes < s.pred_cap_bytes
         && ((s.pred_eta_s >= 0.0 && s.pred_eta_s < s.pred_tau_s) || (s.pred_hard_bytes > 0 && s.avail_bytes < s.pred_hard_bytes))) {
         return LLAMA_HYBRID_TRIM_PRESSURE;
     }
