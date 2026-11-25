@@ -2,6 +2,17 @@
 #include "moe-hybrid.cuh"
 #include "ggml-backend-impl.h"
 
+#include <cstddef>
+
+// the published row of one token is 16 int32: the cache slots of the selected experts at [0, n_used) and, behind them, the miss count and the request sequence. They sat at [8] and [9] while
+// at most 8 experts were routed; Laguna routes 10 (plan 12.33), so they moved to the end of the row (the host side only views the first n_used elements, ggml_moe_hybrid_publish makes the row 16 wide).
+#define MOE_HYBRID_PUB_NMISS 14
+#define MOE_HYBRID_PUB_SEQ   15
+static_assert(GGML_MOE_HYBRID_MAX_USED <= 13, "pad2 of the mailbox has 28 - 2 * MAX_USED entries");
+static_assert(offsetof(ggml_moe_hybrid_mailbox, w) == 80 + 4*GGML_MOE_HYBRID_MAX_USED, "ids then w follow the 80-byte header");
+static_assert(GGML_MOE_HYBRID_MAX_USED <= MOE_HYBRID_PUB_NMISS, "the cache slots of the experts must stay below the miss count in the published row");
+static_assert(offsetof(ggml_moe_hybrid_mailbox, x) == 192, "the mailbox layout is shared with the host engine: x at offset 192 whatever GGML_MOE_HYBRID_MAX_USED is (pad2 absorbs it)");
+
 // T-Q36-AER experimental hybrid MoE decode. publish maps the router's selected
 // experts to VRAM cache slots and posts the misses to a host mailbox; wait_add
 // spins until the host engine has written the missed experts' weighted sum and
@@ -147,8 +158,8 @@ static __global__ void moe_hybrid_publish_f32(
             __threadfence_system();
             mb->req_seq = seq;
         }
-        dst[8] = nmiss;
-        dst[9] = seq;
+        dst[MOE_HYBRID_PUB_NMISS] = nmiss;
+        dst[MOE_HYBRID_PUB_SEQ]   = seq;
         mb->prof[il][0] = moe_hybrid_globaltimer();
     }
 }
@@ -175,7 +186,7 @@ static __global__ void moe_hybrid_wait_add_f32(
     cur += (size_t) t*cur_stride;
     dst += (size_t) t*cur_stride;
 
-    const int nmiss = pub[8];
+    const int nmiss = pub[MOE_HYBRID_PUB_NMISS];
 
     if (nmiss == 0) {
         if (tid == 0) {
@@ -191,7 +202,7 @@ static __global__ void moe_hybrid_wait_add_f32(
     }
 
     if (tid == 0) {
-        const int32_t  seq = pub[9];
+        const int32_t  seq = pub[MOE_HYBRID_PUB_SEQ];
         const uint64_t t0  = moe_hybrid_globaltimer();
         int ok = 1;
         while (mb->res_seq != seq) {

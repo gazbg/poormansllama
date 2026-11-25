@@ -206,8 +206,10 @@ static void check_pair(ggml_backend_t cpu, const type_pair & tp, int n_embd, int
 
     ggml_backend_cpu_set_n_threads(cpu, 4);
 
-    std::vector<ref_graph> graphs(9);
-    for (int m = 1; m <= 8; ++m) {
+    // plan 12.33: up to 10 experts per request (Laguna routes 10; the engine used to stop at 8: a request with more read the activation row of the NEXT row slot for experts 8 and 9)
+    const int NM = 10;
+    std::vector<ref_graph> graphs((size_t) NM + 1);
+    for (int m = 1; m <= NM; ++m) {
         CHECK(graphs[(size_t) m].build(lw.up, lw.gate, lw.down, n_embd, m, swiglu_limit), "%s: graph m=%d allocation", tp.name, m);
     }
 
@@ -219,11 +221,11 @@ static void check_pair(ggml_backend_t cpu, const type_pair & tp, int n_embd, int
     int       bad = 0, total = 0;
     for (int nth : thread_counts) {
         moe_lean::team team(nth, n_embd, n_ff, 0, nullptr, 2000);
-        for (int m = 1; m <= 8; ++m) {
+        for (int m = 1; m <= NM; ++m) {
             for (int rep = 0; rep < 6; ++rep) {
                 std::vector<float>   x((size_t) n_embd);
                 std::vector<int32_t> pool((size_t) n_expert);
-                float                w[8];
+                float                w[16];
                 for (auto & v : x) { v = nd(rng); }
                 for (int i = 0; i < n_expert; ++i) { pool[(size_t) i] = i; }
                 std::shuffle(pool.begin(), pool.end(), rng);
@@ -290,8 +292,8 @@ static void check_multi_row(ggml_backend_t cpu) {
             for (int rep = 0; rep < 24; ++rep) {
                 const int nr = 2 + rep % 3;
                 std::vector<std::vector<float>> x((size_t) nr), y1((size_t) nr), yb((size_t) nr);
-                int32_t ids[moe_lean::MAX_R][8];
-                float   w[moe_lean::MAX_R][8];
+                int32_t ids[moe_lean::MAX_R][16];
+                float   w[moe_lean::MAX_R][16];
                 int     m[moe_lean::MAX_R];
                 int     pairs_n = 0;
                 for (int r = 0; r < nr; ++r) {
@@ -302,7 +304,7 @@ static void check_multi_row(ggml_backend_t cpu) {
                     std::vector<int32_t> pool((size_t) n_expert);
                     for (int i = 0; i < n_expert; ++i) { pool[(size_t) i] = i; }
                     std::shuffle(pool.begin(), pool.end(), rng);
-                    m[r] = 1 + (int) (rng() % 8);
+                    m[r] = 1 + (int) (rng() % 10);   // plan 12.33: up to 10 experts per row (Laguna); the pair index r*MAX_M + e of a row must not alias the next row's slot
                     for (int i = 0; i < m[r]; ++i) {
                         ids[r][i] = pool[(size_t) i];
                         w[r][i]   = ud(rng);

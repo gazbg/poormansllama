@@ -42,7 +42,7 @@ static int n_failures = 0;
 static const int K      = 256; // contraction length of the bank rows (a multiple of every block size used)
 static const int N_ROWS = 64;  // output rows of one expert
 static const int N_SLOT = 20;  // slots incl. the zero slot (the last one)
-static const int N_USED = 8;
+static const int N_USED = 10;   // plan 12.33: was 8; Laguna routes 10 experts per token (the engine's limit is GGML_MOE_HYBRID_MAX_USED)
 
 static std::vector<char> quantize_rows(ggml_type type, const std::vector<float> & f, int64_t n_rows, int64_t n_per_row) {
     std::vector<char> out(ggml_row_size(type, n_per_row)*n_rows);

@@ -94,7 +94,7 @@ GGML_BACKEND_API void   ggml_backend_cuda_timing_event_free(void * handle);
 // pinned, device-mapped host memory; req_seq and res_seq sit on their own cache
 // lines. The device posts misses then req_seq; the host writes y then res_seq.
 #define GGML_MOE_HYBRID_MAX_EMBD  8192   // was 4096; DeepSeek V4.1 has n_embd 5120 (the kernels loop over n_embd with strides; only the mailbox arrays x and y scale with it)
-#define GGML_MOE_HYBRID_MAX_USED  8
+#define GGML_MOE_HYBRID_MAX_USED  12     // was 8; Laguna routes 10 experts per token (plan 12.33). pad2 below keeps ids + w + pad2 at 112 bytes, so x stays at offset 192 and the mailbox keeps its size (valid up to 13: at 14 pad2 would be empty, which MSVC refuses; w moves with MAX_USED, so the kernel (ggml-cuda.dll) and the engine (llama.dll) must be built from the same header)
 #define GGML_MOE_HYBRID_MAX_LAYER 128
 struct ggml_moe_hybrid_mailbox {
     volatile int32_t req_seq;
@@ -105,7 +105,7 @@ struct ggml_moe_hybrid_mailbox {
     int32_t pad1;
     int32_t ids[GGML_MOE_HYBRID_MAX_USED];
     float   w[GGML_MOE_HYBRID_MAX_USED];
-    int32_t pad2[12];
+    int32_t pad2[28 - 2*GGML_MOE_HYBRID_MAX_USED];
     float   x[GGML_MOE_HYBRID_MAX_EMBD];
     volatile int32_t res_seq;
     int32_t pad3[15];

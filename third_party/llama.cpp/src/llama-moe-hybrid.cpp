@@ -878,6 +878,7 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
         }
     }
 
+    static_assert(moe_lean::MAX_M >= GGML_MOE_HYBRID_MAX_USED, "the lean host leg must take as many experts per request as the engine routes");
     if (n_used < 1 || n_used > GGML_MOE_HYBRID_MAX_USED || n_embd > GGML_MOE_HYBRID_MAX_EMBD || n_layer > GGML_MOE_HYBRID_MAX_LAYER) {
         GGML_ABORT("moe_hybrid: unsupported shape n_expert_used=%d n_embd=%d n_layer=%d", n_used, n_embd, n_layer);
     }
@@ -1964,8 +1965,8 @@ void moe_hybrid_engine::g1_loop() {
     if (err.empty()) {
         // the first runs load the kernels and capture the CUDA graphs: do it here, not during a decode
         std::vector<float> xz((size_t) n_embd, 0.0f), sink((size_t) n_embd);
-        const int32_t      idz[GGML_MOE_HYBRID_MAX_USED] = { 0, 1, 2, 3, 4, 5, 6, 7 };
-        const float        wz[GGML_MOE_HYBRID_MAX_USED]  = { 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f };
+        const int32_t      idz[GGML_MOE_HYBRID_MAX_USED] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+        const float        wz[GGML_MOE_HYBRID_MAX_USED]  = { 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f };
         for (int rep = 0; rep < 6; ++rep) {
             for (moe_hybrid_host_graph & hg : g1_graphs) {
                 const int m = (int) hg.ids->ne[0];
@@ -4090,6 +4091,9 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
     // DeepSeek V4.1 (T-DV-10): the caller passes the F32-accumulated logits it computed (the stock graph hands the same tensor to build_moe_ffn), the router bias is added to the
     // scores the top-k SELECTS on but not to the weights, and the weights are normalised by (sum + 1e-20) only when more than one expert is used.
     const bool v41 = g.arch == LLM_ARCH_DEEPSEEK41;
+    // Laguna (plan 12.33): build_moe_ffn normalises the weights only when the model says so (expert_weights_norm, an optional key), whatever the number of experts used; the other non-V4.1
+    // callers (Qwen, flint) always have it on
+    const bool lag = g.arch == LLM_ARCH_LAGUNA;
     ggml_tensor * logits = logits_in != nullptr ? logits_in : g.build_lora_mm(L.ffn_gate_inp, cur); // [n_expert, T]
     g.cb(logits, "ffn_moe_logits", il);
 
@@ -4119,7 +4123,7 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
     g.cb(weights, "ffn_moe_weights", il);
 
     weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tok);
-    if (!v41 || (g.hparams.expert_weights_norm && n_expert_used > 1)) {
+    if ((!v41 && !lag) || (g.hparams.expert_weights_norm && (lag || n_expert_used > 1))) {
         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights);
         g.cb(weights_sum, "ffn_moe_weights_sum", il);
         if (v41) {
@@ -4145,7 +4149,7 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
         ggml_tensor * ss = ggml_argsort_top_k(ctx0, sq, n_expert_used);
         ggml_tensor * sw = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, sp, 1, n_expert, n_tok), ss);
         sw = ggml_reshape_2d(ctx0, sw, n_expert_used, n_tok);
-        if (!v41 || (g.hparams.expert_weights_norm && n_expert_used > 1)) {
+        if ((!v41 && !lag) || (g.hparams.expert_weights_norm && (lag || n_expert_used > 1))) {
             sw = ggml_div(ctx0, sw, v41 ? ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, sw), 1.0f, 1e-20f) : ggml_clamp(ctx0, ggml_sum_rows(ctx0, sw), 6.103515625e-5, INFINITY));
         }
         g.cb(ss, "route_stock_ids", il);
@@ -4182,10 +4186,10 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
     const float swiglu_limit = g.hparams.swiglu_clamp_exp[il] > 1e-6f ? g.hparams.swiglu_clamp_exp[il] : 0.0f;
     ggml_tensor * act = swiglu_limit > 0.0f ? ggml_swiglu_clamp(ctx0, gate, up, swiglu_limit) : ggml_swiglu_split(ctx0, gate, up);
     g.cb(act, "ffn_moe_swiglu", il);
-    // flint: the rescale of the down-projection input of llm_graph_context::build_moe_ffn, undone after the down projection (on the device only: the host leg
+    // flint and Laguna: the rescale of the down-projection input of llm_graph_context::build_moe_ffn, undone after the down projection (on the device only: the host leg
     // computes the same product in its own arithmetic, a rounding-level difference that the routing does not see)
     ggml_tensor * amax_scale = nullptr;
-    if (g.arch == LLM_ARCH_FLINT) {
+    if (g.arch == LLM_ARCH_FLINT || lag) {
         llm_graph_amax_src1 amax = g.build_amax_src1_f16(act);
         act = amax.res;
         amax_scale = amax.scale_s;

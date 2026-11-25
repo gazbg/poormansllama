@@ -66,7 +66,7 @@ inline uint64_t tsc_now(unsigned * cpu) {
 #endif
 }
 
-constexpr int MAX_M  = 8; // experts per request (n_expert_used)
+constexpr int MAX_M  = 12; // experts per request (n_expert_used); was 8 until Laguna (10 per token, plan 12.33): above MAX_M an expert's pair index r*MAX_M + e aliased the next row slot, so experts 8 and 9 read the wrong activation row. u_pair is a uint8_t: MAX_R*MAX_M must stay below 256
 constexpr int MAX_PF = 4; // experts prefetched per request
 constexpr int MAX_R  = 4; // token rows per job
 constexpr int MAX_U  = MAX_R*MAX_M;
@@ -287,6 +287,13 @@ public:
             cur_.rows[0] = { j.m, j.ids, j.w, j.x, j.y };
         }
         cur_.nr  = std::min(cur_.nr, MAX_R);
+        for (int r = 0; r < cur_.nr; ++r) {
+            if (cur_.rows[r].m < 0 || cur_.rows[r].m > MAX_M) {
+                // an expert beyond MAX_M would alias the next row's pair slot (r*MAX_M + e) and give a silently wrong sum (plan 12.33)
+                std::fprintf(stderr, "moe_lean: a request of %d experts exceeds MAX_M %d\n", cur_.rows[r].m, MAX_M);
+                std::abort();
+            }
+        }
         cur_.n_u = 0;
         for (int r = 0; r < cur_.nr; ++r) {
             for (int e = 0; e < cur_.rows[r].m; ++e) {

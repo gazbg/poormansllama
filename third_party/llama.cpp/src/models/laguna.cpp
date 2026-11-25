@@ -5,6 +5,7 @@
 // gate. Shares the MoE/gate structure with afmoe.
 
 #include "models.h"
+#include "llama-moe-hybrid.h"
 
 void llama_model_laguna::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ROPE_SCALING_YARN_BETA_FAST, hparams.yarn_beta_fast, false);
@@ -277,18 +278,29 @@ llama_model_laguna::graph::graph(const llama_model & model, const llm_graph_para
         if ((uint32_t)il >= hparams.n_layer_dense_lead) {
             // MoE: sigmoid routing + score-correction bias + sum-norm +
             // routed_scaling_factor (all handled by build_moe_ffn).
-            ggml_tensor * moe_out = build_moe_ffn(cur,
-                    model.layers[il].ffn_gate_inp,
-                    model.layers[il].ffn_up_exps,
-                    model.layers[il].ffn_gate_exps,
-                    model.layers[il].ffn_down_exps,
-                    model.layers[il].ffn_exp_probs_b,
-                    n_expert, n_expert_used,
-                    LLM_FFN_SILU,
-                    hparams.expert_weights_norm,
-                    hparams.expert_weights_scale,
-                    (llama_expert_gating_func_type) hparams.expert_gating_func,
-                    il);
+            ggml_tensor * moe_pub = nullptr;
+            ggml_tensor * moe_out = nullptr;
+#ifdef LLAMA_LAYER_STREAMING
+            // opt-in hybrid decode (env LLAMA_MOE_HYBRID): the routed experts from the VRAM cache, the misses on the host (flint.cpp and qwen35moe.cpp have the same call).
+            // Laguna's router has a score-correction bias, which the hook must be given (it aborts otherwise); plan docs/plans/dsv4-exclusive-expert-tiers-plan.md 12.33.
+            if (layer_streaming == nullptr && lm == nullptr) {
+                moe_out = llama_moe_hybrid_build_ffn(*this, model, il, cur, &moe_pub, nullptr, model.layers[il].ffn_exp_probs_b);
+            }
+#endif
+            if (moe_out == nullptr) {
+                moe_out = build_moe_ffn(cur,
+                        model.layers[il].ffn_gate_inp,
+                        model.layers[il].ffn_up_exps,
+                        model.layers[il].ffn_gate_exps,
+                        model.layers[il].ffn_down_exps,
+                        model.layers[il].ffn_exp_probs_b,
+                        n_expert, n_expert_used,
+                        LLM_FFN_SILU,
+                        hparams.expert_weights_norm,
+                        hparams.expert_weights_scale,
+                        (llama_expert_gating_func_type) hparams.expert_gating_func,
+                        il);
+            }
             cb(moe_out, "ffn_moe_out", il);
 
             // Always-on shared expert, summed in parallel.
@@ -302,6 +314,12 @@ llama_model_laguna::graph::graph(const llama_model & model, const llm_graph_para
 
             cur = ggml_add(ctx0, moe_out, ffn_shexp);
             cb(cur, "ffn_out", il);
+#ifdef LLAMA_LAYER_STREAMING
+            if (moe_pub != nullptr) {
+                // the host engine's sum over the experts that missed the VRAM cache
+                cur = llama_moe_hybrid_build_wait(*this, cur, moe_pub);
+            }
+#endif
         } else {
             // Dense FFN for the leading n_layer_dense_lead layers (XS.2: 1, M.1: 3)
             cur = build_ffn(cur,
