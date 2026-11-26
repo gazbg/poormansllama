@@ -25,6 +25,12 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-11-26 (`origin/main` merged into the DeepSeek V4.1 / Laguna branch; web UI turned on)
+
+- Merge `f26a839a` (36 commits: `--gpu-instances`, `--lm-prefill-free-sched`, setup wizard changes); four conflicts resolved with both sides kept. Only target `llama-server` was compiled (CUDA 12.3, `build/llama-cuda123`). No tests, no server start; `--gpu-instances` is not checked together with this branch's features; no earlier speed number was re-measured on the merged build.
+- Web UI built from this tree's source into that build (`npm run build`, 70 assets embedded, dependencies copied from the main checkout); side copy `build/dsv4-probe/bin-srv104` (`bin-srv103` is the pre-merge binary, without UI). The page was not opened in a browser.
+- `setup.ps1` now passes the UI cmake flags (setup wizard SDD D32). Checked: syntax parse only; the wizard was not run.
+
 ## 2026-11-23 (DeepSeek V4.1 `--hybrid-moe` server: crash fixed and hardened, the pass-after-decode slowdown root-caused and cured, exclusive tiers reviewed and deferred)
 
 **Asked.** Owner (2026-11-22): ignore the fit target for DeepSeek; fix the hybrid MoE crash; plan and test making the VRAM and system-RAM expert tiers exclusive (demote to RAM instead of freeing). This entry is the state after the agent's autonomous round; plan `docs/plans/dsv4-exclusive-expert-tiers-plan.md` (sections 10-11), commits 4e6e1856 .. cf110fab and the one after it (local, nothing pushed). Acceptance below is the agent's own, not the owner's.

@@ -786,6 +786,27 @@ function Invoke-Clone {
 }
 
 # --- build (SDD 4.4, decisions D9/D10) -----------------------------------
+# SDD D32 (the PowerShell twin of setup.sh's D31): the web UI of the server.
+# The prebuilt UI download the build would otherwise attempt is not usable
+# (D31), so the configure never depends on it: with npm the UI is built from
+# this tree's own source; without npm the server is built without the embedded
+# UI (the API works). SETUP_WIZARD_NO_NPM=1 simulates a machine without npm.
+function Get-UiCmakeFlags {
+    # callers wrap the result in @(): a one-element array unrolls to a string
+    if (-not $env:SETUP_WIZARD_NO_NPM -and (Get-Command -Name npm -CommandType Application -ErrorAction SilentlyContinue)) {
+        return @('-DLLAMA_BUILD_UI=ON', '-DLLAMA_USE_PREBUILT_UI=OFF')
+    }
+    return @('-DLLAMA_USE_PREBUILT_UI=OFF')
+}
+
+function Show-UiCmakeNote {
+    if (@(Get-UiCmakeFlags) -contains '-DLLAMA_BUILD_UI=ON') {
+        Say "web UI: built from this tree's source with npm (the prebuilt download is no longer available)"
+    } else {
+        Warn 'web UI: npm not found - the server is built WITHOUT the embedded web UI (the API works). Install Node.js (npm) and run the wizard again with -FullBuild for the UI'
+    }
+}
+
 function Test-BinaryFresh {
     param([string]$repo, [string]$bin)
     if (-not (Test-Path $bin)) { return $false }
@@ -838,16 +859,18 @@ function Invoke-Build {
     $bldOut = Join-Path $bld 'setup-wizard-cmake-build.log'
     $bldErr = Join-Path $bld 'setup-wizard-cmake-build.err.log'
     if ($DR) {
-        Say ("(dry-run: cmake -S $src -B $bld -DGGML_CUDA=ON -DLLAMA_LAYER_STREAMING=ON)")
+        Say ("(dry-run: cmake -S $src -B $bld -DGGML_CUDA=ON -DLLAMA_LAYER_STREAMING=ON $(@(Get-UiCmakeFlags) -join ' '))")
         Say ("(dry-run: cmake --build $bld --config Release --target llama-server --parallel $nproc)")
         return $bin
     }
+    Show-UiCmakeNote
     # cmake spawns long-lived descendants (vctip.exe, MSBuild nodes) that hold
     # the redirected stdout and block 'Start-Process -Wait' for up to ~15 min
     # after the command finished (measured 2026-11-03) - so both cmake calls
     # go through Invoke-NativeCmd (exit code via the '%ERRORLEVEL%' rc file).
     # The log paths above are the progress source.
-    $rc = Invoke-NativeCmd -Exe 'cmake' -ArgList @('-S', $src, '-B', $bld, '-DGGML_CUDA=ON', '-DLLAMA_LAYER_STREAMING=ON') -OutLog $cfgOut -ErrLog $cfgErr
+    $cfgArgs = @('-S', $src, '-B', $bld, '-DGGML_CUDA=ON', '-DLLAMA_LAYER_STREAMING=ON') + @(Get-UiCmakeFlags)
+    $rc = Invoke-NativeCmd -Exe 'cmake' -ArgList $cfgArgs -OutLog $cfgOut -ErrLog $cfgErr
     if ($rc -ne 0) {
         Get-Content $cfgErr -Tail 50 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    $_" -ForegroundColor Red }
         ExitCode 4 "cmake configure failed (exit $rc; logs: $cfgOut / $cfgErr)"
@@ -912,7 +935,8 @@ function Start-BuildLeg {
     Remove-Item $cfgRc, $bldRc, $cfgOut, $cfgErr, $bldOut, $bldErr -Force -ErrorAction SilentlyContinue
     # named arguments: a positional @() would UNROLL into $Argl's first
     # element (PS scriptblock positional array behavior)
-    & $mkBat -Bat $cfgBat -Rc $cfgRc -OutL $cfgOut -ErrL $cfgErr -Exe 'cmake' -Argl @('-S', $src, '-B', $bld, '-DGGML_CUDA=ON', '-DLLAMA_LAYER_STREAMING=ON')
+    $cfgArgs = @('-S', $src, '-B', $bld, '-DGGML_CUDA=ON', '-DLLAMA_LAYER_STREAMING=ON') + @(Get-UiCmakeFlags)
+    & $mkBat -Bat $cfgBat -Rc $cfgRc -OutL $cfgOut -ErrL $cfgErr -Exe 'cmake' -Argl $cfgArgs
     & $mkBat -Bat $bldBat -Rc $bldRc -OutL $bldOut -ErrL $bldErr -Exe 'cmake' -Argl @('--build', $bld, '--config', 'Release', '--target', 'llama-server', '--parallel', ([string]$nproc), '--', '/nodeReuse:false')
     # configure and build MUST be sequential: started as two independent
     # processes the build raced the configure and died with 'not a CMake build
@@ -1539,7 +1563,7 @@ if ($DR) {
     # as the sequential Invoke-Build prints, so AC-2 output is unchanged).
     if ($buildNeeded) {
         Step 'Build llama-server'
-        Say ('(dry-run: cmake -S ' + (Join-Path $repo 'third_party\llama.cpp') + ' -B ' + (Join-Path $repo 'build\llama-cuda') + ' -DGGML_CUDA=ON -DLLAMA_LAYER_STREAMING=ON)')
+        Say ('(dry-run: cmake -S ' + (Join-Path $repo 'third_party\llama.cpp') + ' -B ' + (Join-Path $repo 'build\llama-cuda') + ' -DGGML_CUDA=ON -DLLAMA_LAYER_STREAMING=ON ' + (@(Get-UiCmakeFlags) -join ' ') + ')')
         Say ('(dry-run: cmake --build ' + (Join-Path $repo 'build\llama-cuda') + ' --config Release --target llama-server --parallel ' + [Environment]::ProcessorCount + ')')
     }
     if ($script:DOWNLOAD_TARGET) {
@@ -1554,6 +1578,7 @@ if ($DR) {
 }
 elseif ($buildNeeded -and $script:DOWNLOAD_TARGET) {
     Step 'Build + download (in parallel; Ctrl-C keeps the .part for resume)'
+    Show-UiCmakeNote
     $script:BUILD_LEG = Start-BuildLeg -repo $repo
     $script:BUILD_LEG_ACTIVE = $script:BUILD_LEG
     $t0 = Get-Date
