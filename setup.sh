@@ -714,6 +714,13 @@ complete_row_flags() {
         *'--lm-prefill-prearm auto'*)  f="${f/--lm-prefill-prearm auto/--lm-prefill-prearm always}" ;;
         *) f="$f --lm-prefill-prearm always" ;;
     esac
+    # D34: every hybrid-MoE profile emits --hybrid-moe-slow-ms 10000 (ms: the engine logs a host expert request or DMA submission only
+    # when it takes longer than 10 s, so the 'slow host request' warnings stay out of the console; an explicit value in the row is kept,
+    # and a re-completed output does not gain a second copy). Dense rows have no expert-cache engine and are left alone.
+    case " $f " in
+        *' --hybrid-moe-slow-ms '*) ;;
+        *' --hybrid-moe '*) f="$f --hybrid-moe-slow-ms 10000" ;;
+    esac
     if [[ "$cc" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
         maj="${BASH_REMATCH[1]}"; min="${BASH_REMATCH[2]}"
         if [ "$maj" -lt 6 ] || { [ "$maj" -eq 6 ] && [ "$min" -le 1 ]; }; then

@@ -464,6 +464,12 @@ function Complete-RowFlags {
     } else {
         $f = $f + ' --lm-prefill-prearm always'
     }
+    # D34: every hybrid-MoE profile emits --hybrid-moe-slow-ms 10000 (ms; the 'slow host request' warnings then stay out of the console;
+    # an explicit value in the row is kept, a re-completed output does not gain a second copy). Dense rows have no expert-cache engine.
+    $fTok = @($f -split '\s+')
+    if (($fTok -contains '--hybrid-moe') -and -not ($fTok -contains '--hybrid-moe-slow-ms')) {
+        $f = $f + ' --hybrid-moe-slow-ms 10000'
+    }
     $addedInt8 = $false
     if ($ComputeCap -match '^([0-9]+)\.([0-9]+)$') {
         $maj = [int]$Matches[1]; $min = [int]$Matches[2]
