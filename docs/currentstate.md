@@ -25,6 +25,75 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-11-28 (DeepSeek V4.1: pinned host slab and host carries freed after each prefill pass)
+
+- **Change, built and measured; adopted by the owner (2026-11-28), commit `5e2d1811`.** `lm_release()` now frees the pinned host slab
+  (`S.hslab`) and the pinned host carries (`S.hcarry`) at pass end; the next pass that needs them allocates them again.
+  `LLAMA_LM_HOST_SLAB_RELEASE=0` keeps them (the previous behaviour; the opt-out itself is untested). Default on, only
+  reached by the V4.1 layer-major pass in host-slab mode. Only `llama-lm-prefill.cpp` changed; of the CUDA 12.3
+  binaries only `llama.dll` differs from the control folder `bin-lockwide`.
+- Checked in the code before building: both buffers are per-pass scratch (the embed piece writes the rows before any
+  layer reads them; a carry's source layer is never later than its reader, `deepseek41.cpp` `dsv41_topk_src`); the
+  decode graph does not use them; V4.1 never prearms (`lm_prearm` returns false), so nothing keeps them between
+  requests; the pass syncs its copy streams before it returns.
+- **Two-request check** (20,851-token prompt twice in one server, needle checked; control llama.dll `47E3B228106EB9C2`,
+  verdict UNCERTIFIED because the old binary predates the edited source; new `90A12CF9D24266B0`, PASS): needle correct
+  in both requests of both arms; request 2 of the new arm allocated the slab again (1,629 MiB). Private Bytes idle
+  after request 1: 27,376 against 25,526 MiB (-1,850); after request 2: 27,369 against 25,527 (-1,842); expected about
+  1,833 (slab 1,629 plus carries about 204). Pass times 88.1 / 80.9 s against 88.4 / 80.8 s.
+- **140k arm** (137,888 prompt tokens, 200 decode tokens, one run per arm; control = the earlier `hslab-hs140k`):
+  Private Bytes in decode (median) 37,136 -> 25,584 MiB (-11,552), idle tail 37,138 -> 25,587 (-11,551): 10,240 MiB of
+  slab plus about 1,280 MiB of carries. This explains the 1.4 GB residual of the persistence measurement (the 10k
+  control sits at 25,515). Prefill peak unchanged (46,245 against 46,113 MiB). Prefill 671.4 against 660.3 s and
+  decode 2.45 against 2.83 tok/s are single runs inside run-to-run scatter: no speed claim.
+- The decode text of the two 140k runs differs from character 158 on. Two pairs of earlier 10k runs with identical
+  binary and arguments (`bin-combo`) also gave different text (hybrid decode follows the expert-cache residency). The
+  long-answer mode of `server_needle.py` (`--long`) does **not** check the needle, so the 140k arms (both) carry no
+  answer check; correctness evidence is the 20k run plus a read of the new 140k answer.
+- Not measured: the re-allocation cost of a large slab on a second pass (not visible at 1.6 GiB; estimated about 1.3 s
+  per 10 GiB), the `=0` opt-out, a second 140k run per arm.
+- **Experts in RAM** (re-read of the same 140k runs, RAM lock off, so experts sit in the OS file cache; 15,360 experts,
+  178.0 GiB, average 11.87 MiB, from the model headers). Cached pages (working set plus standby list) in decode,
+  median: 41,047 -> 54,894 MiB, that is room for at most about 3,460 -> 4,630 experts (23% -> 30%); the freed
+  11,552 MiB alone is room for about 970. The 10k control sits at 52,932 MiB. **Upper bounds**: the cache also holds
+  non-expert pages and no counter splits them, so the real expert count is lower and unmeasured. Disk reads per decoded
+  token 585 -> 435 MB (one run each, different text: a hint, not a result). Prompts of 16,384 tokens or fewer use no
+  host slab and gain nothing.
+- Telemetry: `build/dsv4-probe/combo/hsrel2-ctl.*`, `hsrel2-new.*`, `hslab-hsrel140k.*`, runner scripts
+  `run-hsrel2.ps1` / `run-hslab.ps1`; verdicts in `build/llama-cuda/verdicts/`.
+
+## 2026-11-27 (DeepSeek V4.1 `UD-Q2_K_XL` decode: promotion budget and the prefill read-ahead ring)
+
+- **Promotion budget B 16 against 64** (four arms, `docs/plans/dsv4-promotion-budget-ab.md`): no measurable decode change
+  (R 0.955), VRAM hit rate unchanged at 43.6-43.9%, B 64 read about 5% more from the SSD. B stays 16.
+- **Ring premise probe, T-RT-1** (`docs/plans/dsv4-ram-tier-plan-v2.md`): `LLAMA_LM_BANK_RING=1` against the default 2.
+  Request 1 only, 600 decode tokens (the owner dropped the ring-1 arm; it was stopped after that request): SSD per decode
+  token 0.435 against 0.498 GB (0.87 x), decode 3.25 against 2.89 tok/s, prompt pass 87.0 against 74.6 s, request wall
+  271.5 against 282.1 s, private memory 29.0 against 34.1 GiB. One request per arm: indicative, no verdict, no claim.
+- The exclusive VRAM/RAM expert tier is not recommended (offline replay: it needs about 43 GiB of RAM tier to read 15%
+  fewer experts).
+- **Ring release, T-RT-2, built and measured; commit `5e2d1811`, owner acceptance open.** `LLAMA_LM_RING_RELEASE=1`
+  (default off) frees the 10.1 GiB pinned read-ahead ring after every prompt pass and allocates both buffers again
+  before the next; a failed allocation refuses the request (HTTP 500), the server stays up, never one buffer. One
+  off/on pair, 600 decode tokens: SSD per decode token 0.835 x, request wall 0.957 x, mean prompt +1.9 s, private
+  memory -10.1 GiB; needle checks and the injected failure pass; host ctest 81/81. Wall and decode gains are of the
+  size of session noise; the SSD effect is not. Details in the plan.
+- First build attempt of this session downloaded the prebuilt web UI archive (2.7 MB, Hugging Face) without asking:
+  `LLAMA_USE_PREBUILT_UI` is ON by default even with `LLAMA_BUILD_UI=OFF`. Moved to
+  `build/quarantine/ui-download-20261127/`; build with `-DLLAMA_USE_PREBUILT_UI=OFF`.
+
+## 2026-11-26 (expert memory lock `--hybrid-moe-ram-lock-mib`; built and host-tested, NEVER run with a model)
+
+- Opt-in, default off, Windows only (`src/llama-expert-lock.{h,cpp}`, engine glue in `llama-moe-hybrid.cpp`, flag in `common/arg.cpp`, row in `docs/guide/PARAMETERS.md`): a thread keeps the most used routed experts that are NOT in the video-memory cache page-locked (`VirtualLock` on the mapped model file), chosen by the engine's decaying use score (smoothed 0.8 / 0.2 per update, hysteresis 1.25, minimum 0.005), at most 1,024 MiB of new experts per 5 s, paused while a layer-major pass runs, capped at installed memory minus 32 GiB, released at engine shutdown; refused with the expert pool or when the banks are pinned as a whole. It makes no CUDA call and changes no arithmetic. Idle trim mode 1 is forced to 0 while it is set.
+- Host probe on this machine (not elevated): the default quota refuses a 64 MiB lock (error 1453); after `SetProcessWorkingSetSizeEx` the lock works, locked pages stay in the working set through `SetProcessWorkingSetSize(-1,-1)`, locks do not nest, quota minima of 8 / 24 / 40 GiB are accepted. Scale check (same calls from a script, no server running, 50.6 GiB available): 16 GiB of a Q2_K_XL shard prefetched and locked in 8 MiB steps in 12.5 s, 1,000 of 1,000 sampled pages still locked after the trim, released in 0.31 s.
+- Checks: build OK (`build/llama-cuda123-build36.log`); with the GPU hidden `test-expert-lock` (page sets, expert choice, fake-OS movement, real lock / trim / unlock on a 48 MiB mapped file), `test-arg-parser`, `test-layer-streaming-trim-gate`, `test-moe-lean-expert` passed; `test-expert-source` / `test-expert-pool` were not built, so not run; flag in `--help`, server logs the asked MiB with a missing model file. Side copy `build/dsv4-probe/bin-srv106`.
+- NOT checked: any run with a model (the engine glue is compiled and read, not executed), speed or disk-read effect, lock behaviour at GiB sizes, interplay with the pass's pinned buffers and the trim trigger, Linux build. Expected from the old replay analysis on the IQ1_M file: below about 22 GiB (about 32 GiB scaled to the Q2_K_XL expert size) a fixed set reads MORE from disk than the OS cache alone (plan `dsv4-exclusive-expert-tiers-plan.md` 11.1); that analysis modelled a different tier, so the A/B on the owner's model decides.
+
+## 2026-11-26 (later: `--hybrid-moe-lean-stall-ms`; build and flag checks only, no model run)
+
+- New server flag `--hybrid-moe-lean-stall-ms N` (default 3, 0 = never; env `LLAMA_ARG_HYBRID_MOE_LEAN_STALL_MS`): threshold of the `moe_hybrid: lean request` WARN lines, until now only settable with `LLAMA_MOE_HYBRID_LEAN_STALL_US` (microseconds), which still applies without the flag. The server converts it to that variable; 0 is passed as the largest value because the engine logs every request at 0. `--hybrid-moe-slow-ms` does not affect these lines (its help text now says so).
+- Checked: `llama-server` and `test-arg-parser` built (`build/llama-cuda123-build35.log`), `test-arg-parser` OK, `--help` lists the flag; with a missing model file and the GPU hidden the server logs the new `load_model` line for 10000 and 0; `llama-server-impl.dll` and `llama.dll` import the environment functions from the same C runtime library. NOT checked: a run with a model (that the lean lines stop), Linux build. Side copy `build/dsv4-probe/bin-srv105`.
+
 ## 2026-11-26 (`origin/main` merged into the DeepSeek V4.1 / Laguna branch; web UI turned on)
 
 - Merge `f26a839a` (36 commits: `--gpu-instances`, `--lm-prefill-free-sched`, setup wizard changes); four conflicts resolved with both sides kept. Only target `llama-server` was compiled (CUDA 12.3, `build/llama-cuda123`). No tests, no server start; `--gpu-instances` is not checked together with this branch's features; no earlier speed number was re-measured on the merged build.
