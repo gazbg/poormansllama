@@ -53,6 +53,8 @@ void llama_moe_hybrid_set_keep_stats(bool keep);
 
 // G31s: ids == nullptr: report the engine's geometry; otherwise fold the routing of K prompt tokens (ids [K][n_layer][n_used], -1 = none) into the popularity statistics. False when there is no engine.
 bool llama_moe_hybrid_seed_impl(const int32_t * ids, int K, int * n_layer, int * n_used);
+// the memory lock of the most used experts (LLAMA_MOE_HYBRID_RAM_LOCK_MIB): stop locking new ones while a layer-major pass reads the disk; the next decode step resumes it
+void llama_moe_hybrid_ram_lock_pause_impl();
 int64_t llama_moe_hybrid_trim_working_set_impl();
 int64_t llama_moe_hybrid_trim_expert_ranges_impl();      // unlocks (removes from the working set) only the mapped host expert pages
 // the popularity scores of every layer (n_layer x n_expert doubles, engine layer order): get copies them out, set replaces them (both join the helper thread that reads them first); false without exactly one engine or on a size mismatch

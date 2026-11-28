@@ -1801,11 +1801,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_HYBRID_MOE_SEED").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--hybrid-moe-slow-ms"}, "N",
-        "with --hybrid-moe: log a host expert request or DMA submission that takes longer than N ms (default: 5; 0 = never log). Only the log lines are affected, not the decode speed",
+        "with --hybrid-moe: log a host expert request or DMA submission that takes longer than N ms (default: 5; 0 = never log). Only the log lines are affected, not the decode speed. The 'lean request' lines have their own flag, --hybrid-moe-lean-stall-ms",
         [](common_params & params, int value) {
             params.hybrid_moe_slow_ms = value;
         }
     ).set_env("LLAMA_ARG_HYBRID_MOE_SLOW_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--hybrid-moe-lean-stall-ms"}, "N",
+        "with --hybrid-moe: log a 'lean request' (one request served by the host expert team) that takes longer than N ms (default: 3; 0 = never log). Only the log lines are affected, not the decode speed",
+        [](common_params & params, int value) {
+            params.hybrid_moe_lean_stall_ms = value;
+        }
+    ).set_env("LLAMA_ARG_HYBRID_MOE_LEAN_STALL_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--hybrid-moe-ram-lock-mib"}, "N",
+        "with --hybrid-moe, experimental, Windows only: keep up to N MiB of the most used experts that are not in video memory page-locked in system memory (default: 0 = off; at most the installed memory minus 32 GiB). That memory is no longer available to Windows' file cache or other programs. For models whose experts are not page-locked as a whole (larger than the RAM)",
+        [](common_params & params, int value) {
+            params.hybrid_moe_ram_lock_mib = value;
+        }
+    ).set_env("LLAMA_ARG_HYBRID_MOE_RAM_LOCK_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--hybrid-moe-threads"}, "N",
         "with --hybrid-moe: size of the host expert team, the threads that compute the expert misses on the CPU (the last one is the engine thread). Default: the physical cores this process may use minus one (at least 1). -t is a separate setting and defaults to 1 with --hybrid-moe",

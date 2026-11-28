@@ -1671,6 +1671,26 @@ private:
 #endif
             SRV_INF("hybrid-moe: host requests slower than %s ms are logged (0 = never)\n", ms.c_str());
         }
+        if (params.hybrid_moe && params.hybrid_moe_lean_stall_ms >= 0) {
+            // the engine takes microseconds, and there 0 logs every request: "never" is passed as the largest value
+            const int64_t us = params.hybrid_moe_lean_stall_ms == 0 ? INT32_MAX : std::min<int64_t>((int64_t) params.hybrid_moe_lean_stall_ms * 1000, INT32_MAX);
+            const std::string s = std::to_string(us);
+#if defined(_WIN32)
+            _putenv_s("LLAMA_MOE_HYBRID_LEAN_STALL_US", s.c_str());
+#else
+            setenv("LLAMA_MOE_HYBRID_LEAN_STALL_US", s.c_str(), 1);
+#endif
+            SRV_INF("hybrid-moe: lean requests slower than %d ms are logged (0 = never)\n", params.hybrid_moe_lean_stall_ms);
+        }
+        if (params.hybrid_moe && params.hybrid_moe_ram_lock_mib >= 0) {
+            const std::string s = std::to_string(params.hybrid_moe_ram_lock_mib);
+#if defined(_WIN32)
+            _putenv_s("LLAMA_MOE_HYBRID_RAM_LOCK_MIB", s.c_str());
+#else
+            setenv("LLAMA_MOE_HYBRID_RAM_LOCK_MIB", s.c_str(), 1);
+#endif
+            SRV_INF("hybrid-moe: expert memory lock: %d MiB asked for (0 = off)\n", params.hybrid_moe_ram_lock_mib);
+        }
         if (params.hybrid_moe && params.hybrid_moe_threads > 0) {
             const std::string n = std::to_string(params.hybrid_moe_threads);
 #if defined(_WIN32)

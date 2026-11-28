@@ -451,6 +451,10 @@ if (LLAMA_LAYER_STREAMING)
     llama_build_and_test(test-expert-pool.cpp)
     target_sources(test-expert-pool PRIVATE ../src/llama-expert-pool.cpp ../src/llama-expert-source.cpp)
 
+    # the memory lock of the most used experts (same reason: compiled into the test); on Windows it also checks the real calls on a mapped temporary file
+    llama_build_and_test(test-expert-lock.cpp)
+    target_sources(test-expert-lock PRIVATE ../src/llama-expert-lock.cpp)
+
     # T-GPLR-56 A1: host-only proof of the pre-sink telemetry markers (process
     # start, load begin/end) that make Q computable. No CUDA, no model load.
     llama_build_and_test(test-layer-streaming-tel-mark.cpp)

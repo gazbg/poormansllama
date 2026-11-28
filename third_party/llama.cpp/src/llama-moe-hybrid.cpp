@@ -7,6 +7,7 @@
 #include "llama-model.h"
 #include "llama-moe-lean.h"
 #include "llama-expert-pool.h"
+#include "llama-expert-lock.h"
 #include "gguf.h"
 
 #include "ggml-alloc.h"
@@ -431,6 +432,33 @@ struct moe_hybrid_engine {
     bool stash_begin(int target_slots, int64_t cap_bytes);
     void stash_copy(int l, const char * const * srcs, const ggml_tensor * const * members, int n);
     void stash_release();      // main thread only: frees the pinned buffers
+
+    // opt-in (LLAMA_MOE_HYBRID_RAM_LOCK_MIB, --hybrid-moe-ram-lock-mib): a thread holds the most used experts that are NOT in the VRAM cache page-locked in system memory (VirtualLock on
+    // the ranges of the mapped model file), so that the host leg and the promotions find them there. It reads a snapshot of the scores and of the residency that on_token hands over
+    // (single producer, single consumer: on_token writes the buffers only while `want_snap` is set, the thread reads them only while `have_snap` is set); it makes no CUDA call.
+    struct ram_lock_t {
+        bool                                    on = false;
+        uint64_t                                budget = 0;          // bytes
+        uint64_t                                step   = 0;          // bytes of newly locked experts per update
+        double                                  period_s = 5.0;
+        double                                  min_score = 0.005;   // LLAMA_MOE_HYBRID_RAM_LOCK_MIN_SCORE: an expert whose smoothed score is below this is not locked
+        std::unique_ptr<llama_page_locker>      locker;
+        std::thread                             th;
+        std::atomic<bool>                       stop{false};
+        std::atomic<bool>                       pause{false};        // set when a layer-major pass begins, cleared by the next decode step
+        std::atomic<bool>                       want_snap{true};
+        std::atomic<bool>                       have_snap{false};
+        std::vector<double>                     snap_ema;
+        std::vector<uint8_t>                    snap_vram;
+        std::unique_ptr<std::atomic<uint8_t>[]> locked;              // per expert: its pages are locked now
+        std::atomic<int64_t>                    n_miss{0};           // expert activations that were not in the VRAM cache
+        std::atomic<int64_t>                    n_miss_locked{0};    // of those, found locked
+        std::atomic<int64_t>                    n_experts{0};        // locked now
+        std::atomic<int64_t>                    bytes{0};            // locked now
+    } rl;
+    void ram_lock_start(bool host_unpinned);
+    void ram_lock_loop();
+    void ram_lock_stop();
     std::vector<moe_hybrid_pair>  pairs;
 
     // candidate scan placement (env LLAMA_MOE_HYBRID_SCAN, G11): 0 = inline in on_token, as it always was; 1 = "lag 1" inline, the deterministic reference of mode 2: the pairs
@@ -1301,6 +1329,8 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
         scan_th = std::thread([this]() { scan_loop(); });
     }
 
+    ram_lock_start(host_unpinned);
+
     // host miss engine
     std::promise<std::string> ready;
     std::future<std::string>  fut = ready.get_future();
@@ -1320,6 +1350,203 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
                    "registered %.1f MiB in %.1f ms, fill %.1f ms, init %.1f ms\n", __func__,
                    n_slot, n_layer, cache_total_bytes()/1048576.0, budget, lambda, n_threads, cpu_first, cpu_stride, poll, pf_bytes,
                    reg_bytes/1048576.0, reg_ms, fill_ms, moe_hybrid_us(t_init)/1e3);
+}
+
+// one engine per process takes the lock budget (--gpu-instances builds several engines over the same mapped experts)
+static std::atomic<bool> g_moe_hybrid_ram_lock_taken{false};
+
+void moe_hybrid_engine::ram_lock_start(bool host_unpinned) {
+    const int64_t want_mib = moe_hybrid_env_int("LLAMA_MOE_HYBRID_RAM_LOCK_MIB", 0);
+    if (want_mib <= 0) {
+        return;
+    }
+    if (pool || !host_unpinned) {
+        LLAMA_LOG_WARN("%s: moe_hybrid: ram-lock: not used: %s\n", __func__,
+                       pool ? "the expert pool (LLAMA_MOE_HYBRID_POOL_MIB) replaces the mapped experts" : "the expert banks are already page-locked as a whole");
+        return;
+    }
+    const int64_t total = llama_moe_hybrid_total_phys_impl();
+    // what stays for Windows, the layer-major pass's pinned buffers, the compute buffers and the other programs
+    // LLAMA_MOE_HYBRID_RAM_LOCK_KEEP_MIB: memory left to Windows and the rest (default 32 GiB; a test knob for a larger lock)
+    const int64_t keep_mib = std::max<int64_t>(0, moe_hybrid_env_int("LLAMA_MOE_HYBRID_RAM_LOCK_KEEP_MIB", 32*1024));
+    const int64_t cap_mib  = total > 0 ? std::max<int64_t>(0, (total >> 20) - keep_mib) : 0;
+    const int64_t use_mib  = std::min(want_mib, cap_mib);
+    if (use_mib <= 0) {
+        LLAMA_LOG_WARN("%s: moe_hybrid: ram-lock: not used: the installed memory minus %lld MiB leaves nothing to lock\n", __func__, (long long) keep_mib);
+        return;
+    }
+    if (g_moe_hybrid_ram_lock_taken.exchange(true)) {
+        LLAMA_LOG_WARN("%s: moe_hybrid: ram-lock: not used by this engine: another engine of the process holds it\n", __func__);
+        return;
+    }
+    rl.budget   = (uint64_t) use_mib << 20;
+    rl.step     = (uint64_t) std::max(64, moe_hybrid_env_int("LLAMA_MOE_HYBRID_RAM_LOCK_STEP_MIB", 1024)) << 20;
+    rl.period_s = std::max(0.2, moe_hybrid_env_double("LLAMA_MOE_HYBRID_RAM_LOCK_S", 5.0));
+    rl.min_score = moe_hybrid_env_double("LLAMA_MOE_HYBRID_RAM_LOCK_MIN_SCORE", 0.005);
+    std::string err;
+    if (!llama_page_lock_os_reserve(rl.budget, err)) {
+        LLAMA_LOG_WARN("%s: moe_hybrid: ram-lock: not used: %s\n", __func__, err.c_str());
+        g_moe_hybrid_ram_lock_taken = false;
+        return;
+    }
+    const size_t ne = (size_t) n_layer*n_expert;
+    rl.snap_ema.assign(ne, 0.0);
+    rl.snap_vram.assign(ne, 0);
+    rl.locked.reset(new std::atomic<uint8_t>[ne]);
+    for (size_t i = 0; i < ne; ++i) {
+        rl.locked[i].store(0);
+    }
+    rl.locker.reset(new llama_page_locker(llama_page_lock_os_ops(), llama_page_lock_os_page_bytes(), (uint64_t) 8 << 20));
+    rl.on = true;
+    rl.th = std::thread([this]() { ram_lock_loop(); });
+    LLAMA_LOG_WARN("%s: moe_hybrid: ram-lock: on, up to %lld MiB%s of the most used experts that are not in video memory, updated every %.1f s with at most %lld MiB of new ones\n", __func__,
+                   (long long) use_mib, use_mib < want_mib ? " (capped: installed memory minus 32 GiB)" : "", rl.period_s, (long long) (rl.step >> 20));
+}
+
+void moe_hybrid_engine::ram_lock_loop() {
+    const size_t   ne   = (size_t) n_layer*n_expert;
+    const uint64_t page = rl.locker->page_bytes();
+    // the pages of expert e of layer l: its slice of the up, gate and down bank
+    auto pages_of = [&](size_t i, int k) {
+        const int l = (int) (i/n_expert);
+        const ggml_tensor * t = k == 0 ? h_up[l] : k == 1 ? h_gate[l] : h_down[l];
+        const uint64_t a = (uint64_t) (uintptr_t) t->data + (uint64_t) (i % n_expert)*t->nb[2];
+        return std::pair<uint64_t, uint64_t>(a/page, (a + t->nb[2] + page - 1)/page);
+    };
+    std::vector<uint64_t> cost(ne, 0);
+    for (size_t i = 0; i < ne; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            const auto r = pages_of(i, k);
+            cost[i] += (r.second - r.first)*page;
+        }
+    }
+    std::vector<double>  score(ne, 0.0);
+    std::vector<uint8_t> vram(ne, 0);
+    std::vector<uint8_t> held(ne, 0);
+    bool    have       = false;
+    int     n_refused  = 0;
+    uint64_t added = 0, dropped = 0;
+    int64_t miss0 = 0, hit0 = 0;
+    auto    next       = moe_clock::now();
+    auto    last_log   = moe_clock::now() - std::chrono::seconds(3600);
+    auto    last_hist  = moe_clock::now() - std::chrono::seconds(3600);
+    while (!rl.stop.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (rl.pause.load() || moe_clock::now() < next) {
+            continue;
+        }
+        next = moe_clock::now() + std::chrono::milliseconds((int64_t) (rl.period_s*1000.0));
+        if (rl.have_snap.load(std::memory_order_acquire)) {
+            // the engine's score follows ~33 decode steps; the lock changes slowly, so it is smoothed over several updates
+            for (size_t i = 0; i < ne; ++i) {
+                score[i] = have ? 0.8*score[i] + 0.2*rl.snap_ema[i] : rl.snap_ema[i];
+            }
+            vram = rl.snap_vram;
+            have = true;
+            rl.have_snap.store(false, std::memory_order_relaxed);
+            rl.want_snap.store(true, std::memory_order_release);
+        }
+        if (!have) {
+            continue;
+        }
+        llama_expert_lock_query q;
+        q.n           = ne;
+        q.score       = score.data();
+        q.excluded    = vram.data();
+        q.held        = held.data();
+        q.cost        = cost.data();
+        q.budget      = rl.budget;
+        q.max_new     = rl.step;
+        q.min_score   = rl.min_score;   // default 0.005: one use in about the last 60 decode steps
+        q.keep_factor = 1.25;
+        const std::vector<uint32_t> chosen = llama_expert_lock_choose(q);
+        llama_page_runs want;
+        want.reserve(chosen.size()*3);
+        for (uint32_t i : chosen) {
+            for (int k = 0; k < 3; ++k) {
+                want.push_back(pages_of(i, k));
+            }
+        }
+        llama_page_runs_normalize(want);
+        const auto t0 = moe_clock::now();
+        const bool ok = rl.locker->apply(want, [this]() { return rl.stop.load() || rl.pause.load(); });
+        const double ms = moe_hybrid_us(t0)/1e3;
+        added   += rl.locker->last_locked_pages()*page;
+        dropped += rl.locker->last_unlocked_pages()*page;
+        std::vector<uint8_t> now_held(ne, 0);
+        int64_t n_held = 0;
+        for (uint32_t i : chosen) {
+            bool all = true;
+            for (int k = 0; k < 3 && all; ++k) {
+                const auto r = pages_of(i, k);
+                all = llama_page_runs_covers(rl.locker->held(), r.first, r.second);
+            }
+            now_held[i] = all ? 1 : 0;
+            n_held += all ? 1 : 0;
+        }
+        held.swap(now_held);
+        for (size_t i = 0; i < ne; ++i) {
+            rl.locked[i].store(held[i], std::memory_order_relaxed);
+        }
+        if (moe_clock::now() - last_hist >= std::chrono::seconds(30)) {
+            // score histogram (diagnostic): how many experts are above each score, outside video memory and inside it
+            last_hist = moe_clock::now();
+            const double th[4] = { 0.005, 0.001, 0.0002, 0.00005 };
+            int64_t c[4] = { 0, 0, 0, 0 }, cv = 0;
+            for (size_t i = 0; i < ne; ++i) {
+                if (vram[i] != 0) {
+                    cv += score[i] >= 0.005 ? 1 : 0;
+                    continue;
+                }
+                for (int b = 0; b < 4; ++b) {
+                    c[b] += score[i] >= th[b] ? 1 : 0;
+                }
+            }
+            LLAMA_LOG_WARN("moe_hybrid: ram-lock: score histogram, outside video memory: >=0.005 %lld, >=0.001 %lld, >=0.0002 %lld, >=0.00005 %lld experts; inside video memory >=0.005: %lld; min_score %.5f\n",
+                           (long long) c[0], (long long) c[1], (long long) c[2], (long long) c[3], (long long) cv, rl.min_score);
+        }
+        const uint64_t bytes = llama_page_runs_count(rl.locker->held())*page;
+        rl.n_experts.store(n_held);
+        rl.bytes.store((int64_t) bytes);
+        if ((added != 0 || dropped != 0 || rl.n_miss.load() != miss0) && moe_clock::now() - last_log >= std::chrono::seconds(30)) {
+            const int64_t miss = rl.n_miss.load() - miss0;
+            const int64_t hit  = rl.n_miss_locked.load() - hit0;
+            LLAMA_LOG_WARN("moe_hybrid: ram-lock: %lld experts, %llu MiB locked; since the last line +%llu / -%llu MiB (last update %.0f ms); of %lld expert uses outside video memory %.1f%% found the expert locked\n",
+                           (long long) n_held, (unsigned long long) (bytes >> 20), (unsigned long long) (added >> 20), (unsigned long long) (dropped >> 20), ms, (long long) miss, miss > 0 ? 100.0*hit/miss : 0.0);
+            miss0 += miss;
+            hit0  += hit;
+            added = dropped = 0;
+            last_log = moe_clock::now();
+        }
+        n_refused = ok ? 0 : n_refused + 1;
+        if (!ok) {
+            LLAMA_LOG_WARN("moe_hybrid: ram-lock: Windows refused a lock (%d in a row), %llu MiB stay locked\n", n_refused, (unsigned long long) (bytes >> 20));
+        }
+        if (n_refused >= 3) {
+            LLAMA_LOG_WARN("moe_hybrid: ram-lock: switched off, everything is released\n");
+            break;
+        }
+    }
+    rl.locker->release_all();
+    for (size_t i = 0; i < ne; ++i) {
+        rl.locked[i].store(0, std::memory_order_relaxed);
+    }
+}
+
+void moe_hybrid_engine::ram_lock_stop() {
+    if (!rl.on) {
+        return;
+    }
+    rl.stop.store(true);
+    if (rl.th.joinable()) {
+        rl.th.join();
+    }
+    const int64_t miss = rl.n_miss.load();
+    LLAMA_LOG_INFO("moe_hybrid: ram-lock summary: %lld MiB (%lld experts) locked at the last update; of %lld expert uses outside video memory %.1f%% found the expert locked\n",
+                   (long long) (rl.bytes.load() >> 20), (long long) rl.n_experts.load(), (long long) miss, miss > 0 ? 100.0*rl.n_miss_locked.load()/miss : 0.0);
+    rl.locker.reset();
+    rl.on = false;
+    g_moe_hybrid_ram_lock_taken = false;
 }
 
 // Resize the VRAM cache between two decodes. The layer-streaming runner calls this right after prefill released its weight
@@ -3298,6 +3525,10 @@ void moe_hybrid_engine::on_token(int n_new) {
                         lookups++;
                         hits += map[i] >= 0;
                         hits1 += map[i] < 0 && g1_slots > 0 && map1[i] >= 0;
+                        if (rl.on && map[i] < 0) {
+                            rl.n_miss.fetch_add(1, std::memory_order_relaxed);
+                            rl.n_miss_locked.fetch_add(rl.locked[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
+                        }
                         ema[i] += wgt;
                         if (recency) {
                             last_sel[i] = 1;
@@ -3310,6 +3541,18 @@ void moe_hybrid_engine::on_token(int n_new) {
     std::fill(trace, trace + (size_t) GGML_MOE_HYBRID_MAX_WIDTH*trace_stride, -1);
     prev_w = std::max(1, std::min(n_new, (int) GGML_MOE_HYBRID_MAX_WIDTH));
     scan_mult = prev_w;
+
+    if (rl.on) {
+        rl.pause.store(false, std::memory_order_relaxed);
+        if (have && rl.want_snap.load(std::memory_order_acquire)) {
+            rl.snap_ema = ema;
+            for (size_t i = 0; i < slot_of.size(); ++i) {
+                rl.snap_vram[i] = slot_of[i] >= 0 ? 1 : 0;
+            }
+            rl.want_snap.store(false, std::memory_order_relaxed);
+            rl.have_snap.store(true, std::memory_order_release);
+        }
+    }
 
     const auto tC = moe_clock::now();
     int  n_prom = 0;
@@ -3495,6 +3738,7 @@ void moe_hybrid_engine::shutdown() {
         return;
     }
     down = true;
+    ram_lock_stop();      // first: its thread locks ranges of the model's mapping, which outlives the engine
     wd_stop.store(true);
     if (scan_th.joinable()) {
         {
@@ -3879,6 +4123,12 @@ int64_t llama_moe_hybrid_trim_expert_ranges_impl() {
 #else
     return 0;
 #endif
+}
+
+void llama_moe_hybrid_ram_lock_pause_impl() {
+    if (moe_hybrid_engine * eng = moe_hybrid_pick()) {
+        eng->rl.pause.store(true);
+    }
 }
 
 int64_t llama_moe_hybrid_trim_working_set_impl() {

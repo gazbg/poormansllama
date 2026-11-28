@@ -698,6 +698,7 @@ static bool hybrid_lm_vram(llama_context * ctx, int64_t need_bytes, int begin) {
         g_trim_at_us.store(hybrid_idle_now_us() + g_trim_delay_us);
     }
     if (begin) {
+        llama_moe_hybrid_ram_lock_pause_impl();
         if (g_hp.active) {
             // a window opened for an earlier batch of this request (one the pass could not take) holds ~0.8 GiB of compute buffers: close it, the pass takes this batch
             hybrid_prefill_end(ctx, false);
@@ -860,6 +861,10 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
         g_idle_stop = false;
         g_idle_on   = true;
         g_trim_mode      = getenv("LLAMA_HYBRID_IDLE_TRIM_MODE") != nullptr ? atoi(getenv("LLAMA_HYBRID_IDLE_TRIM_MODE")) : 0;
+        if (const char * rl = getenv("LLAMA_MOE_HYBRID_RAM_LOCK_MIB"); g_trim_mode == 1 && rl != nullptr && atoi(rl) > 0) {
+            LLAMA_LOG_WARN("hybrid-moe: idle trim: mode 1 unlocks the expert pages, which would undo the expert memory lock: mode 0 is used\n");
+            g_trim_mode = 0;
+        }
         g_trim_avail_mib = avail_mib;
         g_noop_streak    = 0;
         g_trim_in_prefill = getenv("LLAMA_HYBRID_TRIM_IN_PREFILL") != nullptr && atoi(getenv("LLAMA_HYBRID_TRIM_IN_PREFILL")) != 0;
