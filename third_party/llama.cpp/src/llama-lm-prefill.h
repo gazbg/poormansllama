@@ -123,6 +123,11 @@ struct llama_lm_state {
     // ([dsv4_topk_max, slab_tokens] I32) and the candidate blocks ([dsv4_cand_max, slab_tokens] I32)
     // T-DV-07: the banks read straight from the model files into the slots' pinned staging (llama-lm-prefill.cpp)
     std::unique_ptr<llama_lm_bank_src> bank;
+    // T-RT-2: LLAMA_LM_RING_RELEASE=1 frees the bank ring's pinned buffers whenever the pass's resources go back and allocates them again for the next pass
+    bool                   ring_release = false;
+    bool                   ring_failed  = false;    // the allocation failed: decode() returns an error instead of taking the ordinary path
+    int                    ring_alloc_n = 0;        // re-allocations tried so far
+    int                    ring_fail_at = 0;        // test hook LLAMA_LM_RING_FAIL_ALLOC: this re-allocation fails (0 = never)
     // T-DV-08: the context's own scheduler (and its compute buffer, ~2 GB for V4.1 at -ub 2048) was dropped for the running pass; lm_release recreates it
     bool                   ctx_sched_freed = false;
     // T-DV-08 host slab: two halves of [row, n_tokens] in pinned host memory (kept between passes, grown when a batch is bigger); the device slab then holds one chunk in, one out

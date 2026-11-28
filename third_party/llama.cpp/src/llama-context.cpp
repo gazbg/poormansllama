@@ -2498,6 +2498,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     } lm_scope(this);
     if (lm_state != nullptr) {
         lm_scope.on = lm_decode_begin(balloc->get_batch(), lm_plan);
+        if (lm_ring_take_failure()) {
+            return -3;     // T-RT-2: the pass cannot run; the ordinary path is far slower and is not taken silently
+        }
     }
     if (!lm_follower) {     // H94: the follower of a split pass is another GPU's context: the hybrid hooks and the global pass flag are the leader's
         llama_lm_prefill_pending = lm_plan.ok;

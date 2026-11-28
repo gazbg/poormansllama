@@ -113,8 +113,12 @@ struct llama_lm_bank_src {
     std::string                               ring_err;
     const std::vector<llama_ls_package> *     pkgs     = nullptr;
     std::thread                               th;
+    // T-RT-2: the shape start_ring was given, kept so the buffers can be freed between passes and allocated again (LLAMA_LM_RING_RELEASE)
+    int                                       cfg_ring = 0;
+    size_t                                    cfg_cap  = 0;
 
     bool start_ring(int n_ring, size_t cap, const std::vector<llama_ls_package> * pk, std::string & err, int n_sticky = 0);
+    bool stop_ring(std::string & err);     // T-RT-2: end the reader thread and free every buffer; start_ring allocates them again
     void reader_loop();
     void begin_sweep(const std::vector<int> & layers);
     void end_sweep();
@@ -229,7 +233,9 @@ static bool lm_bank_read(llama_lm_bank_src & bs, int il, const llama_ls_package 
 }
 
 bool llama_lm_bank_src::start_ring(int n_ring, size_t cap, const std::vector<llama_ls_package> * pk, std::string & err, int n_sticky) {
-    pkgs = pk;
+    pkgs     = pk;
+    cfg_ring = n_ring;
+    cfg_cap  = cap;
     ring.resize((size_t) n_ring);
     for (auto & r : ring) {
         r.buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), cap));
@@ -253,6 +259,31 @@ bool llama_lm_bank_src::start_ring(int n_ring, size_t cap, const std::vector<lla
         ring.push_back(std::move(r));
     }
     th = std::thread([this] { reader_loop(); });
+    return true;
+}
+
+bool llama_lm_bank_src::stop_ring(std::string & err) {
+    {
+        std::lock_guard<std::mutex> lk(rm);
+        for (const auto & r : ring) {
+            if (r.state == 3) {     // its copy may still read the buffer: freeing it would be a use after free
+                err = "a ring buffer is still being copied";
+                return false;
+            }
+        }
+        stop = true;
+    }
+    rcv.notify_all();
+    if (th.joinable()) {
+        th.join();      // waits for the reads in flight, which target these buffers
+    }
+    std::lock_guard<std::mutex> lk(rm);
+    ring.clear();
+    order.clear();
+    ring_err.clear();
+    next     = 0;
+    sweep_on = false;
+    stop     = false;
     return true;
 }
 
@@ -913,6 +944,55 @@ void llama_context::lm_main_sched_back() {
     LLAMA_LOG_WARN("lm-prefill: the context's compute buffers are reserved again (%.0f ms), free %lld MiB\n", (double) (ggml_time_us() - t0)/1e3, (long long) (lm_dev_free(S.p.device)/1048576));
 }
 
+// T-RT-2 (LLAMA_LM_RING_RELEASE=1): the bank ring's pinned buffers exist only while a pass holds its resources, so during decode the OS file cache gets that memory back.
+// Both buffers or nothing: a failed allocation fails the decode (never fewer buffers, never silently the ordinary path).
+bool llama_context::lm_ring_ensure() {
+    auto & S = *lm_state;
+    if (!S.ring_release || !S.bank || !S.bank->ring.empty()) {
+        return true;
+    }
+    const int64_t t0 = ggml_time_us();
+    std::string err;
+    bool ok = false;
+    if (++S.ring_alloc_n == S.ring_fail_at) {
+        err = "LLAMA_LM_RING_FAIL_ALLOC";     // test hook
+    } else {
+        ok = S.bank->start_ring(S.bank->cfg_ring, S.bank->cfg_cap, S.bank->pkgs, err);
+    }
+    if (!ok) {
+        S.ring_failed = true;
+        LLAMA_LOG_ERROR("%s: lm-prefill: ring release: the read-ahead ring could not be allocated again after %.0f ms (%s); this decode fails\n",
+                        __func__, (double) (ggml_time_us() - t0)/1e3, err.c_str());
+        return false;
+    }
+    LLAMA_LOG_WARN("lm-prefill: ring release: %d x %.0f MiB pinned allocated again in %.0f ms\n",
+                   S.bank->cfg_ring, (double) S.bank->cfg_cap/1048576.0, (double) (ggml_time_us() - t0)/1e3);
+    return true;
+}
+
+void llama_context::lm_ring_drop() {
+    auto & S = *lm_state;
+    if (!S.ring_release || !S.bank || S.bank->ring.empty()) {
+        return;
+    }
+    const double  mib = (double) (S.bank->ring.size()*S.bank->cfg_cap)/1048576.0;
+    const int64_t t0  = ggml_time_us();
+    std::string err;
+    if (!S.bank->stop_ring(err)) {
+        LLAMA_LOG_WARN("%s: lm-prefill: ring release: the ring is kept (%s)\n", __func__, err.c_str());
+        return;
+    }
+    LLAMA_LOG_WARN("lm-prefill: ring release: %.0f MiB pinned freed in %.0f ms\n", mib, (double) (ggml_time_us() - t0)/1e3);
+}
+
+bool llama_context::lm_ring_take_failure() {
+    if (lm_state == nullptr || !lm_state->ring_failed) {
+        return false;
+    }
+    lm_state->ring_failed = false;
+    return true;
+}
+
 bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode) {
     auto & S = *lm_state;
     const auto & P = S.p;
@@ -921,6 +1001,9 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
     static const bool fail_acquire = getenv("LLAMA_LM_FAIL_ACQUIRE") != nullptr;
     if (fail_acquire) {
         LLAMA_LOG_WARN("%s: lm-prefill: LLAMA_LM_FAIL_ACQUIRE: refusing the resources\n", __func__);
+        return false;
+    }
+    if (!lm_ring_ensure()) {
         return false;
     }
 
@@ -1310,7 +1393,19 @@ void llama_context::lm_release() {
         S.ls->lm_release_slots();
         S.slots_live = false;
     }
+    lm_ring_drop();     // T-RT-2: after the feed is idle (lm_release_slots waits), before the expert cache regrows
     S.slab.reset();
+    // T-HS-1: the pinned host slab and the pinned host carries are per-pass scratch. Every row is written before a later piece reads it, inside the same pass (the embed piece
+    // writes the rows; each layer's carry producer runs before its consumers), and decode never reads them. They are freed here and allocated again by the next pass that needs them
+    // (about 0.26 s per 2 GiB pinned). LLAMA_LM_HOST_SLAB_RELEASE=0 keeps them resident, the previous behaviour.
+    {
+        static const bool hs_release = getenv("LLAMA_LM_HOST_SLAB_RELEASE") == nullptr || atoi(getenv("LLAMA_LM_HOST_SLAB_RELEASE")) != 0;
+        if (hs_release) {
+            S.hslab.reset();
+            S.hcarry.reset();
+            S.hcarry_bytes = 0;
+        }
+    }
     S.slab_halves = 2;
     S.slab_extra = 0;
     S.drows      = 0;
@@ -3321,6 +3416,7 @@ void llama_context::lm_disarm() {
 bool llama_context::lm_decode_begin(const llama_batch & b, llama_lm_plan & plan) {
     auto & S = *lm_state;
     S.snaps.clear();                       // the snapshots of an earlier decode go
+    S.ring_failed = false;                 // T-RT-2: a failure belongs to one decode
     plan = lm_make_plan(b);
     S.snap_req.clear();                    // a request holds for one decode
     if (!plan.ok) {
@@ -3330,6 +3426,9 @@ bool llama_context::lm_decode_begin(const llama_batch & b, llama_lm_plan & plan)
     if (plan.ok) {
         const bool on = lm_acquire(plan);
         plan.ok = on;
+        if (!on) {
+            lm_ring_drop();                // T-RT-2: a declined batch holds nothing
+        }
         return on;
     }
     if (S.armed && (b.n_tokens <= 16 || b.n_tokens >= S.p.min_tokens)) {
@@ -3630,6 +3729,13 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
     }
     // T-DV-07b: LLAMA_LM_BANK_RING = number of pinned read-ahead buffers (default 2; 0 = read each bank into its slot's staging buffer, the T-DV-07 feed)
     const int bank_ring = bank_reader_on ? (getenv("LLAMA_LM_BANK_RING") != nullptr ? std::max(0, atoi(getenv("LLAMA_LM_BANK_RING"))) : 2) : 0;
+    // T-RT-2: LLAMA_LM_RING_RELEASE=1 (default off) frees the ring's pinned buffers after every pass and allocates them again for the next one
+    S->ring_release = getenv("LLAMA_LM_RING_RELEASE") != nullptr && atoi(getenv("LLAMA_LM_RING_RELEASE")) != 0;
+    S->ring_fail_at = getenv("LLAMA_LM_RING_FAIL_ALLOC") != nullptr ? std::max(0, atoi(getenv("LLAMA_LM_RING_FAIL_ALLOC"))) : 0;
+    if (S->ring_release && (bank_ring == 0 || (getenv("LLAMA_LM_BANK_CACHE") != nullptr && atoi(getenv("LLAMA_LM_BANK_CACHE")) > 0))) {
+        err = "LLAMA_LM_RING_RELEASE needs the bank read-ahead ring (a model whose banks are read from the files, LLAMA_LM_BANK_RING > 0) and no LLAMA_LM_BANK_CACHE";
+        return false;
+    }
     if (dsv41_full) {
         ls.adapter_override = llama_ls_deepseek41_full_adapter();
     }
@@ -3680,6 +3786,9 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
         llama_lm_bank_src * bs = S->bank.get();
         ls.bank_release = [bs](int il) { bs->release(il); };
         LLAMA_LOG_INFO("%s: lm-prefill: bank read-ahead ring: %d x %.0f MiB pinned\n", __func__, bank_ring, (double) cap/1048576.0);
+        if (S->ring_release) {
+            LLAMA_LOG_WARN("%s: lm-prefill: ring release: on, the ring is freed after every pass\n", __func__);
+        }
     }
 
     if (dense) {

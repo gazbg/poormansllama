@@ -370,6 +370,9 @@ public:
     void lm_note(const llama_batch & b, const llama_lm_plan & pl) const;   // LLAMA_LM_LOG=1: why a big enough batch was not taken
     bool lm_acquire(const llama_lm_plan & pl);   // false: nothing is held, the batch takes the ordinary path
     void lm_release();
+    bool lm_ring_ensure();           // T-RT-2: allocate the bank ring again when it was released (false: failed, the decode must fail)
+    void lm_ring_drop();             // T-RT-2: free the bank ring's pinned buffers (LLAMA_LM_RING_RELEASE)
+    bool lm_ring_take_failure();     // T-RT-2: true once after a failed lm_ring_ensure
     void lm_main_sched_free();   // --lm-prefill-free-sched: free the context's own compute buffers for the pass
     void lm_main_sched_back();   // ... and reserve them again
     int  lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all);   // 0 done, 1 nothing changed (ordinary path), < 0 failed
