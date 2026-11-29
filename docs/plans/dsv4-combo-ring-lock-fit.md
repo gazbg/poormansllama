@@ -264,3 +264,59 @@ Ring on, lock 8192 and above, all runs (decode r2-3): 3.64 (p1), 3.42 (p2), 3.42
   process's minimum working set; the CUDA driver's host allocations then run out). Not isolated further.
 - Practical ceiling on this machine: between 46 and 50 GiB. Recorded: 45 GiB passes, 50 GiB fails twice.
 - The earlier note that ring plus lock together caused the failure is withdrawn: ring off fails the same way.
+
+### Pass 7 decision (recorded before its run, 2026-11-28): everything on against everything off, long prompt
+
+- Owner: "Can you test with all". Question: with all memory features together, what changes at a long prompt, where the
+  host-slab release also acts (it does nothing at 16,384 tokens or fewer)? Never run together before.
+- Arm ON: `LLAMA_LM_RING_RELEASE=1`, host-slab release on (default), `--hybrid-moe-ram-lock-mib 8192`, `-fitt 16`.
+- Arm OFF: ring release unset, `LLAMA_LM_HOST_SLAB_RELEASE=0` (first run of this opt-out), lock `0`, `-fitt 16`
+  (the owner's fit setting, so it is not a variable). Promotion budget and working-set trim at their defaults in both.
+- Binary `build/dsv4-probe/bin-hsrel` (`llama.dll` `90A12CF9D24266B0`, the code of `c6dfb3f1` and `5e2d1811`). Other
+  server arguments as in pass 1. Script `build/dsv4-probe/combo/run-all.ps1`, one fresh server per arm.
+- Smoke first (not a speed result): ON, 20,000 tokens, 2 requests, needle graded. It must show the pass taken in both
+  requests, the needle answered, the ring and lock lines, and the host slab gone between requests.
+- Long arms: 130,000-token target (two distinct prompts of that length is the most the source documents hold),
+  2 requests, 200 generated tokens, `-c 262144`, `--long` (answers not graded). Order ON then OFF: a file cache left
+  warm would favour the second arm, so the order does not flatter ON.
+- Primary: decode tok/s of request 2 (the lock is full and the cache warm). Also reported: request 1, prompt pass time,
+  request wall, disk bytes per decode token, private memory and cached memory in decode, video-memory hit rate.
+- Rule (one run per arm): ON / OFF of 1.10 or more = gain, 0.90 or less = loss, in between = not resolved (session
+  noise here is 3-7%). Nothing from one pair is called established.
+- Failure (declined pass, failed pinned or device allocation, HTTP error) is a result and the arm is kept. A declined
+  pass seen in the log stops that arm at once.
+
+### Pass 7 results (2026-11-28; smoke and both arms exit 0, provenance PASS, GPU clean; no declined pass, no failed allocation, no HTTP error)
+
+Smoke (all-smoke, ON, 20,851 and 20,818 tokens): both passes taken, needle answered in both, ring released and
+allocated again, lock on, private memory 25.4-25.8 GB in decode (host slab gone).
+
+Long arms (`all-on`, then `all-off`; the same two prompts; 200 generated tokens each; one run per arm):
+
+| | OFF req 1 | ON req 1 | OFF req 2 | ON req 2 |
+|---|---|---|---|---|
+| prompt tokens | 127,608 | 127,608 | 139,890 | 139,890 |
+| decode tok/s | 2.14 | 2.75 | 2.01 | 2.44 |
+| prompt pass time, s | 609.3 | 539.5 | 627.5 | 630.5 |
+| request wall, s | 702.4 | 612.0 | 726.9 | 712.3 |
+| private memory in decode, MiB | 47,191 | 25,591 | 47,688 | 25,791 |
+| cached file memory in decode, MiB | 33,549 | 54,038 | 33,073 | 54,796 |
+| disk GB per decode token | 0.671 | 0.484 | 0.609 | 0.393 |
+| experts per token from disk, at most (of 240) | 54 | 39 | 49 | 32 |
+| experts per token from video memory | 105.8 | 108.3 | 119.4 | 119.4 |
+
+- **Primary (request 2): ON / OFF decode = 1.21, a gain by the rule** (request 1: 1.29). One run per arm, so not
+  established. Disk bytes per decode token 0.65x (0.72x in request 1). Video-memory hits unchanged.
+- Cached memory holds at most about 4,600 experts ON against 2,800 OFF (of 15,360); upper bounds, other file pages are
+  in the same cache.
+- Prompt time, request 2: +3.0 s (0.5%) with everything on. The log shows 2.4-2.8 s to release a large pass's buffers
+  against 0.1 s when they are kept; allocating them again cost nothing visible (acquire plus ring re-allocation 4.1 s
+  against acquire 4.2 s OFF). At 88 ms saved per decoded token this pays back after about 35 tokens.
+- **Not explained:** request 1's pass took 534.7 s ON against 606.6 s OFF (compute sum 449 against 521 s) although no
+  feature releases or locks anything before a first pass ends (the lock does raise the process's minimum working set at
+  start). The second request's first sweep matched (543.8 against 544.5 s). Request 1 figures are therefore secondary.
+- The opt-out `LLAMA_LM_HOST_SLAB_RELEASE=0` works: in request 1 OFF held 47,191 MiB private in decode; ON's 25,591
+  plus the ring (10,328) plus host slab and carries (11,520) gives 47,439 MiB, 248 MiB more.
+- Lowest available memory in the run: 205 MiB OFF, 747 MiB ON. Working-set trims logged: 11 OFF, 6 ON.
+- Answers are not graded (`--long`); the texts differ between arms (from character 414 and 239), both read as coherent
+  summaries. The features were not separated at this length. Evidence `build/dsv4-probe/combo/all-*`.

@@ -25,11 +25,25 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-11-28 (DeepSeek V4.1: all memory features on against all off at a 128k / 140k prompt)
+
+- **Measured, one run per arm** (`docs/plans/dsv4-combo-ring-lock-fit.md` pass 7, rule written first; agent run on the
+  owner's request, not yet accepted). ON = `LLAMA_LM_RING_RELEASE=1`, host-slab release (default),
+  `--hybrid-moe-ram-lock-mib 8192`; OFF = none of the three (`LLAMA_LM_HOST_SLAB_RELEASE=0`); `-fitt 16` in both.
+  Two distinct prompts (127,608 and 139,890 tokens), 200 decode tokens each.
+- Request 2 (primary): decode 2.01 -> 2.44 tok/s (1.21x, a gain by the rule), disk reads per decode token 0.609 ->
+  0.393 GB, private memory in decode 47,688 -> 25,791 MiB, cached file memory 33,073 -> 54,796 MiB, video-memory hits equal
+  (119.4 of 240), prompt time +3.0 s (0.5%). Request 1: decode 2.14 -> 2.75 tok/s (1.29x); its prompt pass was 72 s
+  faster ON for no identified reason, so it is secondary.
+- No declined pass or failed allocation with the lock held during a large pass; lowest available memory 747 MiB ON,
+  205 MiB OFF. Smoke with everything on at 20k answered the needle twice; long answers were not graded.
+- Not known: the share of each feature at this length, a second run per arm, other models or machines.
+
 ## 2026-11-28 (DeepSeek V4.1: pinned host slab and host carries freed after each prefill pass)
 
 - **Change, built and measured; adopted by the owner (2026-11-28), commit `5e2d1811`.** `lm_release()` now frees the pinned host slab
   (`S.hslab`) and the pinned host carries (`S.hcarry`) at pass end; the next pass that needs them allocates them again.
-  `LLAMA_LM_HOST_SLAB_RELEASE=0` keeps them (the previous behaviour; the opt-out itself is untested). Default on, only
+  `LLAMA_LM_HOST_SLAB_RELEASE=0` keeps them (the previous behaviour; the opt-out was tested later the same day, see the entry above). Default on, only
   reached by the V4.1 layer-major pass in host-slab mode. Only `llama-lm-prefill.cpp` changed; of the CUDA 12.3
   binaries only `llama.dll` differs from the control folder `bin-lockwide`.
 - Checked in the code before building: both buffers are per-pass scratch (the embed piece writes the rows before any
@@ -51,7 +65,8 @@ risk tail.
   long-answer mode of `server_needle.py` (`--long`) does **not** check the needle, so the 140k arms (both) carry no
   answer check; correctness evidence is the 20k run plus a read of the new 140k answer.
 - Not measured: the re-allocation cost of a large slab on a second pass (not visible at 1.6 GiB; estimated about 1.3 s
-  per 10 GiB), the `=0` opt-out, a second 140k run per arm.
+  per 10 GiB), the `=0` opt-out, a second 140k run per arm. (The first two were measured later the same day: see the
+  entry above.)
 - **Experts in RAM** (re-read of the same 140k runs, RAM lock off, so experts sit in the OS file cache; 15,360 experts,
   178.0 GiB, average 11.87 MiB, from the model headers). Cached pages (working set plus standby list) in decode,
   median: 41,047 -> 54,894 MiB, that is room for at most about 3,460 -> 4,630 experts (23% -> 30%); the freed
