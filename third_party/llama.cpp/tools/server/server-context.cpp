@@ -18,6 +18,7 @@
 #include "llama.h"
 #include "llama-hybrid.h"
 #include "llama-dense-plan.h"
+#include "llama-lm-batch.h"
 #include "gguf.h"
 #include "log.h"
 #include "sampling.h"
@@ -124,6 +125,46 @@ static int lm_gguf_n_decoder_layers(const std::string & path) {
                 n -= (int) gguf_get_val_u32(g, ic);
             }
         }
+    }
+    gguf_free(g);
+    return n;
+}
+
+// the architecture name of a GGUF file without loading the model ("" when it cannot be read)
+static std::string lm_gguf_arch(const std::string & path) {
+    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (g == nullptr) {
+        return "";
+    }
+    std::string arch;
+    const int64_t ia = gguf_find_key(g, "general.architecture");
+    if (ia >= 0) {
+        arch = gguf_get_val_str(g, ia);
+    }
+    gguf_free(g);
+    return arch;
+}
+
+std::string server_gguf_arch(const std::string & path) {
+    return lm_gguf_arch(path);
+}
+
+// the training context length of a GGUF file without loading the model (0 when it cannot be read); the context the server takes without -c
+static int32_t lm_gguf_ctx_len(const std::string & path) {
+    const std::string arch = lm_gguf_arch(path);
+    if (arch.empty()) {
+        return 0;
+    }
+    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (g == nullptr) {
+        return 0;
+    }
+    int32_t n = 0;
+    const int64_t ic = gguf_find_key(g, (arch + ".context_length").c_str());
+    if (ic >= 0 && gguf_get_kv_type(g, ic) == GGUF_TYPE_UINT32) {
+        n = (int32_t) std::min<uint32_t>(gguf_get_val_u32(g, ic), INT32_MAX);
     }
     gguf_free(g);
     return n;
@@ -1630,6 +1671,26 @@ private:
 #endif
             SRV_INF("hybrid-moe: host requests slower than %s ms are logged (0 = never)\n", ms.c_str());
         }
+        if (params.hybrid_moe && params.hybrid_moe_lean_stall_ms >= 0) {
+            // the engine takes microseconds, and there 0 logs every request: "never" is passed as the largest value
+            const int64_t us = params.hybrid_moe_lean_stall_ms == 0 ? INT32_MAX : std::min<int64_t>((int64_t) params.hybrid_moe_lean_stall_ms * 1000, INT32_MAX);
+            const std::string s = std::to_string(us);
+#if defined(_WIN32)
+            _putenv_s("LLAMA_MOE_HYBRID_LEAN_STALL_US", s.c_str());
+#else
+            setenv("LLAMA_MOE_HYBRID_LEAN_STALL_US", s.c_str(), 1);
+#endif
+            SRV_INF("hybrid-moe: lean requests slower than %d ms are logged (0 = never)\n", params.hybrid_moe_lean_stall_ms);
+        }
+        if (params.hybrid_moe && params.hybrid_moe_ram_lock_mib >= 0) {
+            const std::string s = std::to_string(params.hybrid_moe_ram_lock_mib);
+#if defined(_WIN32)
+            _putenv_s("LLAMA_MOE_HYBRID_RAM_LOCK_MIB", s.c_str());
+#else
+            setenv("LLAMA_MOE_HYBRID_RAM_LOCK_MIB", s.c_str(), 1);
+#endif
+            SRV_INF("hybrid-moe: expert memory lock: %d MiB asked for (0 = off)\n", params.hybrid_moe_ram_lock_mib);
+        }
         if (params.hybrid_moe && params.hybrid_moe_threads > 0) {
             const std::string n = std::to_string(params.hybrid_moe_threads);
 #if defined(_WIN32)
@@ -2014,6 +2075,44 @@ private:
                 params_base.n_batch = params_base.lm_prefill_batch;
                 SRV_INF("lm-prefill: logical batch size (-b) %d (one layer-major pass per batch)\n", params_base.n_batch);
             }
+            {
+                // plan 12.32: DeepSeek V4.1 reads all its expert banks from the disk once per pass, so a prompt longer than -b takes several sweeps (24k tokens at 16,384: two, 100k: seven);
+                // without an explicit -b the batch becomes the context size (capped, see include/llama-lm-batch.h), at -np 1 only (with several sequences the pass declines its batches). An explicit -b or
+                // --lm-prefill-batch is never touched; LLAMA_LM_V41_BATCH=0 keeps the old default.
+                const char * off = getenv("LLAMA_LM_V41_BATCH");
+                const bool   on  = off == nullptr || atoi(off) != 0;
+                const std::string gguf_arch = lm_gguf_arch(params_base.model.path);
+                // without -c the context is 0 here (the model's own length is filled in later), so the rule saw "context <= batch" and the plain command kept -b 16384: use the GGUF length (round 197)
+                const int32_t n_ctx_eff = params_base.n_ctx > 0 ? params_base.n_ctx : lm_gguf_ctx_len(params_base.model.path);
+                if (params_base.n_ctx == 0 && n_ctx_eff >= 524288) {
+                    SRV_WRN("--lm-prefill: no -c: the model's full context (%d tokens) is allocated, which can need far more video memory than the card has; such a start can fail with 'CUDA error: shared object initialization failed'. Pass -c (tested: 32768 for Laguna, 114688 for DeepSeek V4.1)\n", n_ctx_eff);
+                }
+                const int32_t nb = on ? llama_lm_batch::default_batch(gguf_arch == "deepseek41" || gguf_arch == "laguna", params_base.n_batch_set, params_base.lm_prefill_canonical,
+                                                                       params_base.n_parallel, params_base.n_batch, n_ctx_eff) : params_base.n_batch;
+                if (nb != params_base.n_batch) {
+                    SRV_INF("lm-prefill: %s: logical batch size (-b) %d -> %d (the context, capped at %d): one sweep of the expert banks per prompt up to that length (-b or --lm-prefill-batch sets it, LLAMA_LM_V41_BATCH=0 keeps %d)\n",
+                            gguf_arch == "laguna" ? "Laguna" : "DeepSeek V4.1", params_base.n_batch, nb, llama_lm_batch::V41_CAP_TOKENS, params_base.n_batch);
+                    params_base.n_batch = nb;
+                }
+                // Laguna (plan 12.34): a batch longer than the activation-slab segment sweeps the banks once per SEGMENT (26k tokens at the default 16,384: two sweeps, 44.4 s against 22.6 s with one segment);
+                // the device slab grows with the segment (768 MiB in f32 at 32,768), so the default follows the batch up to 32,768 as G42 does. An explicit --lm-prefill-segment is never touched
+                // (16,384, the default, means 'not given'); V4.1 keeps its own measured configuration.
+                if (gguf_arch == "laguna" && params_base.lm_prefill_segment == 16384 && params_base.n_batch > 16384 && params_base.lm_prefill_ubatch >= 1) {
+                    const int32_t ub  = params_base.lm_prefill_ubatch;
+                    const int32_t seg = std::min<int32_t>(((params_base.n_batch + ub - 1) / ub) * ub, std::max<int32_t>(16384, (32768 / ub) * ub));
+                    if (seg > 16384) {
+                        SRV_INF("lm-prefill: Laguna: activation-slab segment %d -> %d tokens (one sweep of the expert banks per batch up to that length; --lm-prefill-segment sets it)\n", params_base.lm_prefill_segment, seg);
+                        params_base.lm_prefill_segment = seg;
+                    }
+                }
+                // Laguna (plan 12.34, the value review of round 168): the sliding-window layers need context checkpoints for a follow-up request to reuse its prefix, but with the default 32 every prompt of more than
+                // ~2.1k tokens also processes the 2,052-token checkpoint tail as a SECOND pass (4,566 tokens: 46.6 s against 22.3 s), and a pass costs the same 22 s whether it re-prefills the whole prompt (up to
+                // ~26k tokens) or only a new tail: without checkpoints a follow-up re-prefills in ~22 s, the same as with them. An explicit --ctx-checkpoints is never touched (32, the default, means 'not given').
+                if (gguf_arch == "laguna" && !params_base.lm_prefill_canonical && params_base.n_ctx_checkpoints == 32 && getenv("LLAMA_LM_LAGUNA_KEEP_CKPT") == nullptr) {
+                    SRV_INF("%s", "lm-prefill: Laguna: context checkpoints 32 -> 0 (a second sweep of the banks per prompt over ~2.1k tokens otherwise; --ctx-checkpoints N sets it, LLAMA_LM_LAGUNA_KEEP_CKPT=1 keeps 32)\n");
+                    params_base.n_ctx_checkpoints = 0;
+                }
+            }
             if (params_base.lm_prefill_canonical) {
                 if (params_base.n_ctx_checkpoints <= 0) {
                     SRV_ERR("%s", "--lm-prefill-canonical needs context checkpoints (--ctx-checkpoints > 0)\n");
@@ -2105,6 +2204,40 @@ private:
         if (params_base.lm_prefill) {
             if (params_base.lm_prefill_peer_gpu >= 0 && !params_base.lm_prefill_min_set) {
                 params_base.lm_prefill_min = 256;   // the layer interleave makes even the 512-token tail of a prompt cheaper in a pass than on the ordinary path (H102)
+            }
+            {
+                // T-DV-09: DeepSeek V4.1 keeps its 123 GiB of banks out of memory, so the ordinary path faults them through the mapping for any batch of 32+ tokens; measured on this
+                // machine (2026-11-22): 13 tokens stock 15.9 s / pass 63.4 s, 66 tokens 80.9 / 62.1 s, 292 tokens 163.6 / 58.9 s: break-even ~50 tokens. 64 keeps decode steps and small
+                // verify batches on the ordinary path (with a minimum of 1 every decode token swept all banks: 61 s per token).
+                char arch[64] = { 0 };
+                const bool is_dsv41 = llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 && std::string(arch) == "deepseek41";
+                // Laguna (plan 12.34): 59.9 GiB of banks that the page cache cannot hold next to the model: every batch of a prompt is one disk sweep (22 s here), the ordinary path computes the experts on
+                // the CPU (126 s for 397 tokens at -ub 512, 121 s for 2,158 tokens at -ub 4096)
+                const bool is_laguna = std::string(arch) == "laguna";
+                const bool disk_swept = is_dsv41 || is_laguna;
+                const char * arch_label = is_dsv41 ? "DeepSeek V4.1" : "Laguna";
+                // Laguna keeps 64 like V4.1. A pass costs ~22 s whatever its size. The ORDINARY path of a follow-up batch on a WARM server took 13.9 s for 64 new tokens, 19.7 s for 136, 26.3 s for 231 and
+                // 58.6 s for 505 (round 165): a minimum of 256 would gain at most ~8 s per short follow-up; but a COLD fresh prompt of 178 tokens took 62.2 s and 110.6 s on the ordinary path (rounds 163, 167)
+                // against 22 s on the pass, a loss of 40-90 s. The regret is lopsided, so the default stays at 64 (--lm-prefill-min N sets it; plan 12.34, decision D-HX-73).
+                if (!params_base.lm_prefill_min_set && disk_swept) {
+                    params_base.lm_prefill_min = 64;
+                }
+                // a pass sweeps every expert bank once per decode call (132 GB for the UD-IQ1_M file), and the server hands a prompt over in calls of at most n_batch tokens: a 51k-token
+                // prompt at -b 32768 took two sweeps (62.6 + 51.1 s, the second 20 s waiting for the disk) where one would do (measured 2026-11-22)
+                if (disk_swept && params_base.n_ctx_checkpoints > 0) {
+                    // D-DV-24: the prompt's tail batch behind a checkpoint runs on the ordinary path (or a second pass), i.e. a second sweep of the banks per request (measured 86.7 s against
+                    // 57.2 s at 4k with the tail on the CPU); append-only conversations keep their prefix without checkpoints, a rollback re-prefills
+                    SRV_WRN("--lm-prefill: %s with context checkpoints (%d) costs a second sweep of the expert banks per prompt; --ctx-checkpoints 0 is recommended\n", arch_label, params_base.n_ctx_checkpoints);
+                }
+                if (is_dsv41 && params_base.n_parallel > 1) {
+                    // plan 12.22: the V4.1 cache builds one KV stream per sequence and the pass needs one contiguous block (lm_block refuses n_stream != 1): at -np 2 every batch was declined
+                    // and a 10k prompt took 22.7 minutes on the ordinary path (27 times slower). A second client waits for the pass anyway (it blocks the loop), so -np 1 loses nothing.
+                    SRV_WRN("--lm-prefill: DeepSeek V4.1 with -np %d: the layer-major pass declines its batches (one KV stream per sequence) and a prompt runs on the ordinary path, 27 times slower in the measured case: use -np 1\n", params_base.n_parallel);
+                }
+                if (disk_swept && llama_n_batch(ctx_tgt) < llama_n_ctx(ctx_tgt)) {
+                    SRV_WRN("--lm-prefill: %s reads all expert banks once per batch of a prompt; with -b %u a prompt longer than %u tokens takes several sweeps of the disk: use -b %u (the context size) or more (a batch above 131,072 tokens pins more than ~10 GB of host slab; -np 1 without -b picks min(context, 131,072) itself)\n",
+                            arch_label, llama_n_batch(ctx_tgt), llama_n_batch(ctx_tgt), llama_n_ctx(ctx_tgt));
+                }
             }
             // before the expert cache is sized: the slot window is allocated once here and freed at once, the cache then takes the rest
             llama_lm_prefill_params lp = llama_lm_prefill_default_params();
@@ -4701,10 +4834,17 @@ private:
 
                 lm_idle_prepare();      // G42
 
+                if (params_base.hybrid_moe) {
+                    llama_hybrid_set_busy(false);      // idle trim: the quiet time starts here
+                }
+
                 return; // skip further processing
 
             } else {
                 lm_req_active = true;   // G42
+                if (params_base.hybrid_moe) {
+                    llama_hybrid_set_busy(true);
+                }
                 SRV_DBG("%s", "posting NEXT_RESPONSE\n");
 
                 server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
@@ -4974,17 +5114,25 @@ private:
         const bool lm_iso = params_base.lm_prefill && params_base.n_parallel > 1 && params_base.kv_unified && !spec;
         const bool lm_canon = params_base.lm_prefill && params_base.lm_prefill_canonical;   // G41
         server_slot * lm_big = nullptr;
+        std::vector<const server_slot *> lm_bigs;   // EVERY slot whose prompt is big enough for the pass (the decode turn must keep all of them out, not only lm_big)
         bool lm_prompt_turn = false;
         if (lm_iso) {
             bool any_generating = false;
             iterate(slots, [&](server_slot & slot) {
                 if (slot.state == SLOT_STATE_GENERATING) {
                     any_generating = true;
-                } else if (lm_big == nullptr && slot.is_processing() && (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) && slot.task &&
+                } else if (slot.is_processing() && (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) && slot.task &&
                            // G41b: canonical chunks: a prompt batch never shares its batch with another sequence's tokens, whatever its size (the size decides which path computes it, and a hit must take the path a fresh run takes);
                            // a slot that is about to start still counts the cached prefix that the checkpoint resume throws away
-                           (lm_canon || slot.task->n_tokens() - slot.prompt.n_tokens() >= params_base.lm_prefill_min)) {
-                    lm_big = &slot;
+                           (lm_canon ||
+                            // a slot that has just been launched (SLOT_STATE_STARTED) still counts the PREVIOUS conversation's cache in prompt.n_tokens() (the prefix it will reuse is only worked out when its prompt starts):
+                            // with a returning or identical prompt (LCP similarity 1.0) task - cache came out negative and no prompt was isolated, so two prompts of 2.2-2.5k tokens went into ONE batch that the pass
+                            // declined (355 s on the ordinary path instead of ~46 s, Laguna at -np 2 -kvu, plan 12.34 round 173). A started slot is therefore counted by its whole task: at worst a small tail is isolated.
+                            (slot.state == SLOT_STATE_STARTED ? (int64_t) slot.task->n_tokens() : (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens()) >= params_base.lm_prefill_min)) {
+                    lm_bigs.push_back(&slot);
+                    if (lm_big == nullptr) {
+                        lm_big = &slot;
+                    }
                 }
             });
             if (lm_big != nullptr) {
@@ -5148,7 +5296,8 @@ private:
                 }
 
                 // G32: a prompt turn carries the big prompt alone, a decode turn everything except it
-                if (lm_iso && lm_big != nullptr && (lm_prompt_turn ? &slot != lm_big : &slot == lm_big)) {
+                // (a decode turn keeps out EVERY big prompt: with four slots the second and third big prompts used to ride along and were batched together, one declined 4.5k-token batch per round: plan 12.34, round 181)
+                if (lm_iso && lm_big != nullptr && (lm_prompt_turn ? &slot != lm_big : std::find(lm_bigs.begin(), lm_bigs.end(), &slot) != lm_bigs.end())) {
                     return;
                 }
 

@@ -141,6 +141,10 @@ const llama_ls_adapter * llama_ls_select_adapter(llm_arch arch, std::string & re
             return llama_ls_qwen35moe_adapter();
         case LLM_ARCH_FLINT:
             return llama_ls_flint_adapter();
+        case LLM_ARCH_LAGUNA:
+            return llama_ls_laguna_adapter();
+        case LLM_ARCH_DEEPSEEK41:
+            return llama_ls_deepseek41_adapter();
         default:
             reason = "no layer-residency adapter for this architecture";
             return nullptr;
@@ -172,6 +176,18 @@ std::string llama_ls_probe_capability(const char * model_path, llama_ls_capabili
         // the Flint adapter serves the server's --lm-prefill (src/llama-lm-prefill.cpp); the layer-streaming runner has no Flint graph, so it must not report the architecture as supported
         cap.supported = false;
         cap.reason = "the Flint adapter serves the server's --lm-prefill only (the layer-streaming runner has no Flint graph)";
+        return "off";
+    }
+    if (adapter != nullptr && llm_arch_from_string(arch_name) == LLM_ARCH_LAGUNA) {
+        // the Laguna adapter serves the server's --lm-prefill (src/llama-lm-prefill.cpp); the layer-streaming runner has no Laguna graph, so it must not report the architecture as supported
+        cap.supported = false;
+        cap.reason = "the Laguna adapter serves the server's --lm-prefill only (the layer-streaming runner has no Laguna graph)";
+        return "off";
+    }
+    if (adapter != nullptr && llm_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41) {
+        // registered for the server's --lm-prefill (T-DV-06 adds the pass); the layer-streaming runner has no deepseek41 graph, so it must not report the architecture as supported
+        cap.supported = false;
+        cap.reason = "the deepseek41 adapter is registered for the server's --lm-prefill, which does not take this architecture yet (T-DV-06); the layer-streaming runner has no deepseek41 graph";
         return "off";
     }
     if (adapter == nullptr) {
@@ -2163,10 +2179,43 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
         return true;
     };
 
+    // T-DV-07: the bank straight from the model files into the pinned staging buffer (the reader lays the members out itself; staging_off still counts the bytes)
+    std::vector<const char *> rd_src;
+    if (bank_reader && !bank_release && !copy_src_registered && pool_base == nullptr && staging == nullptr) {
+        // never fall back to the mapping silently: that path is the 0.5 GB/s fault path the reader exists to avoid
+        error_msg = "bank reader set but logical layer " + std::to_string(il) + "'s slot has no pinned staging buffer";
+        *staged_out = 0;
+        return false;
+    }
+    const bool pre_read = bank_reader && (staging != nullptr || bank_release) && !copy_src_registered && pool_base == nullptr;
+    // T-DV-07b: a ring buffer taken below goes back on EVERY way out of this function (a failed copy included): a leaked buffer would leave the reader's next take() waiting forever
+    struct ring_release_t {
+        std::function<void()> f;
+        ~ring_release_t() { if (f) { f(); } }
+    } ring_release;
+    if (pre_read) {
+        const size_t cap = slot.buf_staging ? ggml_backend_buffer_get_size(slot.buf_staging.get()) : 0;
+        std::string rerr;
+        const bool took = bank_reader(il, pkg, staging, cap, rd_src, rerr);
+        if (took && bank_release) {
+            ring_release.f = [this, il]() {
+                ls_stage_drain();     // the ring may refill that buffer only once these copies have completed
+                bank_release(il);
+            };
+        }
+        if (!took || rd_src.size() != pkg.members.size()) {
+            error_msg = "bank reader failed for logical layer " + std::to_string(il) + ": " + (rerr.empty() ? std::string("member count mismatch") : rerr);
+            *staged_out = 0;
+            return false;
+        }
+    }
+    size_t member_i = 0;
+
     // T-GPLR-53: the recon sample carries the generation of the copy it brackets,
     // not the slot's pre-increment one, so recon_attr joins copy_submit / copy_complete.
     recon_begin_bank(il, gen);
     for (const auto & m : pkg.members) {
+        const size_t mi = member_i++;
         const ggml_tensor * src_t = m.src;
         if (src_t == nullptr) {
             continue;
@@ -2189,6 +2238,13 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
                 memcpy(pool_base + staging_off, src_t->data, bytes); // lru fill
             }
             copy_src = pool_base + staging_off;
+        } else if (pre_read) {
+            copy_src = rd_src[mi];
+            if (copy_src == nullptr) {
+                error_msg = "bank reader returned no bytes for a member of logical layer " + std::to_string(il);
+                *staged_out = staging_off;
+                return false;
+            }
         } else if (staging != nullptr) {
             memcpy(staging + staging_off, src_t->data, bytes);
             copy_src = staging + staging_off;
@@ -3415,7 +3471,7 @@ bool llama_layer_streaming::init(const llama_model & model, int n_slots_, int de
     // trunk-layer package descriptor before any device allocation or copy.
     {
         std::string reason;
-        adapter = llama_ls_select_adapter(model.arch, reason);
+        adapter = adapter_override != nullptr ? adapter_override : llama_ls_select_adapter(model.arch, reason);
         model_ref = &model;
         if (adapter == nullptr || adapter->package == nullptr) {
             error_msg = "layer-streaming: " + (reason.empty() ? "no adapter selected" : reason);
@@ -3592,7 +3648,8 @@ bool llama_layer_streaming::init(const llama_model & model, int n_slots_, int de
         }
 
         if (use_pinned_staging) {
-            slot.buf_staging.reset(ggml_backend_buft_alloc_buffer(buft_staging, slot_bytes));
+            // T-DV-07: the bank reader aligns every member to 4 KiB and reads whole sectors: 1 MiB of slack covers the widening of any package's members
+            slot.buf_staging.reset(ggml_backend_buft_alloc_buffer(buft_staging, slot_bytes + (bank_reader ? ((size_t) 1 << 20) : 0)));
             if (!slot.buf_staging || ggml_backend_buffer_get_type(slot.buf_staging.get()) != buft_staging) {
                 error_msg = "failed to allocate pinned staging buffer for slot " + std::to_string(s);
                 return false;
@@ -8588,6 +8645,16 @@ bool llama_layer_streaming::lm_alloc_slots() {
                 ggml_backend_tensor_alloc(slot.buf.get(), sp->second, buf_base);
             }
         }
+        // T-DV-07: the pinned staging buffer the bank reader fills (kept between passes: page-locking ~4 GiB per slot costs seconds; lm_release_slots leaves it)
+        if (use_pinned_staging && bank_reader && !slot.buf_staging) {
+            ggml_backend_buffer_type_t buft_staging = ggml_backend_cuda_host_buffer_type();
+            slot.buf_staging.reset(ggml_backend_buft_alloc_buffer(buft_staging, slot_bytes_max + ((size_t) 1 << 20)));
+            if (!slot.buf_staging || ggml_backend_buffer_get_type(slot.buf_staging.get()) != buft_staging) {
+                error_msg = "lm_alloc_slots: failed to allocate the pinned staging buffer of slot " + std::to_string(s) + " (" + std::to_string(slot_bytes_max + ((size_t) 1 << 20)) + " bytes)";
+                slot.buf_staging.reset();
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -8597,7 +8664,9 @@ void llama_layer_streaming::lm_release_slots() {
     ls_stage_drain();
     for (auto & slot : slots) {
         slot.buf.reset();
-        slot.buf_staging.reset();
+        if (!bank_reader) {
+            slot.buf_staging.reset();     // T-DV-07: the bank reader's pinned staging stays for the next pass
+        }
         ls_unregister_slot_source(slot);
         if (slot.ctx_meta != nullptr) {
             for (ggml_tensor * t = ggml_get_first_tensor(slot.ctx_meta); t != nullptr; t = ggml_get_next_tensor(slot.ctx_meta, t)) {

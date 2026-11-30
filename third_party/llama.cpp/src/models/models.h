@@ -1551,6 +1551,23 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
                 ggml_tensor * cand_pin,
                 int il);
 
+        // one decoder layer (Engram, attention half, MoE half, HC posts), the body of the constructor's loop (T-DV-03)
+        ggml_tensor * build_layer41(
+                const llama_model_deepseek41 & model,
+                llm_graph_input_dsv4 * inp_dsv4,
+                ggml_tensor * inpL,
+                ggml_tensor *& pre_prev,
+                ggml_tensor * engram_rows,
+                ggml_tensor * engram_keep,
+                ggml_tensor * inp_pos,
+                ggml_tensor * cand_pin,
+                int il);
+
+#ifdef LLAMA_LAYER_STREAMING
+        // one piece of the layer-major prefill pass (T-DV-06; params.lm != nullptr)
+        void build_lm_graph(const llama_model_deepseek41 & model);
+#endif
+
         std::vector<ggml_tensor *> topk_of; // top-k of each index source layer
         std::vector<ggml_tensor *> comp_row_of; // [n_layer] new compressed rows of each kv source (for mirrors)
         ggml_tensor * cand_sel    = nullptr; // candidate blocks of the candidate source layer
@@ -2240,6 +2257,21 @@ struct llama_model_laguna : public llama_model_base {
 
     struct graph : public llm_graph_context {
         graph(const llama_model & model, const llm_graph_params & params);
+    private:
+        const llama_model & model;
+
+        // layer-view indirection: normal mode returns model.layers[il]; in a layer-major prefill piece (params.lm) the slot-bound bundle of the layer
+        const llama_layer & layer(int il) const;
+
+#ifdef LLAMA_LAYER_STREAMING
+        // ONE piece of a layer-major prefill pass, per launch (params.lm; llama-lm-prefill.cpp); plan 12.34
+        void build_lm_graph();
+#endif
+
+        // the two halves of a decoder layer, shared by the ordinary graph and the pass's pieces: the gated attention block on the normed input (inp_attn_iswa for a model with
+        // sliding-window layers, inp_attn_kv otherwise) and the FFN (dense, or routed experts + the shared expert) on the normed attention output. Residual adds stay with the caller.
+        ggml_tensor * build_layer_attn(llm_graph_input_attn_kv * inp_attn_kv, llm_graph_input_attn_kv_iswa * inp_attn_iswa, ggml_tensor * cur, ggml_tensor * inp_pos, int il);
+        ggml_tensor * build_layer_ffn(ggml_tensor * cur, int il);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

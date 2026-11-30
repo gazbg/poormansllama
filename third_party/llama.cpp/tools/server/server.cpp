@@ -128,10 +128,19 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         }
 
         if (params.n_parallel < 0) {
-            SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
+            // --lm-prefill on DeepSeek V4.1 works with ONE slot only (several sequences get their own KV streams and the layer-major pass declines every batch, 27 times slower in the
+            // measured case): auto resolves to 1 there. An explicit -np > 1 is refused at start-up by the library; LLAMA_LM_ALLOW_MULTI_SEQ=1 keeps the old behaviour for research.
+            const char * allow = getenv("LLAMA_LM_ALLOW_MULTI_SEQ");
+            if (params.lm_prefill && (allow == nullptr || atoi(allow) == 0) && !params.model.path.empty() && server_gguf_arch(params.model.path) == "deepseek41") {
+                SRV_WRN("%s", "--lm-prefill: DeepSeek V4.1: n_parallel is set to auto, using n_parallel = 1 (the layer-major pass declines every batch with several slots)\n");
 
-            params.n_parallel = 4;
-            params.kv_unified = true;
+                params.n_parallel = 1;
+            } else {
+                SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
+
+                params.n_parallel = 4;
+                params.kv_unified = true;
+            }
         }
     }
 

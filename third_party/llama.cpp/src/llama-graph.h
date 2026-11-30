@@ -610,6 +610,10 @@ public:
 
     ggml_tensor * self_k_rot = nullptr;
 
+    // layer-major pass (T-DV-06): the mask captured when the chunk was applied; set_input copies it instead of reading the cells
+    const void * lm_mask       = nullptr;
+    size_t       lm_mask_bytes = 0;
+
     const llama_cparams cparams;
 
     const llama_kv_cache_dsv4_raw_context * mctx;
@@ -630,6 +634,10 @@ public:
         ggml_tensor * state_write_pos  = nullptr; // I32 [n_state_write]
 
         ggml_tensor * kq_mask    = nullptr; // F32 [n_kv, n_batch/n_stream, 1, n_stream]
+
+        // layer-major pass (T-DV-07c, LLAMA_LM_DEVICE_MASK): kq_mask is then computed on the device from this input (the visible compressed rows of every token, F32
+        // [1, n_batch/n_stream, 1, n_stream]) instead of being filled and uploaded per piece (n_kv x n_batch values, ~200 MB per piece at depth 25k)
+        ggml_tensor * nvis       = nullptr;
 
         ggml_tensor * k_rot      = nullptr;
     };
@@ -658,6 +666,9 @@ public:
     comp_input inp_csa;
     comp_input inp_hca;
     comp_input inp_lid;
+
+    // layer-major pass (T-DV-07c): fill the compressed-row masks row by row as two blocks (zeros, then -inf) instead of element by element; the same values
+    bool fast_mask = false;
 
     const llama_cparams cparams;
 
@@ -829,7 +840,24 @@ struct llm_graph_lm {
     void *               inp_v_rot       = nullptr;
     void *               inp_k_rot_swa   = nullptr;
     void *               inp_v_rot_swa   = nullptr;
+    // DeepSeek V4.1 (T-DV-06): the raw window mask and the Engram token history of the chunk, both captured on the host right after the chunk was applied (they read cell metadata, which is in
+    // its END state when the pass runs a layer), and the values one layer hands to a later one, kept per chunk in a device buffer: the previous layer's FFN pre-mix (F32 [hc, n_tokens]), the
+    // indexer top-k of the latest top-k source (I32 [n_topk, n_tokens]) and the candidate blocks of the candidate source (I32 [n_cand, n_tokens]); the HC state itself is the slab row.
+    const void *                     dsv4_raw_mask       = nullptr;
+    size_t                           dsv4_raw_mask_bytes = 0;
+    const std::vector<llama_token> * dsv4_prev           = nullptr;
+    ggml_backend_buffer_t            dsv4_carry_buf      = nullptr;
+    void *                           dsv4_pre_in         = nullptr;   // nullptr for layer 0
+    void *                           dsv4_pre_out        = nullptr;
+    void *                           dsv4_topk           = nullptr;
+    int32_t                          dsv4_topk_max       = 0;
+    void *                           dsv4_cand           = nullptr;
+    int32_t                          dsv4_cand_max       = 0;
+    bool                             dsv4_engram_nopf    = false;     // T-DV-08f: the pass prefetches the Engram rows itself (a background thread); the piece's input does not
 };
+
+// T-DV-06: the raw window mask the stock graph of this ubatch would see, filled from the cell metadata as it stands now (host bytes, the layout of the graph's input tensor)
+bool llm_graph_dsv4_capture_raw_mask(const llama_memory_context_i * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams, std::vector<uint8_t> & out);
 
 struct llm_graph_params {
     llm_arch arch = LLM_ARCH_UNKNOWN;

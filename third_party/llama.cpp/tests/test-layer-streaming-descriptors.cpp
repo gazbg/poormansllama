@@ -307,6 +307,37 @@ int main() {
         } else {
             fprintf(stderr, "ok   probe: flint adapter selected (policy %s)\n", a->policy);
         }
+        a = llama_ls_select_adapter(LLM_ARCH_LAGUNA, reason);
+        if (a == nullptr || std::string(a->name) != "laguna" || std::string(a->policy) != "moe-expert-bank") {
+            fprintf(stderr, "FAIL probe: laguna adapter not selected (reason=%s)\n", reason.c_str());
+            failures++;
+        } else {
+            // plan 12.34: a complete routed-expert bank is a 3-member package, the router / shared expert / attention gate stay resident; an incomplete bank is refused by name, never partially staged
+            llama_layer l;
+            l.ffn_gate_inp = fake("router");
+            l.ffn_exp_probs_b = fake("bias");
+            l.wqkv_gate = fake("attn_gate");
+            l.ffn_up_shexp = fake("shexp_up");
+            l.ffn_gate_exps = fake("g");
+            l.ffn_up_exps = fake("u");
+            l.ffn_down_exps = fake("d");
+            llama_ls_package pk;
+            std::string perr;
+            const bool ok = a->package(nullptr, 5, l, pk, perr);
+            if (!ok || pk.members.size() != 3 || std::string(pk.cls) != "moe-expert-bank") {
+                fprintf(stderr, "FAIL probe: laguna complete bank gave ok=%d members=%zu cls=%s (%s)\n", ok ? 1 : 0, pk.members.size(), pk.cls, perr.c_str());
+                failures++;
+            }
+            l.ffn_down_exps = nullptr;
+            llama_ls_package pk2;
+            std::string perr2;
+            if (a->package(nullptr, 5, l, pk2, perr2) || perr2.find("laguna") == std::string::npos || !pk2.members.empty()) {
+                fprintf(stderr, "FAIL probe: laguna incomplete bank must be refused by name with no members (err=%s)\n", perr2.c_str());
+                failures++;
+            } else {
+                fprintf(stderr, "ok   probe: laguna adapter selected, complete bank = 3 members, incomplete bank refused (%s)\n", perr2.c_str());
+            }
+        }
         a = llama_ls_select_adapter(LLM_ARCH_LLAMA, reason);
         if (a != nullptr || reason.empty()) {
             fprintf(stderr, "FAIL probe: llama must report unsupported with a reason\n");

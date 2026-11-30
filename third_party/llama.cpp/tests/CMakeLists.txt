@@ -439,6 +439,22 @@ if (LLAMA_LAYER_STREAMING)
     llama_build_and_test(test-layer-streaming-descriptors.cpp)
     target_compile_definitions(test-layer-streaming-descriptors PRIVATE LLAMA_LAYER_STREAMING)
 
+    # T-DV-02: host-only DeepSeek V4.1 package fixtures; part B (a real file, metadata only) runs when DSV41_GGUF is set
+    llama_build_and_test(test-layer-streaming-deepseek41-package.cpp)
+    target_compile_definitions(test-layer-streaming-deepseek41-package PRIVATE LLAMA_LAYER_STREAMING)
+
+    # T-DV-04: the expert reader; the class is not exported from libllama, so the test compiles it in
+    llama_build_and_test(test-expert-source.cpp)
+    target_sources(test-expert-source PRIVATE ../src/llama-expert-source.cpp)
+
+    # T-DV-11: the RAM tier of expert slices (same reason: compiled into the test)
+    llama_build_and_test(test-expert-pool.cpp)
+    target_sources(test-expert-pool PRIVATE ../src/llama-expert-pool.cpp ../src/llama-expert-source.cpp)
+
+    # the memory lock of the most used experts (same reason: compiled into the test); on Windows it also checks the real calls on a mapped temporary file
+    llama_build_and_test(test-expert-lock.cpp)
+    target_sources(test-expert-lock PRIVATE ../src/llama-expert-lock.cpp)
+
     # T-GPLR-56 A1: host-only proof of the pre-sink telemetry markers (process
     # start, load begin/end) that make Q computable. No CUDA, no model load.
     llama_build_and_test(test-layer-streaming-tel-mark.cpp)
@@ -509,6 +525,19 @@ if (LLAMA_LAYER_STREAMING)
     # NOT prove the identity gate -- that is AC2, a separate GPU task.
     llama_build_and_test(test-layer-streaming-expert-split.cpp)
     target_compile_definitions(test-layer-streaming-expert-split PRIVATE LLAMA_LAYER_STREAMING)
+
+    # Review round 8: host-only proof of the Engram prefetch gate (src/llama-lm-epf.h): its meaning, no int overflow, and liveness (no deadlock) of the compute/thread model
+    # over a grid of gates, windows, chunk counts and Engram layer sets. No CUDA, no model load.
+    llama_build_and_test(test-layer-streaming-epf-gate.cpp)
+    target_compile_definitions(test-layer-streaming-epf-gate PRIVATE LLAMA_LAYER_STREAMING)
+
+    # Plan 12.23 (the final audit: no test covered the working-set trim watcher): host-only proof of the watcher's decisions (src/llama-hybrid-trim.h): the three triggers, their order,
+    # the back-off against a bystander, a simulated session and the environment parse, with negative controls. No OS call, no model.
+    llama_build_and_test(test-layer-streaming-trim-gate.cpp)
+    target_compile_definitions(test-layer-streaming-trim-gate PRIVATE LLAMA_LAYER_STREAMING)
+
+    # Plan 12.32: host-only proof of the --lm-prefill default batch for DeepSeek V4.1 (include/llama-lm-batch.h): the rule, the cases it must not touch, bounds, negative controls.
+    llama_build_and_test(test-layer-streaming-lm-batch.cpp)
 
     # G14: host-only BITWISE equivalence of the lean host expert leg of the
     # hybrid MoE decode (src/llama-moe-lean.h) against the ggml graph it

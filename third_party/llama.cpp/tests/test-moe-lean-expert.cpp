@@ -85,7 +85,7 @@ struct ref_graph {
     ggml_gallocr_t ga  = nullptr;
     ggml_tensor *  x = nullptr, * ids = nullptr, * w = nullptr, * out = nullptr;
 
-    bool build(ggml_tensor * h_up, ggml_tensor * h_gate, ggml_tensor * h_down, int n_embd, int m) {
+    bool build(ggml_tensor * h_up, ggml_tensor * h_gate, ggml_tensor * h_down, int n_embd, int m, float swiglu_limit = 0.0f) {
         ggml_init_params ip = { ggml_tensor_overhead()*64 + ggml_graph_overhead_custom(64, false), nullptr, true };
         ctx = ggml_init(ip);
         x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
@@ -98,7 +98,7 @@ struct ref_graph {
         ggml_tensor * cur  = ggml_reshape_3d(ctx, x, n_embd, 1, 1);
         ggml_tensor * up   = ggml_mul_mat_id(ctx, h_up,   cur, ids);
         ggml_tensor * gate = ggml_mul_mat_id(ctx, h_gate, cur, ids);
-        ggml_tensor * act  = ggml_swiglu_split(ctx, gate, up);
+        ggml_tensor * act  = swiglu_limit > 0.0f ? ggml_swiglu_clamp(ctx, gate, up, swiglu_limit) : ggml_swiglu_split(ctx, gate, up);
         ggml_tensor * ex   = ggml_mul_mat_id(ctx, h_down, act, ids);
         ex = ggml_mul(ctx, ex, w);
 
@@ -160,13 +160,14 @@ static bool make_layer(layer_weights & lw, ggml_backend_t cpu, ggml_type t_ud, g
         const int64_t k    = t->ne[0];
         const int64_t rows = t->ne[1];
         std::vector<float> src((size_t) k*rows);
+        std::vector<float> flat_imatrix(ggml_quantize_requires_imatrix(t->type) ? (size_t) k : 0, 1.0f);
         const int n_gen = replicate ? 1 : n_expert;
         for (int e = 0; e < n_gen; ++e) {
             const float scale = 1.0f/std::sqrt((float) k);
             for (auto & v : src) {
                 v = nd(rng)*scale;
             }
-            ggml_quantize_chunk(t->type, src.data(), (char *) t->data + (size_t) e*t->nb[2], 0, rows, k, nullptr);
+            ggml_quantize_chunk(t->type, src.data(), (char *) t->data + (size_t) e*t->nb[2], 0, rows, k, flat_imatrix.empty() ? nullptr : flat_imatrix.data());
         }
         for (int e = n_gen; e < n_expert; ++e) {
             memcpy((char *) t->data + (size_t) e*t->nb[2], t->data, t->nb[2]);
@@ -175,8 +176,9 @@ static bool make_layer(layer_weights & lw, ggml_backend_t cpu, ggml_type t_ud, g
     return true;
 }
 
-static moe_lean::layer_banks banks_of(const layer_weights & lw) {
+static moe_lean::layer_banks banks_of(const layer_weights & lw, float swiglu_limit = 0.0f) {
     moe_lean::layer_banks lb;
+    lb.swiglu_limit = swiglu_limit;
     lb.up   = moe_lean::bank_of(lw.up);
     lb.gate = moe_lean::bank_of(lw.gate);
     lb.down = moe_lean::bank_of(lw.down);
@@ -188,11 +190,7 @@ struct type_pair {
     const char * name;
 };
 
-static void check_pair(ggml_backend_t cpu, const type_pair & tp, int n_embd, int n_ff, int n_expert) {
-    if (ggml_quantize_requires_imatrix(tp.ud) || ggml_quantize_requires_imatrix(tp.down)) {
-        std::printf("skip %s (needs an importance matrix)\n", tp.name);
-        return;
-    }
+static void check_pair(ggml_backend_t cpu, const type_pair & tp, int n_embd, int n_ff, int n_expert, float swiglu_limit = 0.0f) {
     std::printf("%s: quantizing the banks ...\n", tp.name);
     layer_weights lw;
     if (!make_layer(lw, cpu, tp.ud, tp.down, n_embd, n_ff, n_expert, false, 12345u)) {
@@ -200,7 +198,7 @@ static void check_pair(ggml_backend_t cpu, const type_pair & tp, int n_embd, int
         return;
     }
     std::printf("%s: banks ready, comparing ...\n", tp.name);
-    const moe_lean::layer_banks lb = banks_of(lw);
+    const moe_lean::layer_banks lb = banks_of(lw, swiglu_limit);
     if (!moe_lean::supported(lb)) {
         std::printf("note %s: the lean leg does not take this type pair (the engine keeps the graph for it)\n", tp.name);
         return;
@@ -208,9 +206,11 @@ static void check_pair(ggml_backend_t cpu, const type_pair & tp, int n_embd, int
 
     ggml_backend_cpu_set_n_threads(cpu, 4);
 
-    std::vector<ref_graph> graphs(9);
-    for (int m = 1; m <= 8; ++m) {
-        CHECK(graphs[(size_t) m].build(lw.up, lw.gate, lw.down, n_embd, m), "%s: graph m=%d allocation", tp.name, m);
+    // plan 12.33: up to 10 experts per request (Laguna routes 10; the engine used to stop at 8: a request with more read the activation row of the NEXT row slot for experts 8 and 9)
+    const int NM = 10;
+    std::vector<ref_graph> graphs((size_t) NM + 1);
+    for (int m = 1; m <= NM; ++m) {
+        CHECK(graphs[(size_t) m].build(lw.up, lw.gate, lw.down, n_embd, m, swiglu_limit), "%s: graph m=%d allocation", tp.name, m);
     }
 
     std::mt19937                    rng(777u);
@@ -221,11 +221,11 @@ static void check_pair(ggml_backend_t cpu, const type_pair & tp, int n_embd, int
     int       bad = 0, total = 0;
     for (int nth : thread_counts) {
         moe_lean::team team(nth, n_embd, n_ff, 0, nullptr, 2000);
-        for (int m = 1; m <= 8; ++m) {
+        for (int m = 1; m <= NM; ++m) {
             for (int rep = 0; rep < 6; ++rep) {
                 std::vector<float>   x((size_t) n_embd);
                 std::vector<int32_t> pool((size_t) n_expert);
-                float                w[8];
+                float                w[16];
                 for (auto & v : x) { v = nd(rng); }
                 for (int i = 0; i < n_expert; ++i) { pool[(size_t) i] = i; }
                 std::shuffle(pool.begin(), pool.end(), rng);
@@ -265,7 +265,7 @@ static void check_pair(ggml_backend_t cpu, const type_pair & tp, int n_embd, int
         }
     }
     CHECK(bad == 0, "%s: %d of %d requests differ from the graph", tp.name, bad, total);
-    std::printf("%-22s %4d requests x (thread counts 1,2,3,5,8) %s\n", tp.name, total, bad == 0 ? "bit-identical" : "DIFFER");
+    std::printf("%-22s %4d requests x (thread counts 1,2,3,5,8) %s%s\n", tp.name, total, bad == 0 ? "bit-identical" : "DIFFER", swiglu_limit > 0.0f ? " (clamped SwiGLU)" : "");
 }
 
 // several token rows in one job (the rows of an MTP verify step): every row must get exactly the bits a job of that row alone gives, with experts shared between rows or not
@@ -292,8 +292,8 @@ static void check_multi_row(ggml_backend_t cpu) {
             for (int rep = 0; rep < 24; ++rep) {
                 const int nr = 2 + rep % 3;
                 std::vector<std::vector<float>> x((size_t) nr), y1((size_t) nr), yb((size_t) nr);
-                int32_t ids[moe_lean::MAX_R][8];
-                float   w[moe_lean::MAX_R][8];
+                int32_t ids[moe_lean::MAX_R][16];
+                float   w[moe_lean::MAX_R][16];
                 int     m[moe_lean::MAX_R];
                 int     pairs_n = 0;
                 for (int r = 0; r < nr; ++r) {
@@ -304,7 +304,7 @@ static void check_multi_row(ggml_backend_t cpu) {
                     std::vector<int32_t> pool((size_t) n_expert);
                     for (int i = 0; i < n_expert; ++i) { pool[(size_t) i] = i; }
                     std::shuffle(pool.begin(), pool.end(), rng);
-                    m[r] = 1 + (int) (rng() % 8);
+                    m[r] = 1 + (int) (rng() % 10);   // plan 12.33: up to 10 experts per row (Laguna); the pair index r*MAX_M + e of a row must not alias the next row's slot
                     for (int i = 0; i < m[r]; ++i) {
                         ids[r][i] = pool[(size_t) i];
                         w[r][i]   = ud(rng);
@@ -711,9 +711,20 @@ int main(int argc, char ** argv) {
         { GGML_TYPE_F16,    GGML_TYPE_F16,    "f16/f16"        },
         { GGML_TYPE_BF16,   GGML_TYPE_BF16,   "bf16/bf16"      },
         { GGML_TYPE_F32,    GGML_TYPE_F32,    "f32/f32"        },
+        // DeepSeek V4.1 UD-IQ1_M (gate, up / down): layers 0-4 iq1_s/iq1_s, 5-19 iq1_s/iq2_xxs, 20-29 iq2_xxs/iq2_s, 30-37 iq2_xxs/iq2_xs, 38-39 iq2_xs/iq2_xs
+        { GGML_TYPE_IQ1_S,  GGML_TYPE_IQ1_S,  "iq1_s/iq1_s"    },
+        { GGML_TYPE_IQ1_S,  GGML_TYPE_IQ2_XXS, "iq1_s/iq2_xxs"  },
+        { GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S,  "iq2_xxs/iq2_s"  },
+        { GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, "iq2_xxs/iq2_xs" },
+        { GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, "iq2_xs/iq2_xs"  },
     };
     for (const type_pair & tp : pairs) {
         check_pair(cpu, tp, n_embd, n_ff, n_expert);
+    }
+    for (const type_pair & tp : { type_pair{ GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "q4_K/q4_K" }, type_pair{ GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, "iq1_s/iq2_xxs" },
+                                  type_pair{ GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, "iq2_xxs/iq2_xs" } }) {
+        check_pair(cpu, tp, n_embd, n_ff, n_expert, 10.0f);
+        check_pair(cpu, tp, n_embd, n_ff, n_expert, 0.5f);
     }
     check_multi_row(cpu);
 

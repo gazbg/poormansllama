@@ -1625,6 +1625,14 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
 
     common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
 
+    {
+        // LLAMA_SKIP_SEQ_RM_PROBE=1 (diagnostic): no probe decode; the answer is "full removal only", the safe one
+        static const bool skip_probe = getenv("LLAMA_SKIP_SEQ_RM_PROBE") != nullptr && atoi(getenv("LLAMA_SKIP_SEQ_RM_PROBE")) != 0;
+        if (skip_probe) {
+            return COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+        }
+    }
+
     llama_memory_clear(mem, true);
 
     // eval 2 tokens to check if the context is compatible

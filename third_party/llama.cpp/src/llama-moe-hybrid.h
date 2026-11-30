@@ -21,8 +21,10 @@ struct llama_model;
 // single-token decode, warmup, layer streaming active, dry-run model); the
 // caller then builds the stock MoE FFN. Unsupported setups abort loudly.
 // On success *pub receives the publish node that build_wait consumes.
+// DeepSeek V4.1 (T-DV-10): `logits` is the router's logits tensor when the caller already built it (F32 accumulation), `exp_probs_b` the selection bias to use (the vision variant
+// for embedding batches); both null = the hook builds the router matmul itself and uses no bias, as for the Qwen and flint callers.
 ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llama_model & model, int il,
-                                         ggml_tensor * cur, ggml_tensor ** pub);
+                                         ggml_tensor * cur, ggml_tensor ** pub, ggml_tensor * logits = nullptr, ggml_tensor * exp_probs_b = nullptr);
 
 // cur + the host engine's weighted sum of the experts that missed the cache
 ggml_tensor * llama_moe_hybrid_build_wait(const llm_graph_context & g, ggml_tensor * cur, ggml_tensor * pub);
@@ -51,6 +53,18 @@ void llama_moe_hybrid_set_keep_stats(bool keep);
 
 // G31s: ids == nullptr: report the engine's geometry; otherwise fold the routing of K prompt tokens (ids [K][n_layer][n_used], -1 = none) into the popularity statistics. False when there is no engine.
 bool llama_moe_hybrid_seed_impl(const int32_t * ids, int K, int * n_layer, int * n_used);
+// the memory lock of the most used experts (LLAMA_MOE_HYBRID_RAM_LOCK_MIB): stop locking new ones while a layer-major pass reads the disk; the next decode step resumes it
+void llama_moe_hybrid_ram_lock_pause_impl();
+int64_t llama_moe_hybrid_trim_working_set_impl();
+int64_t llama_moe_hybrid_trim_expert_ranges_impl();      // unlocks (removes from the working set) only the mapped host expert pages
+// the popularity scores of every layer (n_layer x n_expert doubles, engine layer order): get copies them out, set replaces them (both join the helper thread that reads them first); false without exactly one engine or on a size mismatch
+bool llama_moe_hybrid_scores_impl(std::vector<double> * get, const std::vector<double> * set, int * n_layer, int * n_expert);
+// T-HX-12 stash (pinned copies of the experts of the next regrow, taken from the pass's resident banks): begin before a pass, copy per layer from the pass's bank reader, poll between decodes
+bool llama_moe_hybrid_stash_begin_impl(int target_slots, int64_t cap_bytes);
+void llama_moe_hybrid_stash_copy_impl(int engine_layer, const char * const * srcs, const ggml_tensor * const * members, int n);
+void llama_moe_hybrid_stash_poll_impl(bool force_release);
+int64_t llama_moe_hybrid_avail_phys_impl();
+int64_t llama_moe_hybrid_total_phys_impl();     // the machine's installed physical memory in bytes, -1 when unknown
 bool llama_moe_hybrid_layer_map_impl(std::vector<int> & eng_of_abs_out);   // absolute layer -> engine layer (-1: dense)
 
 bool llama_moe_hybrid_make_room_impl(int64_t need_free_bytes, int64_t slack_bytes, int min_slots, bool * shrunk);

@@ -2399,12 +2399,30 @@ static ls_decode_prof_t g_ls_decode_prof;
 #ifdef LLAMA_LAYER_STREAMING
 // G31o: called at the start of every decode with the batch size; llama-hybrid-api.cpp registers it (the hybrid prefill window)
 void (*llama_hybrid_decode_hook)(llama_context * ctx, int32_t n_tokens) = nullptr;
+void (*llama_hybrid_batch_hook)(llama_context * ctx, const llama_batch & batch) = nullptr;    // T-HX-12: the batch itself (tokens, positions) before the decode hook; set by llama-hybrid-api.cpp
 extern thread_local bool llama_lm_prefill_pending;   // G32 (llama-lm-prefill.cpp): the layer-major prefill takes this batch
 #endif
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     const int64_t tp0 = ggml_time_us();
     int64_t tp1 = tp0, tp2 = tp0, tp3 = tp0, tp4 = tp0, tp5 = 0;
+    {
+        // LLAMA_DECODE_TRACE=1: one WARN line per decode call (who decodes at server start-up?)
+        static const bool dec_trace = getenv("LLAMA_DECODE_TRACE") != nullptr && atoi(getenv("LLAMA_DECODE_TRACE")) != 0;
+        if (dec_trace) {
+            std::string fl;
+            for (const auto & tk : batch_inp.tokens) {
+                char b[96];
+                snprintf(b, sizeof(b), " [id %d out %d embd %d state %d dec %d nseq %d pos %d]", (int) tk.id, (int) tk.output, (int) tk.has_embd, (int) tk.has_state, (int) tk.decision_order, (int) tk.seq_ids.size(), (int) tk.pos[0]);
+                fl += b;
+                if (fl.size() > 600) {
+                    break;
+                }
+            }
+            LLAMA_LOG_WARN("decode-trace: n_tokens %d, n_embd %d, n_embd_state %d, n_outputs_max %d, memory %s:%s\n", (int) batch_inp.tokens.size(), (int) batch_inp.n_embd,
+                           (int) batch_inp.n_embd_state, (int) cparams.n_outputs_max, memory ? "yes" : "no", fl.c_str());
+        }
+    }
 
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2480,9 +2498,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     } lm_scope(this);
     if (lm_state != nullptr) {
         lm_scope.on = lm_decode_begin(balloc->get_batch(), lm_plan);
+        if (lm_ring_take_failure()) {
+            return -3;     // T-RT-2: the pass cannot run; the ordinary path is far slower and is not taken silently
+        }
     }
     if (!lm_follower) {     // H94: the follower of a split pass is another GPU's context: the hybrid hooks and the global pass flag are the leader's
         llama_lm_prefill_pending = lm_plan.ok;
+        if (llama_hybrid_batch_hook != nullptr) {
+            llama_hybrid_batch_hook(this, balloc->get_batch());
+        }
         if (llama_hybrid_decode_hook != nullptr) {
             llama_hybrid_decode_hook(this, (int32_t) balloc->get_n_tokens());
         }

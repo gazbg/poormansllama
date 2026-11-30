@@ -21,6 +21,7 @@
 
 struct llama_layer_streaming;
 struct llama_context;
+struct llama_lm_bank_src;
 class  llama_kv_cache;
 class  llama_memory_recurrent_context;
 
@@ -118,7 +119,53 @@ struct llama_lm_state {
     size_t                 swa_inp_slot = 0;
     size_t                 swa_inp_const = 0;
     size_t                 swa_alloc_bytes = 0;     // the whole buffer (what the footprint accounting subtracts)
+    // DeepSeek V4.1 (T-DV-06): the values a layer hands to a later one, per row of the segment: the FFN pre-mix (two halves of [hc, slab_tokens] F32), the indexer top-k
+    // ([dsv4_topk_max, slab_tokens] I32) and the candidate blocks ([dsv4_cand_max, slab_tokens] I32)
+    // T-DV-07: the banks read straight from the model files into the slots' pinned staging (llama-lm-prefill.cpp)
+    std::unique_ptr<llama_lm_bank_src> bank;
+    // T-RT-2: LLAMA_LM_RING_RELEASE=1 frees the bank ring's pinned buffers whenever the pass's resources go back and allocates them again for the next pass
+    bool                   ring_release = false;
+    bool                   ring_failed  = false;    // the allocation failed: decode() returns an error instead of taking the ordinary path
+    int                    ring_alloc_n = 0;        // re-allocations tried so far
+    int                    ring_fail_at = 0;        // test hook LLAMA_LM_RING_FAIL_ALLOC: this re-allocation fails (0 = never)
+    // T-DV-08: the context's own scheduler (and its compute buffer, ~2 GB for V4.1 at -ub 2048) was dropped for the running pass; lm_release recreates it
+    bool                   ctx_sched_freed = false;
+    // T-DV-08 host slab: two halves of [row, n_tokens] in pinned host memory (kept between passes, grown when a batch is bigger); the device slab then holds one chunk in, one out
+    ggml_backend_buffer_ptr hslab;
+    size_t                 hslab_half   = 0;        // bytes of the (single) host slab
+    int64_t                hslab_rows   = 0;        // rows of the running pass's host-slab segment
+    bool                   hslab_on     = false;    // the running pass uses it (the row store: rows [0, drows) on the device, [hrow0, hslab_rows) in the host slab)
+    int64_t                drows        = 0;        // T-DV-08g: rows of the row store held on the device, behind the slab's two chunk buffers
+    int64_t                hrow0        = 0;        // first row the host slab holds (its row 0)
+    size_t                 slab_extra   = 0;        // bytes of the slab beyond its halves (the device rows)
+    int                    slab_halves  = 2;        // T-DV-08i: 1 when the row store runs in place (LLAMA_LM_INPLACE=1)
+    // T-DV-08k: a pure host row store pipelines its copies: the next piece's rows go in and the last piece's result goes out on a second CUDA stream while a piece computes
+    // (pieces in place, alternating between the two chunk buffers). The backend first, so the events go before it.
+    bool                   hs_pipe      = false;
+    ggml_backend_ptr       copy_be;                 // host -> device (rows in, carries in)
+    ggml_backend_ptr       copy_be2;                // device -> host (carries out, rows out): its own stream, so a piece's input never queues behind the previous result
+    ggml_backend_event_ptr pipe_ev[2];              // rows (and carries) of buffer k & 1 are in
+    ggml_backend_event_ptr pipe_ev_out[2];          // buffer k & 1's result is out
+    ggml_backend_event_ptr pipe_ev_cout;            // the last piece's carries are out (the device carry region may be refilled)
+    ggml_backend_event_ptr pipe_ev_cin;             // a device-row piece's carries are in (split row store: those pieces use no chunk buffer)
+    // T-DV-08e host carries: the V4.1 top-k and candidate rows of the segment in pinned host memory (top-k at 0, candidates at hcarry_cand_off); the device carries hold one chunk of them
+    ggml_backend_buffer_ptr hcarry;
+    size_t                 hcarry_bytes    = 0;
+    size_t                 hcarry_cand_off = 0;
+    bool                   hcarry_on       = false;
+    int64_t                plan_depth   = 0;        // T-DV-08: position after the batch being acquired (p0 + n); 0 = unknown
+    int64_t                est_pass     = 0;        // review 2026-11-22: the compute-buffer estimate the running V4.1 pass was admitted with (the release warns when the footprint exceeds it)
+    int64_t                var_depth    = 0;        // T-DV-08: plan_depth of the pass that measured var_meas
+    ggml_backend_buffer_ptr dsv4_carry;
+    size_t                 dsv4_carry_bytes = 0;
+    size_t                 dsv4_pre_half    = 0;
+    size_t                 dsv4_topk_off    = 0;
+    size_t                 dsv4_cand_off    = 0;
+    int32_t                dsv4_topk_max    = 0;
+    int32_t                dsv4_cand_max    = 0;
     ggml_backend_sched_ptr sched_pp;                // while a pass runs: holds the context's own scheduler (the pass's is swapped in); otherwise empty
+    ggml_backend_sched_eval_callback pass_cb = nullptr;   // the eval callback the pass scheduler was created with (the seed capture puts it back after the pieces it probed)
+    void *                 pass_cb_ud    = nullptr;
     size_t                 sched_est     = 0;       // compute buffer the last pass needed (for the next pass's room estimate)
     int64_t                free_pre      = 0;       // device free memory when the room was made for the running pass
     int64_t                slot_total    = 0;       // the running pass's slot window

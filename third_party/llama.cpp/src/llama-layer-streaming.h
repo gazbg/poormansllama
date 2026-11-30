@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -181,6 +182,13 @@ LLAMA_API const llama_ls_adapter * llama_ls_qwen35moe_adapter();
 // routed-expert bank for one MoE layer; the leading dense layers carry their dense FFN as a
 // descriptor only (they are never paged).
 LLAMA_API const llama_ls_adapter * llama_ls_flint_adapter();
+// The Laguna MoE adapter (the same file): the same package rule as Flint's (plan 12.34); serves the server's --lm-prefill only.
+LLAMA_API const llama_ls_adapter * llama_ls_laguna_adapter();
+
+// The DeepSeek V4.1 adapters (src/models/llama-layer-streaming-deepseek41.cpp, docs/plans/deepseek-v41-support-plan.md P1). `deepseek41` pages the complete
+// routed-expert bank of a layer ("moe-expert-bank", everything else of the layer stays resident); `deepseek41-full` pages the whole layer ("full-layer", the crowded mode).
+LLAMA_API const llama_ls_adapter * llama_ls_deepseek41_adapter();
+LLAMA_API const llama_ls_adapter * llama_ls_deepseek41_full_adapter();
 
 // one decoder-layer weight package bound to one device slot
 struct llama_layer_streaming_slot {
@@ -298,6 +306,13 @@ struct LLAMA_API llama_layer_streaming {
     // reproducible behind this flag; the default mmap-registered mode registers
     // every executed layer's span ONCE before the timed PP instead.
     bool copy_src_reg_churn = false;
+    // T-DV-07: a reader of a package's member bytes straight from the model files (DeepSeek V4.1: 123 GiB of banks, more than the RAM, read without the mmap fault
+    // path). Set by the layer-major pass; stage_members uses it whenever the slot has a pinned staging buffer: it fills `staging` (`cap` bytes) and returns one source
+    // pointer per member (nullptr for a member without a source), each inside `staging`. A false return fails the copy loudly (no fallback to the mapping).
+    std::function<bool(int il, const llama_ls_package & pkg, char * staging, size_t cap, std::vector<const char *> & srcs, std::string & err)> bank_reader;
+    // T-DV-07b: set when the bank reader serves the bytes out of its own read-ahead ring (staging is then not used): stage_members drains the copy stream after a bank's copies
+    // and calls it, so the ring buffer can take the next bank while this slot's layer computes
+    std::function<void(int il)> bank_release;
     // per-layer registered source spans from register_all_pkg_sources (index =
     // logical layer; nullptr = not registered). Read-only after that call.
     std::vector<const void *> all_reg_base;
@@ -609,6 +624,9 @@ struct LLAMA_API llama_layer_streaming {
     // T-GPLR-01: architecture adapter (package enumeration) + model reference
     // selected in init(); null before init.
     const llama_ls_adapter * adapter = nullptr;
+    // T-DV-08: an adapter chosen by the caller instead of the architecture's registered one (DeepSeek V4.1 crowded mode: the full-layer packages when every layer's weights are in
+    // host memory). Set before init(); nullptr = llama_ls_select_adapter(arch).
+    const llama_ls_adapter * adapter_override = nullptr;
     const llama_model *      model_ref = nullptr;
 
     // validated per-logical-layer package descriptors (index = il, il <

@@ -116,6 +116,9 @@ LLAMA_API void llama_dense_stream_stats(const struct llama_context * ctx, int64_
 
 // Stop the helper threads and the callbacks of this API; call before the context is freed.
 LLAMA_API void llama_hybrid_shutdown(void);
+// The server tells the idle trim (env LLAMA_HYBRID_IDLE_TRIM_S) whether a slot is processing: busy = true while any slot works, false when all slots are idle. With this signal the trim only runs between requests;
+// without it the trim watches the decode hook alone and can fire inside a long decode call or a pass. A cheap no-op when the idle trim is off.
+LLAMA_API void llama_hybrid_set_busy(bool busy);
 // --gpu-instances: call first on the thread that loads one instance's model and runs its decode loop. The hybrid / layer-major state of this API and the lazily committed KV buffers are
 // per such thread; `cuda_ordinal` is the device that instance lives on (the lazy KV commits of this thread only see that device's buffers).
 LLAMA_API void llama_hybrid_bind_thread(int32_t cuda_ordinal);

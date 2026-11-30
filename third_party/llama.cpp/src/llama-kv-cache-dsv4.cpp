@@ -1,5 +1,9 @@
 #include "llama-kv-cache-dsv4.h"
 
+#ifdef LLAMA_LAYER_STREAMING
+extern bool llama_kv_lazy_suppress;   // llama-kv-cache.cpp
+#endif
+
 #include "ggml-backend.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
@@ -1263,6 +1267,17 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     n_rs_seq(n_rs_seq),
     rs_idx(n_seq_max, 0) {
 
+#ifdef LLAMA_LAYER_STREAMING
+    // The V4.1 caches (raw window, CSA / HCA / indexer compressed rows) are written by the DSV4 plans, not through find_slot, so nothing ever commits the rows of a lazily reserved KV
+    // buffer (LLAMA_KV_LAZY, which --hybrid-moe turns on): the first memset or kernel write then fails ("invalid argument" / "illegal memory access" at the first flash-attention launch;
+    // the driver showed a 2 MiB allocation under a 5.9 MiB buffer). Never lazy for these caches (found 2026-11-22, the --hybrid-moe V4.1 server start-up crash).
+    struct lazy_guard_t {
+        bool prev;
+        lazy_guard_t() : prev(llama_kv_lazy_suppress) { llama_kv_lazy_suppress = true; }
+        ~lazy_guard_t() { llama_kv_lazy_suppress = prev; }
+    } lazy_guard;
+#endif
+
     const layer_filter_cb filter_raw = [&](int32_t il) {
         if (filter && !filter(il)) {
             return false;
@@ -1430,6 +1445,12 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     lid_state = std::make_unique<llama_dsv4_comp_state>(
             model, no_alloc, offload, unified_compressed, n_seq_max, DSV4_CSA_RATIO, 2*DSV4_CSA_RATIO,
             2*model.hparams.indexer_head_size, n_rs_seq, "lid", filter_lid);
+
+#ifdef LLAMA_LAYER_STREAMING
+    // a lazily reserved buffer here is the start-up crash above: stop at construction, not at the first flash-attention launch
+    GGML_ASSERT(!kv_csa->is_lazy() && !kv_hca->is_lazy() && !kv_lid->is_lazy() &&
+                !kv_raw->get_base()->is_lazy() && !kv_raw->get_swa()->is_lazy() && "DSV4 KV caches must not be lazily committed");
+#endif
 
     // DSV4 attention reads compressed-K / compressor-state rows that the current
     // graph does not necessarily overwrite; uninitialized buffer contents would

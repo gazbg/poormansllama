@@ -6708,7 +6708,7 @@ struct ggml_tensor * ggml_moe_hybrid_publish(
         void                * trace,
         int32_t               trace_stride) {
     const int64_t n_tok = selected->ne[1];
-    GGML_ASSERT(selected->type == GGML_TYPE_I32 && n_tok >= 1 && n_tok <= GGML_MOE_HYBRID_MAX_WIDTH && selected->ne[0] <= 8);
+    GGML_ASSERT(selected->type == GGML_TYPE_I32 && n_tok >= 1 && n_tok <= GGML_MOE_HYBRID_MAX_WIDTH && selected->ne[0] <= 16);   // the real limit is GGML_MOE_HYBRID_MAX_USED (ggml-cuda.h, 12: Laguna routes 10), checked by the CUDA backend and the engine
     GGML_ASSERT(weights->type == GGML_TYPE_F32 && ggml_nelements(weights) == selected->ne[0]*n_tok);
     GGML_ASSERT(cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && cur->ne[1] == n_tok && ggml_nelements(cur) == cur->ne[0]*n_tok);
     GGML_ASSERT(map->type == GGML_TYPE_I32 && ggml_is_contiguous(map));

@@ -345,7 +345,6 @@ public:
 
     // G31: forget the cached decode graph (it points at tensors that a hybrid cache resize freed); the next decode builds a new one
     void drop_graph_reuse();
-    void reset_graph_reuse();   // both result buffers (since llama_batch_ext the context keeps two) and the active marker, without a synchronize()
 
     // G31s: install (or, with nullptr, remove) an evaluation callback for the next decodes; the scheduler's current one is replaced at once
     void set_eval_cb(ggml_backend_sched_eval_callback cb, void * user_data);
@@ -371,6 +370,9 @@ public:
     void lm_note(const llama_batch & b, const llama_lm_plan & pl) const;   // LLAMA_LM_LOG=1: why a big enough batch was not taken
     bool lm_acquire(const llama_lm_plan & pl);   // false: nothing is held, the batch takes the ordinary path
     void lm_release();
+    bool lm_ring_ensure();           // T-RT-2: allocate the bank ring again when it was released (false: failed, the decode must fail)
+    void lm_ring_drop();             // T-RT-2: free the bank ring's pinned buffers (LLAMA_LM_RING_RELEASE)
+    bool lm_ring_take_failure();     // T-RT-2: true once after a failed lm_ring_ensure
     void lm_main_sched_free();   // --lm-prefill-free-sched: free the context's own compute buffers for the pass
     void lm_main_sched_back();   // ... and reserve them again
     int  lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all);   // 0 done, 1 nothing changed (ordinary path), < 0 failed
@@ -378,6 +380,7 @@ public:
     bool lm_stage_first();                                           // G42: copy the banks of the first streamed layers into the slot window
     bool lm_decode_begin(const llama_batch & b, llama_lm_plan & plan);   // G42: what decode() does about the pass: plan, acquire (true: the resources are held for this decode), or give an armed pass back
     void lm_release_if_live();                                       // G42: the destructor's release of an armed pass
+    void lm_sched_restore();                                         // T-DV-08j: recreate and reserve the context's scheduler after the pass dropped it
     bool lm_prearm(llama_seq_id seq, int64_t n_tokens);              // G42: see llama_lm_prefill_arm
     void lm_disarm();
     void lm_snap_request(const int32_t * cuts, int32_t n_cuts);
@@ -388,6 +391,10 @@ public:
     int64_t lm_n_pass() const;
     bool    lm_is_armed() const;
 #endif
+
+    // both result buffers (since llama_batch_ext the context keeps two) and the active marker, without a synchronize().
+    // Defined unconditionally in llama-context.cpp, so it is declared outside LLAMA_LAYER_STREAMING (T-DV-01).
+    void reset_graph_reuse();
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(

@@ -660,6 +660,8 @@ struct common_params {
     int32_t     hybrid_moe_prefill_min    = 1024; // smallest batch (tokens) that opens the prefill window
     int32_t     hybrid_moe_seed           = 16;   // tokens of the prompt's tail whose routing seeds the expert cache's popularity (0 = off)
     int32_t     hybrid_moe_slow_ms        = -1;   // host requests and DMA submissions slower than this (ms) are logged, 0 = never; -1 = not given (LLAMA_MOE_HYBRID_SLOW_MS, default 5)
+    int32_t     hybrid_moe_lean_stall_ms  = -1;   // host expert team requests ("lean request") slower than this (ms) are logged, 0 = never; -1 = not given (LLAMA_MOE_HYBRID_LEAN_STALL_US, default 3000 us)
+    int32_t     hybrid_moe_ram_lock_mib   = -1;   // system memory (MiB) in which the most used experts that are not in video memory stay page-locked, 0 = off; -1 = not given (LLAMA_MOE_HYBRID_RAM_LOCK_MIB, default off)
     int32_t     hybrid_moe_threads        = 0;    // host expert team size (--hybrid-moe-threads): 0 = auto, the physical cores minus one
     bool        hybrid_moe_prefill_free_all = false; // --hybrid-moe-prefill-free-all: a layer-major pass frees the expert cache to its floor before it starts
     bool        n_threads_set    = false; // -t / LLAMA_ARG_THREADS was given (with --hybrid-moe, -t defaults to 1 otherwise)
