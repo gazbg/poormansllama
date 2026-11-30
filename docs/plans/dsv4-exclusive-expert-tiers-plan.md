@@ -1441,7 +1441,7 @@ Pooled def / ctl over 3 arms per mode (9 requests each): prefill **1.000**, deco
 
 ## 13. Batched read of experts that are not in memory (owner request, 2026-11-30)
 
-- **Status:** done 2026-11-30, result NO EFFECT SHOWN (below). **Depends on:** nothing. **Commit:** (none yet).
+- **Status:** done 2026-11-30, result NO EFFECT SHOWN (below). **Depends on:** nothing. **Commit:** b13dc55a.
 - **Goal / scope:** opt-in `LLAMA_MOE_HYBRID_MISS_READ=N` (hybrid decode, lean host leg, Windows). The owner asked for it to act only when more than one expert is needed (N = 2). Reading taken by the agent: act when a request needs at least N experts and at least N of them are not in the working set; then read exactly those with one `llama_prefetch` call before the team computes. Reading "N missed experts" alone would call it on resident experts, which a CPU test showed to cost about 0.3 ms per expert.
 - **Non-goals:** default behaviour, the G15 next-layer read-ahead, the expert pool, tier 1, other platforms.
 - **Design / failure contract:** residency = every one of 4 pages of each of the 3 bank slices is in the working set (`QueryWorkingSetEx`; a cached page outside the working set counts as absent). A call only brings pages in, so results cannot change. A failed check is counted and the request runs as before; `llama_prefetch` warns on a failed call; set on a non-Windows build it aborts at start; with another lean mode or the pool it warns and stays off.
@@ -1453,7 +1453,7 @@ Pooled def / ctl over 3 arms per mode (9 requests each): prefill **1.000**, deco
 
 ## 14. Predicted read-ahead with the batched read, 1 and 2 layers ahead (owner request, 2026-11-30)
 
-- **Status:** done 2026-11-30, NO EFFECT SHOWN for 1 and 2 ahead (`currentstate.md`). **Depends on:** section 13. **Commit:** (none yet).
+- **Status:** done 2026-11-30, NO EFFECT SHOWN for 1 and 2 ahead (`currentstate.md`). **Depends on:** section 13. **Commit:** b13dc55a.
 - **Goal / scope:** the owner asked whether experts can be predicted 2-3 layers ahead, and to try the prediction together with the batched read of section 13. Opt-in `LLAMA_MOE_HYBRID_AHEAD_READ=H` (1..3), `_AHEAD_K` (2), `_AHEAD_THREADS` (2): when a request ARRIVES, reader threads predict the experts of layers l+1..l+3 from its input row (router plus selection bias, VRAM-cached experts skipped) and read, with `llama_prefetch`, the predicted experts of the next H layers that are not in memory. Starting at arrival (not after the reply, as the G15 lean prefetch does) gives the read the whole host time of layer l (about 7 ms on this machine) instead of about 0.3 ms. All 3 horizons are scored (precision, coverage, read in time), whatever H is.
 - **Non-goals:** default behaviour, wider prediction (more experts per layer than K), the verify rows after row 0.
 - **Design / failure contract:** a read only brings pages in, so results cannot change; H > 0 forces the G15 lean prefetch off; needs LEAN=1, no expert pool, n_embd % 32 = 0 (else a warning and off), Windows (else abort); a bounded queue (4) drops the oldest task; a read whose layer was already served is skipped; threads stop before the engine releases the mapping.
@@ -1464,7 +1464,7 @@ Pooled def / ctl over 3 arms per mode (9 requests each): prefill **1.000**, deco
 
 ## 15. The predicted read-ahead only in the gaps of the demand reads (owner design, 2026-11-30)
 
-- **Status:** done 2026-11-30: **HELPS** (g/off 0.926, 0.907; g/d 0.935, 0.924; details in `currentstate.md`). **Depends on:** 14 (replaces its fetch). **Commit:** (none yet).
+- **Status:** done 2026-11-30: **HELPS** (g/off 0.926, 0.907; g/d 0.935, 0.924; details in `currentstate.md`). **Depends on:** 14 (replaces its fetch). **Commit:** b13dc55a.
 - **Goal / scope (owner):** two priorities. Demand reads (the experts the current request needs) go first; the predicted experts wait in a queue ordered by layer and fill only the gaps. Reading: while any demand read runs, no read-ahead chunk starts (a chunk in flight, at most `_THREADS` x `_CHUNK_KB`, finishes); a layer that asks drops its queued read-ahead (its demand read covers the rest). All demand reads become batched reads (`MISS_READ` forced to 1). Fetch threads also touch the pages, so a read-ahead expert is in the working set.
 - **Non-goals:** default behaviour; I/O priority hints of the OS; the previous unprioritised fetch (removed, it showed no effect).
 - **Acceptance (written before the first run):** (1) host tests pass; (2) check run: counters print, read-ahead reads > 0 and some needed experts read ahead completely, normal answer, clean stop; (3) six sessions off, d, g, g, d, off (d = `MISS_READ=1` with `LEAN_PF=0`, the same demand path as g without read-ahead; g = `AHEAD_READ=2`; K 2, 2 threads, 1 MiB chunks; same prompts and metric as 14). Two verdicts with the 3% rule, both pairs: g against off (faster than today?) and g against d (does the gap filling itself help?). Pairs: first d/g with first off/d; last with last.
@@ -1474,7 +1474,7 @@ Pooled def / ctl over 3 arms per mode (9 requests each): prefill **1.000**, deco
 
 ## 16. Queue correction by newer predictions, and the queue waits for needed chunks in flight (owner design, 2026-11-30)
 
-- **Status:** done 2026-11-30: NO EFFECT SHOWN for H 2 and H 3 (`currentstate.md`). **Depends on:** 15. **Commit:** (none yet).
+- **Status:** done 2026-11-30: NO EFFECT SHOWN for H 2 and H 3 (`currentstate.md`). **Depends on:** 15. **Commit:** b13dc55a.
 - **Goal / scope (owner):** when a closer prediction of a layer arrives, its queue follows it: experts chosen again go first, experts no longer chosen are removed (unread chunks stopped), new ones follow; nearest layer first as before (`LLAMA_MOE_HYBRID_AHEAD_CORRECT`, default 1). Also: after a layer asks, no new read-ahead chunk starts while a chunk of an expert that request needs is still in flight (a second `PrefetchVirtualMemory` does not wait for it; CPU test `overlap_bench.py`). Default chunk becomes 2 MiB.
 - **Acceptance (written before the first run):** (1) host tests pass; (2) check run: counters print (confirmed, removed, held), normal answer, clean stop; (3) six sessions base, c2, c3, c3, c2, base (base = binaries `bin-gap`, H 2, the best of section 15; c2 / c3 = new binaries with H 2 / 3; all 2 MiB chunks, K 2, 2 threads; same prompts and metric). For c2 and c3 each: HELPS iff its time per token over the paired base session is <= 0.97 in both pairs, HURTS iff >= 1.03 in both, else NO EFFECT SHOWN. Pairs: first c with first base, last with last.
 - **Validation:** as in 14, `run_corr.py` / `analyze_corr.py`. **State updates:** `docs/currentstate.md` (near its size limit). **Escalation:** as in 14.
@@ -1482,7 +1482,7 @@ Pooled def / ctl over 3 arms per mode (9 requests each): prefill **1.000**, deco
 
 ## 17. Tuning the read inside the gaps (owner: "tune more", 2026-11-30)
 
-- **Status:** done 2026-11-30: screen pick t4nt; confirm NO EFFECT SHOWN (0.983, 0.936; `currentstate.md`). **Depends on:** 16. **Commit:** (none yet).
+- **Status:** done 2026-11-30: screen pick t4nt; confirm NO EFFECT SHOWN (0.983, 0.936; `currentstate.md`). **Depends on:** 16. **Commit:** b13dc55a.
 - **Goal:** more needed experts read before their layer asks. Section 16: the same about 150 GB per session is read ahead in every setting and about 11% of needed experts arrive early, so the read rate inside the gaps limits. In the engine a 2 MiB chunk takes 1.6-1.8 ms against 1.2 ms in the CPU test without the page touch.
 - **Settings (all: H 2, K 2, correction on, one binary):** cur = 2 threads x 2 MiB, touch; t4 = 4 threads x 1 MiB, touch; nt = 2 x 2 MiB, no touch; t4nt = 4 x 1 MiB, no touch (`LLAMA_MOE_HYBRID_AHEAD_TOUCH`, new, default 1).
 - **Phase A, screen (one session each, one 10k prompt, 200 tokens):** pick the setting with the highest share of needed experts read completely or partly ahead; within 0.5 points, the lower time per token. If cur wins, stop and report.
