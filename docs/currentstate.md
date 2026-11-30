@@ -25,6 +25,76 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-11-30 (DeepSeek V4.1 decode: predicted read-ahead in the gaps of the demand reads, 8% faster)
+
+Opt-in `LLAMA_MOE_HYBRID_AHEAD_READ=H` (default off; plan sections 14-15, `src/llama-moe-ahead.h`): at a request's
+arrival layers l+1..l+3 are predicted (router + bias, 2 non-VRAM experts; precision 0.75 / 0.67 / 0.60, coverage
+0.44 / 0.40 / 0.36 at 1 / 2 / 3 ahead). Same prompts as the entries below, six certified sessions per test.
+
+- First form (unprioritised reads at arrival, 1 or 2 ahead): **no effect** (288.2 off, 290.1, 296.4 ms per token);
+  host time per request unchanged; disk reads +17% / +35%.
+- Owner design (plan 15): the current request's experts are read first (all batched, `MISS_READ` 1); predicted ones
+  queue nearest layer first and are read in chunks only while no such read runs; a layer that asks drops its queue.
+  H 2, 2 MiB chunks (chosen on the check run and a CPU chunk test before the first run), `llama.dll`
+  F152654329F2CA4F, off / d / g / g / d / off (d = the batched demand read alone). **HELPS**: time per token g/off
+  0.926, 0.907; g/d 0.935, 0.924. Pooled off 299.0, d 294.9, g 274.0 ms (server tok/s with cache regrow 3.28 / 3.33
+  / 3.57; request wall 137.2 s off, 131.7 s g). Median token 266 / 263 / 239 ms; tokens over 1.5 s 4 / 4 / 6 of 1,188;
+  disk reads in decode +12% against off. Only 16% of queued experts finished before their layer asked, 7% of needed
+  experts partly: headroom. Scope: this machine, 10k prompts, 200 tokens, 2 sessions per arm.
+- Queue correction (plan 16, owner design; newer predictions confirm, drop and add queued experts; queue waits for
+  needed chunks in flight; default on, `llama.dll` F7AD533DBC93D333) against the plan-15 build, H 2 and H 3: **no
+  effect shown** (time per token 0.995 / 0.966 and 0.961 / 1.011; pooled 282.0, 276.7, 278.0 ms; the two base runs
+  5.5% apart). It acted as designed: confirmed experts needed 82-83%, removed ones 18-23%, completed reads +33% / +55%,
+  disk reads -5% (H 2); needed experts reached early unchanged (about 8.5k of 79k), so the gaps' read time is the limit.
+  First base run uncertified (older binary by design, hash matched), the second under the recorded waiver.
+- Tuning the gap read (plan 17, `llama.dll` 4CB85176C04B7849, `_AHEAD_TOUCH`): screen picked 4 threads x 1 MiB with
+  no page touch (needed experts read early 16.1% against 11.3%). Confirm cur / pick / pick / cur: **no effect shown**
+  (0.983, 0.936; pooled 281.6 against 270.0 ms, server 3.47 against 3.62 tok/s). Early share 10.4 / 10.0 against
+  13.9 / 14.2%, completed reads 3x, queued experts completed 62% against 20%, disk +7%; the second cur run was also
+  slower in its prompt passes (77-81 s against 75 s).
+- Owner run script `build/dsv4-probe/run-v41-best.ps1` (the plan-17 pick; `-NoReadAhead` for comparison;
+  `bin-best` = the tested engine DLLs plus a server with the web page, built offline): smoke PASS (needle, page).
+
+## 2026-11-30 (DeepSeek V4.1 decode: one batched read of a layer's absent experts built, no effect)
+
+Opt-in `LLAMA_MOE_HYBRID_MISS_READ=N` (default off, `src/llama-moe-miss-read.h`, plan 13): a request with at least N
+experts outside the working set reads them with one `llama_prefetch` call. N = 2, off / on / on / off, rule and
+prompts of the read-ahead entry below: **no effect shown** (ratios 0.982, 1.014; 295.7 against 295.0 ms per token).
+It ran as intended (8.3k calls of 7.7 ms for 22k experts per session, 0 failed checks; 39% of checked requests needed
+2+ absent experts, so the earlier 0-or-1 guess was wrong). Owner decision: keep, off.
+
+## 2026-11-30 (DeepSeek V4.1 decode: next-layer read-ahead on against off, no effect)
+
+Question: does the lean team's next-layer read-ahead (`LLAMA_MOE_HYBRID_LEAN_PF`, default 2, G15; on by default
+with `--hybrid-moe`) change V4.1 decode speed? Never measured on V4.1 before. Rule written before the runs: pairs
+(off, on) in an off / on / on / off order, a change counts only at 3% or more in both pairs. Setup: server flags of
+the run script of 2026-11-30 plus `-lv 4`, `UD-Q2_K_XL`, binaries of 55729058 (`llama.dll` A5ED27B548724A27),
+mains power, GPU mutex per session, 3 distinct prompts of 10.4-10.9k tokens x 200 new tokens per session (the same
+prompts in every session). All four sessions certified, no decline, clean stop.
+
+- Result: **no effect shown**. Time per decoded token without the cache regrow: off 290.5 / 295.9 ms, on 292.8 /
+  292.3 ms (ratios 1.008 and 0.988); pooled 293.2 against 292.6 ms (3.41 against 3.42 tok/s). Median token 264 / 265
+  ms. Tokens over 1.5 s: 0 off, 2 on, of 1,188 each. Prompt pass 75.7 / 75.6 s. Output text differs between sessions,
+  off against off included (the known near-tie behaviour of the dynamic cache).
+- The predictor is good on V4.1 although it ignores the router bias: of the experts it chose, 73% were misses of the
+  next request (0.730 / 0.735; 0.825 in a 28-token check run at 2k), 44% of those requests' misses were chosen,
+  56 per token.
+- Why it cannot help here (reading of the timers, not isolated by an experiment): decode waits on the host and the
+  disk. Engine timers per token: stall 270-275 ms of a 289-294 ms span, GPU attention 12.2 ms, i.e. about 0.3 ms of
+  GPU work between two layers against about 7 ms of waiting per layer, so an early start can only overlap a small
+  part of a read. Disk reads in the decode windows: 1.25-1.40 GB/s, about 400 MB per token (cache regrow included);
+  off 473 GB, on 479 GB (+1.4%).
+- Decision: the default stays (harmless within the noise); adding the router bias to the predictor is not worth it
+  while the wait is the disk read.
+- Before the batched read was built (entry above), a CPU test of it (`miss_read_bench.py`): 3-6 disk experts 0-14%
+  faster, 1 disk expert 3-16% slower, about 0.3 ms per resident expert for nothing.
+- Correction: the "1.25-1.40 GB/s" above is a decode-window average; page faults already get 1.9-2.4 GB/s on random
+  expert-sized pieces (about 6 ms each), near the prompt pass's about 2.5 GB/s.
+
+Artifacts (ignored by git): `build/dsv4-probe/lookahead/` (contract.md, run_pf.py, analyze_pf.py, s1..s4 json, logs,
+per-token records, counters, miss_read_bench.py), verdicts `build/llama-cuda/verdicts/lookahead-*`. One machine, one
+prompt length, two sessions per arm; nothing claimed for other models or for a machine where the experts fit in RAM.
+
 ## 2026-11-30 (code review of the branch against main: ten findings fixed)
 
 - Idle pre-arm of the layer-major pass is now refused when banks come from the read-ahead ring (Laguna too, not only V4.1). `LLAMA_LM_RING_RELEASE=1` on a

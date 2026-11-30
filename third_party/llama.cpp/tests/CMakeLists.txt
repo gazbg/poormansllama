@@ -550,6 +550,18 @@ if (LLAMA_LAYER_STREAMING)
     add_test(NAME test-moe-lean-expert COMMAND $<TARGET_FILE:test-moe-lean-expert>)
     set_property(TEST test-moe-lean-expert PROPERTY LABELS main)
 
+    # Batched read of experts that are not in memory (src/llama-moe-miss-read.h, header only): the working-set check and the byte ranges. No CUDA, no model load.
+    add_executable(test-moe-miss-read test-moe-miss-read.cpp)
+    target_link_libraries(test-moe-miss-read PRIVATE ggml)
+    add_test(NAME test-moe-miss-read COMMAND $<TARGET_FILE:test-moe-miss-read>)
+    set_property(TEST test-moe-miss-read PROPERTY LABELS main)
+
+    # Predicted read-ahead of routed experts (src/llama-moe-ahead.h, header only): the choice, the reader threads with fake reads, the counters. No CUDA, no model load.
+    add_executable(test-moe-ahead test-moe-ahead.cpp)
+    target_link_libraries(test-moe-ahead PRIVATE ggml)
+    add_test(NAME test-moe-ahead COMMAND $<TARGET_FILE:test-moe-ahead>)
+    set_property(TEST test-moe-ahead PROPERTY LABELS main)
+
     # Hybrid MoE decode with NON-quantized expert banks (bf16 layers of the Q8_K_XL quants): every cache miss is one zero slot, so a token's ids repeat
     # a slot, and CUDA MUL_MAT_ID (mmf) would write one output per (token, expert) only. Checks the flagged node against the CPU backend for bf16, f16,
     # f32, q8_0 and q4_K banks. Initializes CUDA when a device exists (SKIP otherwise): run it under tools/with-gpu-lock.ps1.
