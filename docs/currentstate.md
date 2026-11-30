@@ -25,6 +25,11 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-11-30 (DeepSeek V4.1 run script for the owner: smoke-tested)
+
+- `build/dsv4-probe/run-v41.ps1` (untracked) starts the server on `127.0.0.1:9931` with the pass 7 "everything on" arguments of `docs/plans/dsv4-combo-ring-lock-fit.md` (`-c 262144`, q8_0 KV, chunk 512, one slot, fit 16, ring release, 8 GiB expert lock) from `bin-reviewfix` (commit `55729058`, `llama.dll` `A5ED27B548724A27`); it takes the shared GPU mutex.
+- Smoke (`smoke_run_v41.py` under the wrapper, verdict `run-v41-smoke2`, PASS): load 94 s, web page 200, 2,049-token needle answered, prompt 72 s, ring freed after the pass; 0.89 tok/s over the 7-token first answer (cold; no speed claim). The first smoke failed on the test's own web check (no gzip header, HTTP 415).
+
 ## 2026-11-30 (code review of the branch against main: ten findings fixed)
 
 - Idle pre-arm of the layer-major pass is now refused when banks come from the read-ahead ring (Laguna too, not only V4.1). `LLAMA_LM_RING_RELEASE=1` on a
