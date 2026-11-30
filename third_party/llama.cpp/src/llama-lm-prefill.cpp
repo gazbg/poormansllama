@@ -1115,14 +1115,8 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
             hcarry_hb      = hcarry_hb_cand + cand_row*(size_t) seg_tokens;     // allocated below, once the device rows are known
         }
         S.hcarry_on = hcarry;
-        // T-DV-08: depth-aware. The masks and the indexer scores of a chunk are n_comp wide, so the buffer grows with the position of the batch's last token. Fitted 2026-11-22 (review
-        // round 6 corrected the points: a 51k run had its carries on the host, so its compute-only footprint was 2,213 MiB, not 1,732) on the compute-only footprint of the current
-        // pass (device masks, freed context scheduler; the carries are asked for apart): chunk 2,048: 1,268 MiB at depth 2,465, 1,330 at 25,290, 1,562 at 32,768, 2,213 at 51,311
-        // and 2,214 at 51,311; chunk 4,096: 2,542 at 25,290, 3,838 at 51,311, 7,006 at 99,988. The growth is faster than linear (round 27: a linear chunk-4,096 model was 431 MiB low
-        // at 100k), so each width gets a quadratic through its points: chunk 2,048 max(1,275, 677 + 0.0218 d + 1.59e-7 d^2), chunk 4,096 max(2,540, 1,548 + 0.0341 d + 2.05e-7 d^2)
-        // (17 / 24 GB at 262k: very long contexts need narrower chunks). Narrower chunks keep the ~190 MiB fixed part and scale the rest by the width (not measured below 2,048),
-        // widths in between interpolate, wider ones scale the 4,096 model by the width (not measured); x 1.05 + 96 MiB margin.
-        // A measurement of this context (var_meas at var_depth, compute only) is scaled by the same model and wins when it is larger.
+        // compute buffer grows with the depth of the batch's last token: a fitted quadratic per chunk width, x 1.05 + 96 MiB (docs/plans/deepseek-v41-support-plan.md, rounds 27-28)
+        // a larger measurement of this context (var_meas at var_depth) is scaled by the same model and wins
         const auto dsv4_model = [&](double depth, double w) {
             const double f2 = std::max(190.0 + 0.53*2048.0, 677.0 + 0.0218*depth + 1.59e-7*depth*depth);
             const double f4 = std::max(2540.0, 1548.0 + 0.0341*depth + 2.05e-7*depth*depth);
@@ -1679,15 +1673,8 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     const auto & P = S.p;
     const auto & hparams = model.hparams;
 
-    // T-HX-8: after a decode of >= 50 tokens the machine has 0.5-1 GB available and the pass's background Engram prefetch (when it ran far ahead) was repurposed before use: 155 s instead of 50 s for
-    // 10k tokens (plan 11.11). Two measures, independent of each other:
-    //  (1) the prefetch thread's window is 8 units, 1 (just in time) while the machine is still short of free memory after step 2 (mem_tight: < LLAMA_LM_TIGHT_AVAIL_MIB, default 8192, available);
-    //      this alone cures the slow pass; window 1 costs +3.4 s at 13 chunks (24k tokens) and grows with the chunk count;
-    //  (2) an optional working-set trim at the start of the pass (SetProcessWorkingSetSize(-1, -1), 4.0-4.5 s: it lifts the available memory to ~46 GB so that (1) can use window 8). Default ON for a
-    //      V4.1 pass of >= 16 chunks (where window 1 would cost more than the trim), otherwise off; LLAMA_LM_TRIM_WS=0/1 decides (1 also for other architectures). It is skipped while
-    //      LLAMA_LM_TRIM_AVAIL_MIB (default 8192; 0 = always) is available.
-    // Measured fast untrimmed at 7.3-27 GB available (request 1 after start-up, decodes of 5 and 25 tokens), slow with the unbounded thread at <= 1.0 GB (decodes of 50, 100, 160 tokens); between 1.0 and
-    // 7.3 GB nothing was measured, so both measures act there.
+    // low free memory after a decode makes the pass slow (plan 11.11): the Engram prefetch window is 1 while memory stays tight (mem_tight, else 8), and a V4.1 pass of >= 16 chunks trims
+    // the working set first (LLAMA_LM_TRIM_WS=0/1 decides, skipped while LLAMA_LM_TRIM_AVAIL_MIB, default 8192, is available)
     const bool   is_v41   = model.arch == LLM_ARCH_DEEPSEEK41;
     const char * trim_env = getenv("LLAMA_LM_TRIM_WS");
     const bool   trim_ws  = trim_env != nullptr ? atoi(trim_env) != 0 : (is_v41 && pl.widths.size() >= 16);
@@ -3321,9 +3308,8 @@ bool llama_context::lm_prearm(llama_seq_id seq, int64_t n_tokens) {
     if (lm_state == nullptr || n_tokens < 1) {
         return false;
     }
-    if (model.arch == LLM_ARCH_DEEPSEEK41) {
-        // the V4.1 pass is not prepared in the idle time: its banks come from the read-ahead ring (staged in sweep order only), and an armed slab sized by the segment would be
-        // adopted by a host-slab pass of a bigger batch (the adoption test compares against the segment)
+    if (model.arch == LLM_ARCH_DEEPSEEK41 || (lm_state->ls && lm_state->ls->bank_release)) {
+        // no idle preparation: a bank ring serves layers only inside a sweep, and V4.1's host-slab pass would adopt a segment-sized slab
         return false;
     }
     auto & S = *lm_state;
@@ -3732,8 +3718,12 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
     // T-RT-2: LLAMA_LM_RING_RELEASE=1 (default off) frees the ring's pinned buffers after every pass and allocates them again for the next one
     S->ring_release = getenv("LLAMA_LM_RING_RELEASE") != nullptr && atoi(getenv("LLAMA_LM_RING_RELEASE")) != 0;
     S->ring_fail_at = getenv("LLAMA_LM_RING_FAIL_ALLOC") != nullptr ? std::max(0, atoi(getenv("LLAMA_LM_RING_FAIL_ALLOC"))) : 0;
-    if (S->ring_release && (bank_ring == 0 || (getenv("LLAMA_LM_BANK_CACHE") != nullptr && atoi(getenv("LLAMA_LM_BANK_CACHE")) > 0))) {
-        err = "LLAMA_LM_RING_RELEASE needs the bank read-ahead ring (a model whose banks are read from the files, LLAMA_LM_BANK_RING > 0) and no LLAMA_LM_BANK_CACHE";
+    if (S->ring_release && bank_ring == 0) {
+        LLAMA_LOG_WARN("%s: lm-prefill: LLAMA_LM_RING_RELEASE ignored: this model has no bank read-ahead ring\n", __func__);
+        S->ring_release = false;
+    }
+    if (S->ring_release && getenv("LLAMA_LM_BANK_CACHE") != nullptr && atoi(getenv("LLAMA_LM_BANK_CACHE")) > 0) {
+        err = "LLAMA_LM_RING_RELEASE cannot be used with LLAMA_LM_BANK_CACHE";
         return false;
     }
     if (dsv41_full) {

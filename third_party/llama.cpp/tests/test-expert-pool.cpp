@@ -89,6 +89,11 @@ int main() {
     const std::string path = tmp_path("expert-pool-test.bin");
     const uint64_t bank_bytes = SLICE * N_EXPERT;
     const uint64_t file_size  = (uint64_t) N_LAYER * 3 * bank_bytes + 4097;
+    // declared before the pool, so it runs after the pool has closed the file
+    struct remove_on_exit_t {
+        const std::string & p;
+        ~remove_on_exit_t() { remove(p.c_str()); }
+    } remove_on_exit { path };
     if (!write_file(path, file_size)) {
         fprintf(stderr, "cannot write %s\n", path.c_str());
         return 2;
@@ -228,7 +233,6 @@ int main() {
 
     pool.close();
     CHECK(!pool.is_open(), "close");
-    remove(path.c_str());
 
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);

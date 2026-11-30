@@ -429,9 +429,8 @@ static void hybrid_lm_stash_copy(int il, const char * const * srcs, const ggml_t
     llama_moe_hybrid_stash_copy_impl(g_stash_eng_of_abs[(size_t) il], srcs, members, n);
 }
 
-// ---- idle trim (opt-in: LLAMA_HYBRID_IDLE_TRIM_S=<seconds>, default off). Measured 2026-11-23 (plan 12.13, rounds 98-100): with the server's working set trimmed right after a request and an idle gap of ~8 s before the next one, the
-// next request of the flags-off server ran 68.1 / 73.1 / 68.2 / 71.4 s against 79.7 s (ten runs, sd 1.7) without, its 100-token decode span 37% shorter; the pause alone (82.6 s) and the trim alone (77.5 s) do little. The trim is
-// SetProcessWorkingSetSize(-1, -1): the mapped pages move to the standby list, nothing is evicted, no CUDA call is made. The watcher trims once per burst of activity, after the server has been quiet (no decode, no pass) for the given seconds.
+// ---- idle trim (opt-in: LLAMA_HYBRID_IDLE_TRIM_S=<seconds>, default off; plans 12.13-12.14). The watcher trims the working set (SetProcessWorkingSetSize(-1, -1), no CUDA call, pages go to
+// the standby list) once per burst of activity, after the server has been quiet (no decode, no pass) for that long
 static std::thread *        g_idle_th = nullptr;      // heap, never destroyed at exit: a joinable static std::thread would call std::terminate when the process exits through exit() (second Ctrl-C of the server)
 static std::atomic<int64_t> g_trim_at_us{0};          // a timed trim armed by a pass boundary (points 2 and 4 below), 0 = none
 static int                  g_trim_pts      = 1;      // LLAMA_HYBRID_IDLE_TRIM_POINTS, a bit mask of the moments at which the working set is trimmed: 1 = between requests (every slot idle for the quiet time), 2 = the delay after a pass BEGINS, 4 = the delay after a pass ENDS (2 and 4 ignore the busy state). Default 1
@@ -797,8 +796,12 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
     }
 #endif
 #ifdef _WIN32
-    if (const char * m = getenv("LLAMA_HYBRID_WS_MAX_GIB"); m != nullptr && atof(m) > 0.0) {
-        // SOFT by default (the memory manager trims the process back to it when memory is short and lets it grow beyond it when memory is plentiful; measured inert, plan 12.18); LLAMA_HYBRID_WS_MAX_HARD=1 makes it a hard limit
+    const char * ws_lock = getenv("LLAMA_MOE_HYBRID_RAM_LOCK_MIB");
+    if (const char * m = getenv("LLAMA_HYBRID_WS_MAX_GIB"); m != nullptr && atof(m) > 0.0 && ws_lock != nullptr && atoi(ws_lock) > 0) {
+        // both set the process working-set quota, the second call undoes the first
+        LLAMA_LOG_WARN("hybrid-moe: LLAMA_HYBRID_WS_MAX_GIB ignored: it conflicts with the expert memory lock (LLAMA_MOE_HYBRID_RAM_LOCK_MIB)\n");
+    } else if (m != nullptr && atof(m) > 0.0) {
+        // SOFT by default (plan 12.18: measured inert); LLAMA_HYBRID_WS_MAX_HARD=1 makes it a hard limit
         const bool   hard = getenv("LLAMA_HYBRID_WS_MAX_HARD") != nullptr && atoi(getenv("LLAMA_HYBRID_WS_MAX_HARD")) != 0;
         const SIZE_T mx   = (SIZE_T) (atof(m)*1073741824.0);
         const BOOL   ok   = SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T) (256ull << 20), mx, (hard ? QUOTA_LIMITS_HARDWS_MAX_ENABLE : QUOTA_LIMITS_HARDWS_MAX_DISABLE) | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
@@ -853,7 +856,8 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
     }
     if ((idle_s_env > 0.0 || avail_mib > 0 || pred_env > 0.0) && !g_idle_started.exchange(true)) {
         g_pred_tau_s   = pred_env > 0.0 ? std::max(0.2, std::min(pred_env, 30.0)) : 0.0;      // below 0.2 s a 100 ms tick could not act on it, above 30 s it would trim at 16 GiB whatever the speed
-        g_pred_floor_b = (hybrid_env_mib("LLAMA_HYBRID_TRIM_FLOOR_MIB") > 0 ? hybrid_env_mib("LLAMA_HYBRID_TRIM_FLOOR_MIB") : 300)*1048576;
+        const int64_t floor_mib = hybrid_env_mib("LLAMA_HYBRID_TRIM_FLOOR_MIB");
+        g_pred_floor_b = (floor_mib > 0 ? floor_mib : 300)*1048576;
         g_pred         = llama_hybrid_trim_pred();
         if (g_pred_tau_s > 0.0) {
             LLAMA_LOG_WARN("hybrid-moe: idle trim: predictive rule on: tau %.1f s, floor %lld MiB (hard level %lld MiB), acts below %lld MiB\n", g_pred_tau_s, (long long) (g_pred_floor_b >> 20), (long long) ((4*g_pred_floor_b) >> 20), (long long) (g_pred_cap_b >> 20));

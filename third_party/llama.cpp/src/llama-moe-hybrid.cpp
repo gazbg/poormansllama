@@ -1399,8 +1399,9 @@ void moe_hybrid_engine::ram_lock_start(bool host_unpinned) {
     rl.locker.reset(new llama_page_locker(llama_page_lock_os_ops(), llama_page_lock_os_page_bytes(), (uint64_t) 8 << 20));
     rl.on = true;
     rl.th = std::thread([this]() { ram_lock_loop(); });
+    const std::string cap_note = use_mib < want_mib ? " (capped: installed memory minus " + std::to_string(keep_mib) + " MiB)" : "";
     LLAMA_LOG_WARN("%s: moe_hybrid: ram-lock: on, up to %lld MiB%s of the most used experts that are not in video memory, updated every %.1f s with at most %lld MiB of new ones\n", __func__,
-                   (long long) use_mib, use_mib < want_mib ? " (capped: installed memory minus 32 GiB)" : "", rl.period_s, (long long) (rl.step >> 20));
+                   (long long) use_mib, cap_note.c_str(), rl.period_s, (long long) (rl.step >> 20));
 }
 
 void moe_hybrid_engine::ram_lock_loop() {

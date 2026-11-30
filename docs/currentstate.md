@@ -25,6 +25,22 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-11-30 (code review of the branch against main: ten findings fixed)
+
+- Idle pre-arm of the layer-major pass is now refused when banks come from the read-ahead ring (Laguna too, not only V4.1). `LLAMA_LM_RING_RELEASE=1` on a
+  model with no ring is ignored with one warning; it is refused only together with `LLAMA_LM_BANK_CACHE`.
+- The CUDA memset / node-sync / aux-sync diagnostics are compiled out on HIP and MUSA; the memset one also without VMM (driver API).
+- `LLAMA_HYBRID_WS_MAX_GIB` is ignored (warning) when the expert memory lock is asked for. The lock's cap line prints the real keep value. An invalid trim floor warns once.
+- `setup.ps1` parallel build leg closes the quote of arguments with spaces. Four new host tests are in the host suite; `test-expert-pool` removes its temp file on every exit. Long comments shortened (measurements stay in the plans).
+- Validation (build/llama-cuda123, CUDA 12.3): `ggml-cuda`, `llama`, `llama-server` and the host test targets build; the host suite's CTest pattern passes 85/85.
+- Model checks (RTX 5090 Laptop, mutex wrapper, behaviour only, not timing; one run per arm). Args `--hybrid-moe --lm-prefill --lm-prefill-ubatch 512 -fitt 1024 -ub 512 -np 1 --no-warmup -t 16`, `-c 8192`, two needle requests.
+  Old = `build/dsv4-probe/bin-hsrel` (`llama.dll` `90A12CF9D24266B0`, provenance waived: older than the edited sources); fixed = `build/dsv4-probe/bin-reviewfix` (`A5ED27B548724A27`, provenance PASS).
+  - Laguna-S-2.1 `UD-Q4_K_S`: old, at start-up and after each request, shrank the expert cache from 69 to 53-54 slots and logged "the first banks could not be staged" (426-1,209 ms); fixed logged "not armed, 0 ms" with no shrink after the last request. Needle answered in all four requests.
+  - `ornith-1.0-35b-Q4_K_M` (qwen35moe) with `LLAMA_LM_RING_RELEASE=1`: old refused to start (exit with the "needs the bank read-ahead ring" line); fixed warned "ignored", ran both passes, idle preparation still "armed", needle answered (1,500-token answer; the 16-token run ended inside the model's thinking).
+  - Evidence `build/dsv4-probe/combo/rf-*`, script `run-reviewfix.ps1`, verdicts `build/llama-cuda/verdicts/rf-*`.
+- Seen on the way, not fixed: `load_layer` reports any staging failure as "package descriptor/bundle member mismatch", hiding the real cause (older than this branch). The Qwen file recorded in `AGENT_ENVIRONMENT.md` (`Qwen3.6-35B-A3B-MTP-UD-Q4_K_S.gguf`) is not on disk under `C:/Models`.
+- Not verified: HIP, MUSA and `GGML_CUDA_NO_VMM` not built (the fork's lazy-KV code still calls the driver API under NO_VMM, unchanged); `build/llama-cuda` not rebuilt, so `run-tests.ps1 -Suite host` there needs the new test targets built first.
+
 ## 2026-11-28 (DeepSeek V4.1: all memory features on against all off at a 128k / 140k prompt)
 
 - **Measured, one run per arm** (`docs/plans/dsv4-combo-ring-lock-fit.md` pass 7, rule written first; agent run on the

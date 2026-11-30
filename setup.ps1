@@ -906,7 +906,7 @@ function Start-BuildLeg {
     if (-not (Test-Path $bld)) { $null = New-Item -ItemType Directory -Path $bld -Force }
     $src = Join-Path $repo 'third_party\llama.cpp'
     $nproc = [Environment]::ProcessorCount
-    $qArg = { param($s) if ($s -match '\s' -or ($s -match '["&<>|,]')) { '"' + ($s -replace '"','""') } else { $s } }
+    $qArg = { param($s) if ($s -match '\s' -or ($s -match '["&<>|,]')) { '"' + ($s -replace '"','""') + '"' } else { $s } }
     $mkBat = {
         param([string]$Bat, [string]$Rc, [string]$OutL, [string]$ErrL, [string]$Exe, [string[]]$Argl)
         $argStr = ($Argl | ForEach-Object { & $qArg ([string]$_) }) -join ' '

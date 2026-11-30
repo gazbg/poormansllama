@@ -992,6 +992,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_cuda_set_device(ctx->device);
     {
         const cudaError_t me = cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread);
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) // driver API: needs the cuda driver library
         if (me != cudaSuccess) {
             // say which tensor (a failure here was reported as a bare "invalid argument")
             cudaPointerAttributes pa = {};
@@ -1032,8 +1033,9 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
             }
             GGML_UNUSED(e_sync);
             GGML_UNUSED(e_s0);
-            CUDA_CHECK(me);     // diagnostic only: the failure stays loud
         }
+#endif
+        CUDA_CHECK(me);     // the failure stays loud
     }
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -5604,6 +5606,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                 {
                     // LLAMA_CUDA_NODE_SYNC=1 (diagnostic, with GGML_CUDA_DISABLE_GRAPHS=1): wait for every node and report the first one whose kernels failed
                     static const bool node_sync = getenv("LLAMA_CUDA_NODE_SYNC") != nullptr && atoi(getenv("LLAMA_CUDA_NODE_SYNC")) != 0;
@@ -5617,6 +5620,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         }
                     }
                 }
+#endif
 
                 if (stream_mark) {
                     g_stream_mark_fn(g_stream_mark_user, node, 1);
@@ -6231,6 +6235,7 @@ void ggml_backend_cuda_memcpy_1d_aux(ggml_backend_t backend, void * dst, const v
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);   // a thread may serve two devices (the second expert tier)
     CUDA_CHECK(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, cuda_ctx->stream(cuda_ctx->device, 1)));
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     {
         // LLAMA_CUDA_AUX_SYNC=1 (diagnostic): wait for every auxiliary copy and report the first one that failed, with its pointers
         static const bool aux_sync = getenv("LLAMA_CUDA_AUX_SYNC") != nullptr && atoi(getenv("LLAMA_CUDA_AUX_SYNC")) != 0;
@@ -6246,6 +6251,7 @@ void ggml_backend_cuda_memcpy_1d_aux(ggml_backend_t backend, void * dst, const v
             }
         }
     }
+#endif
 }
 
 void ggml_backend_cuda_event_record_aux(ggml_backend_t backend, ggml_backend_event_t event) {
