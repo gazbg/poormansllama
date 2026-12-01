@@ -211,11 +211,12 @@ tests fail without it, and the CMake cache keeps the value from configure time.
 Shared environment for every MoE profile below (set before starting the server):
 
 ```bash
-export LLAMA_MOE_HYBRID_LEAN_STALL_US=10000
 export LLAMA_FATTN_GQA8_MAXROWS=4
 ```
 
 `LLAMA_FATTN_GQA8_MAXROWS=4` is the opt-in row count of section 5; the 8 GB profile sets it inline as well.
+
+Every MoE profile also passes `--hybrid-moe-slow-ms 10000` and `--hybrid-moe-lean-stall-ms 10000` (log lines only; SDD D34 and D35).
 
 **8 GB VRAM profile, all experts (GTX 1070)**
 
