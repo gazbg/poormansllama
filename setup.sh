@@ -82,7 +82,7 @@ usage: setup.sh [options]
   --port N                      server port (default 8090, asked if omitted; D22)
   --host ADDR                   bind address (default: the recipe row's own)
   --device N                    CUDA index for device-pinned rows R5/R7 (default: auto)
-  --gpus LIST                   cards to run on, e.g. 0,1 or all (8g profile R7: two or more cards = one server instance per card, --gpu-instances; asked when the machine has several cards)
+  --gpus LIST                   cards to run on, e.g. 0,1 or all (8g profile R7: two or more cards = one llama-server process with one model context per card, --gpu-instances; asked when the machine has several cards)
   --model-file PATH             explicit local GGUF (still needs --model)
   --mmproj-file PATH            local multimodal projector GGUF (implies vision)
   --no-vision                   no vision support (no projector download, no --mmproj flags)
@@ -289,7 +289,7 @@ recipe_exact() {
         R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 65536 --lm-prefill-ubatch 2048 --lm-prefill-segment 65536 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --hybrid-moe-prefill-free-all --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 --mtp-draft-vocab 32768 --lm-prefill-fuse --no-warmup'
         R_DEVICE=auto
         R_MEASURED='PP 3600 t/s @50k, 2350 t/s @200k; TG 77 t/s @50k, 66 t/s @200k (owner, GTX 5090 Laptop, Windows)'
-        R_ENV='LLAMA_MOE_HYBRID_LEAN_STALL_US=10000 LLAMA_FATTN_GQA8_MAXROWS=4 LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1 LLAMA_FATTN_TILE_Q8QK=1'
+        R_ENV='LLAMA_FATTN_GQA8_MAXROWS=4 LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1 LLAMA_FATTN_TILE_Q8QK=1'
         R_NOTE='needs the MTP build of this quant (unsloth/Qwen3.6-35B-A3B-MTP-GGUF). Measured on Windows with one MoE model only; Linux and other models are not measured with these flags'
         return 0
     fi
@@ -298,7 +298,7 @@ recipe_exact() {
         R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 8 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 --lm-prefill-ubatch 2048 --lm-prefill-segment 32768 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --hybrid-moe-prefill-free-all --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 --mtp-draft-vocab 32768 --lm-prefill-fuse'
         R_DEVICE=auto
         R_MEASURED='PP 2000 t/s, TG 51 t/s @200k (owner, GTX 5090 Laptop, Windows)'
-        R_ENV='LLAMA_MOE_HYBRID_LEAN_STALL_US=10000 LLAMA_FATTN_GQA8_MAXROWS=4 LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1 LLAMA_FATTN_TILE_Q8QK=1'
+        R_ENV='LLAMA_FATTN_GQA8_MAXROWS=4 LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1 LLAMA_FATTN_TILE_Q8QK=1'
         R_NOTE='needs the MTP build of this quant (unsloth/Qwen3.6-35B-A3B-MTP-GGUF). Measured on Windows with one MoE model only; Linux and other models are not measured with these flags'
         return 0
     fi
@@ -307,7 +307,7 @@ recipe_exact() {
         R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 -ub 512 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 2 -lv 4 --hybrid-moe-prefill-free-all --lm-prefill-segment 16384 --lm-prefill-free-sched'
         R_DEVICE=auto
         R_MEASURED='PP 590 t/s, TG 33 t/s @20k (owner, GTX 1070 8 GiB, Windows)'
-        R_ENV='LLAMA_MOE_HYBRID_LEAN_STALL_US=10000 LLAMA_FATTN_GQA8_MAXROWS=4 LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1 LLAMA_FATTN_TILE_Q8QK=1'
+        R_ENV='LLAMA_FATTN_GQA8_MAXROWS=4 LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1 LLAMA_FATTN_TILE_Q8QK=1'
         R_NOTE='measured at 20k context on an 8 GiB card, Windows, one MoE model only; the row is 262k context as the owner ran the command. --lm-prefill-free-sched was added to the owner command (D29): on an 8 GiB card the KV cache of a 160k+ token prompt leaves the layer-major pass too little room, and this lets it take back the 1 GiB compute buffer meanwhile (measured with two GTX 1070 instances, 2 x 262k prompts: prefill 2x; the single-card 262k run is not measured)'
         return 0
     fi
@@ -713,6 +713,19 @@ complete_row_flags() {
         *'--lm-prefill-prearm always'*) f="${f/--lm-prefill-prearm always/--lm-prefill-prearm always}" ;;
         *'--lm-prefill-prearm auto'*)  f="${f/--lm-prefill-prearm auto/--lm-prefill-prearm always}" ;;
         *) f="$f --lm-prefill-prearm always" ;;
+    esac
+    # D34: every hybrid-MoE profile emits --hybrid-moe-slow-ms 10000 (ms: the engine logs a host expert request or DMA submission only
+    # when it takes longer than 10 s, so the 'slow host request' warnings stay out of the console; an explicit value in the row is kept,
+    # and a re-completed output does not gain a second copy). Dense rows have no expert-cache engine and are left alone.
+    case " $f " in
+        *' --hybrid-moe-slow-ms '*) ;;
+        *' --hybrid-moe '*) f="$f --hybrid-moe-slow-ms 10000" ;;
+    esac
+    # D35: the same for the lean host leg: --hybrid-moe-lean-stall-ms 10000 (ms; the 'lean request' warnings stay out of the console,
+    # log only). An explicit value in the row is kept, and a re-completed output gains no second copy.
+    case " $f " in
+        *' --hybrid-moe-lean-stall-ms '*) ;;
+        *' --hybrid-moe '*) f="$f --hybrid-moe-lean-stall-ms 10000" ;;
     esac
     if [[ "$cc" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
         maj="${BASH_REMATCH[1]}"; min="${BASH_REMATCH[2]}"
@@ -1205,7 +1218,7 @@ select_gpus() {
             if [ "$free" -ge "$need" ]; then mark='has room'; else mark="NOT ENOUGH free memory (needs $need MiB)"; fi
             printf '    %s) CUDA%s  %-26s %6s MiB free / %6s MiB   %s\n' "$idx" "$idx" "$name" "$free" "$tot" "$mark" >&2
         done <<< "$tbl"
-        say 'run on: one number = one card (--device); several numbers (e.g. 0 1) or all = one server instance per card (--gpu-instances)'
+        say 'run on: one number = one card (--device); several numbers (e.g. 0 1) or all = ONE llama-server process with one model context per card (--gpu-instances)'
         while :; do
             printf '  Cards (default %s) ' "$def" >&2
             read -r a || a=''
@@ -1222,7 +1235,7 @@ select_gpus() {
     fi
     DEVICE="${GPU_SEL%%,*}"
     if [ "$GPU_COUNT" -ge 2 ]; then
-        say "cards CUDA${GPU_SEL//,/, CUDA}: one server instance per card (--gpu-instances $GPU_COUNT), $GPU_COUNT request slots in total, each card with its own context window"
+        say "cards CUDA${GPU_SEL//,/, CUDA}: one llama-server process (one port) with one model context per card (--gpu-instances $GPU_COUNT), $GPU_COUNT request slots in total, each card with its own context window"
         say 'measured with the qwen36 Q5_K_XL build on 2 x GTX 1070 (Linux): two requests at once decode ~48-57 tok/s together (one card: ~37-50), two 262k prompts at once fit; other models, quants and Windows are not measured with several cards'
         say 'needs a server build that has --gpu-instances (it is in this repository since pull request 34; an older checkout refuses the flag)'
     fi
