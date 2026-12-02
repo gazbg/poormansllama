@@ -6,6 +6,8 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-lean.h"
+#include "llama-moe-miss-read.h"
+#include "llama-moe-ahead.h"
 #include "llama-expert-pool.h"
 #include "llama-expert-lock.h"
 #include "gguf.h"
@@ -591,6 +593,19 @@ struct moe_hybrid_engine {
     int64_t                            pf_tok_no = 0;
     int64_t                            pf_trig = 0, pf_issued = 0, pf_useful = 0, pf_req_with_set = 0, pf_req_hit = 0, pf_miss_in_set_reqs = 0, pf_skipped = 0;
     double                             pf_post_sum = 0.0;
+    // env LLAMA_MOE_HYBRID_MISS_READ=N (Windows, LEAN=1; default 0 = off): a request that needs at least N experts of which at least N are not in the working set reads them with one batched
+    // call (llama_prefetch) before the team computes. No result can change: the call only brings pages in.
+    int                                miss_read_min = 0;
+    int64_t                            mr_checked = 0, mr_cold = 0, mr_calls = 0, mr_read = 0, mr_fail = 0;
+    uint64_t                           mr_bytes = 0;
+    double                             mr_check_us = 0.0, mr_read_us = 0.0;
+    // env LLAMA_MOE_HYBRID_AHEAD_READ=H (1..3, Windows, LEAN=1; default 0 = off): when a request arrives, a predictor thread chooses the experts of the next layers from its input row; those of the
+    // next H layers that are not in memory are read in chunks, nearest layer first, only while no demand read runs (llama-moe-ahead.h). Replaces the lean prefetch (LEAN_PF is forced to 0) and sets
+    // MISS_READ to 1. LLAMA_MOE_HYBRID_AHEAD_K / _THREADS / _CHUNK_KB: experts per layer, fetch threads, bytes per read. _CORRECT (default 1): a newer prediction corrects the queue of its layer.
+    // _TOUCH (default 1): the fetch threads also map the pages they read into the working set
+    int                                ahead_h = 0, ahead_k = 2, ahead_threads = 2, ahead_chunk_kb = 2048, ahead_correct = 1, ahead_touch = 1;
+    std::vector<float>                 ahead_bias;            // [n_layer*n_expert] router selection bias, empty if the model has none
+    std::unique_ptr<moe_ahead::reader> ahead;
     int64_t                            n_requests = 0;
     double                             serve_sum  = 0.0;
     double                             serve_max  = 0.0;
@@ -877,6 +892,27 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
         LLAMA_LOG_WARN("%s: moe_hybrid: LLAMA_MOE_HYBRID_LEAN_PF needs LLAMA_MOE_HYBRID_LEAN >= 1; ignored\n", __func__);
         lean_pf_k = 0;
     }
+    miss_read_min = moe_hybrid_env_int("LLAMA_MOE_HYBRID_MISS_READ", 0);
+    if (miss_read_min < 0 || miss_read_min > moe_lean::MAX_U) {
+        GGML_ABORT("moe_hybrid: LLAMA_MOE_HYBRID_MISS_READ must be 0 .. %d (got %d)", moe_lean::MAX_U, miss_read_min);
+    }
+    if (miss_read_min > 0 && !moe_miss_read::SUPPORTED) {
+        GGML_ABORT("moe_hybrid: LLAMA_MOE_HYBRID_MISS_READ needs Windows");
+    }
+    ahead_h       = moe_hybrid_env_int("LLAMA_MOE_HYBRID_AHEAD_READ", 0);
+    ahead_k       = moe_hybrid_env_int("LLAMA_MOE_HYBRID_AHEAD_K", 2);
+    ahead_threads = moe_hybrid_env_int("LLAMA_MOE_HYBRID_AHEAD_THREADS", 2);
+    ahead_chunk_kb = moe_hybrid_env_int("LLAMA_MOE_HYBRID_AHEAD_CHUNK_KB", 2048);
+    ahead_correct  = moe_hybrid_env_int("LLAMA_MOE_HYBRID_AHEAD_CORRECT", 1);
+    ahead_touch    = moe_hybrid_env_int("LLAMA_MOE_HYBRID_AHEAD_TOUCH", 1);
+    if (ahead_h < 0 || ahead_h > moe_ahead::MAX_H || ahead_k < 1 || ahead_k > moe_ahead::MAX_K || ahead_threads < 1 || ahead_threads > 8 || ahead_chunk_kb < 64 || ahead_chunk_kb > 16384 ||
+        ahead_correct < 0 || ahead_correct > 1 || ahead_touch < 0 || ahead_touch > 1) {
+        GGML_ABORT("moe_hybrid: bad LLAMA_MOE_HYBRID_AHEAD_* settings (READ %d of 0..%d, K %d of 1..%d, THREADS %d of 1..8, CHUNK_KB %d of 64..16384, CORRECT %d and TOUCH %d of 0..1)", ahead_h,
+                   moe_ahead::MAX_H, ahead_k, moe_ahead::MAX_K, ahead_threads, ahead_chunk_kb, ahead_correct, ahead_touch);
+    }
+    if (ahead_h > 0 && !moe_miss_read::SUPPORTED) {
+        GGML_ABORT("moe_hybrid: LLAMA_MOE_HYBRID_AHEAD_READ needs Windows");
+    }
     if (const char * tp_path = getenv("LLAMA_MOE_HYBRID_TRACE"); tp_path != nullptr && *tp_path != '\0') {
         trace_fp = fopen(tp_path, "wb");
         if (trace_fp == nullptr) {
@@ -1048,7 +1084,28 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
         LLAMA_LOG_WARN("%s: moe_hybrid: the lean prefetch is off with the expert pool (it would touch slices that are not resident)\n", __func__);
         lean_pf_k = 0;
     }
-    if (lean_mode > 0 && lean_pf_k > 0) {
+    if (ahead_h > 0) {
+        if (lean_mode != 1 || pool || n_embd % 32 != 0) {
+            LLAMA_LOG_WARN("%s: moe_hybrid: LLAMA_MOE_HYBRID_AHEAD_READ needs LLAMA_MOE_HYBRID_LEAN=1, no expert pool and n_embd a multiple of 32 (n_embd %d); ignored\n", __func__, n_embd);
+            ahead_h = 0;
+        } else {
+            lean_pf_k = 0;      // the reader threads replace the lean prefetch
+            if (miss_read_min != 1) {
+                // every demand read must be a batched read, so that the read-ahead knows when to wait
+                LLAMA_LOG_WARN("%s: moe_hybrid: the predicted read-ahead sets LLAMA_MOE_HYBRID_MISS_READ to 1 (was %d)\n", __func__, miss_read_min);
+                miss_read_min = 1;
+            }
+        }
+    }
+    if (miss_read_min > 0) {
+        if (lean_mode != 1 || pool) {
+            LLAMA_LOG_WARN("%s: moe_hybrid: LLAMA_MOE_HYBRID_MISS_READ needs LLAMA_MOE_HYBRID_LEAN=1 and no expert pool; ignored\n", __func__);
+            miss_read_min = 0;
+        } else {
+            LLAMA_LOG_WARN("%s: moe_hybrid: batched read of missing experts is on: when at least %d experts of a request are not in memory\n", __func__, miss_read_min);
+        }
+    }
+    if (lean_mode > 0 && (lean_pf_k > 0 || ahead_h > 0)) {
         if (n_embd % 32 != 0) {
             LLAMA_LOG_WARN("%s: moe_hybrid: n_embd %d is not a multiple of 32; the lean prefetch is off\n", __func__, n_embd);
             lean_pf_k = 0;
@@ -1057,11 +1114,12 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
             pf_rw.resize((size_t) n_layer);
             pf_last.assign((size_t) n_layer, pf_rec());
             std::vector<float> rows((size_t) n_expert*n_embd);
-            for (int il = 0; il < n_layer && lean_pf_k > 0; ++il) {
+            for (int il = 0; il < n_layer && (lean_pf_k > 0 || ahead_h > 0); ++il) {
                 const ggml_tensor * t = mdl.layers[abs_of_eng[(size_t) il]].ffn_gate_inp;
                 if (t == nullptr || t->ne[0] != n_embd || t->ne[1] != n_expert || t->ne[2] != 1 || t->ne[3] != 1) {
                     LLAMA_LOG_WARN("%s: moe_hybrid: layer %d has no [n_embd, n_expert] router tensor; the lean prefetch is off\n", __func__, il);
                     lean_pf_k = 0;
+                    ahead_h   = 0;
                     break;
                 }
                 if (t->type == GGML_TYPE_F32) {
@@ -1071,6 +1129,7 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
                     if (tt == nullptr || tt->to_float == nullptr) {
                         LLAMA_LOG_WARN("%s: moe_hybrid: router type %s cannot be converted; the lean prefetch is off\n", __func__, ggml_type_name(t->type));
                         lean_pf_k = 0;
+                        ahead_h   = 0;
                         break;
                     }
                     std::vector<char> raw(ggml_nbytes(t));
@@ -1084,11 +1143,60 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
             if (lean_pf_k > 0) {
                 LLAMA_LOG_INFO("%s: moe_hybrid: lean prefetch K=%d pool %d hint %d, q8_0 router copies of %d layers (%.1f MiB) in %.1f ms\n", __func__, lean_pf_k, lean_pf_pool, lean_pf_hint,
                                n_layer, (double) n_layer*pf_rw[0].size()/1048576.0, moe_hybrid_us(t_rw)/1e3);
-            } else {
+            } else if (ahead_h == 0) {
                 pf_rw.clear();
                 pf_last.clear();
             }
         }
+    }
+    if (ahead_h > 0) {
+        moe_ahead::config c;
+        c.n_layer   = n_layer;
+        c.n_expert  = n_expert;
+        c.n_embd    = n_embd;
+        c.h_read    = ahead_h;
+        c.k         = ahead_k;
+        c.n_threads = ahead_threads;
+        c.chunk     = (size_t) ahead_chunk_kb*1024;
+        c.correct   = ahead_correct != 0;
+        const int gating = (int) g.hparams.expert_gating_func;
+        c.gate = gating == (int) LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID ? moe_ahead::GATE_SIGMOID :
+                 gating == (int) LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS ? moe_ahead::GATE_SQRT_SOFTPLUS : moe_ahead::GATE_LOGIT;
+        // the selection bias of the router (DeepSeek V4.1 ranks on gate(logit) + bias)
+        bool has_bias = c.gate != moe_ahead::GATE_LOGIT;
+        for (int il = 0; il < n_layer && has_bias; ++il) {
+            const ggml_tensor * b = mdl.layers[abs_of_eng[(size_t) il]].ffn_exp_probs_b;
+            has_bias = b != nullptr && b->type == GGML_TYPE_F32 && ggml_nelements(b) == n_expert;
+        }
+        if (has_bias) {
+            ahead_bias.resize((size_t) n_layer*n_expert);
+            for (int il = 0; il < n_layer; ++il) {
+                ggml_backend_tensor_get(mdl.layers[abs_of_eng[(size_t) il]].ffn_exp_probs_b, ahead_bias.data() + (size_t) il*n_expert, 0, (size_t) n_expert*sizeof(float));
+            }
+        }
+        for (int il = 0; il < n_layer; ++il) {
+            c.router.push_back(pf_rw[(size_t) il].data());
+            c.bias.push_back(has_bias ? ahead_bias.data() + (size_t) il*n_expert : nullptr);
+        }
+        c.lb     = lean_lb.data();
+        c.absent = moe_miss_read::not_resident;
+        const bool touch = ahead_touch != 0;
+        c.read   = [touch](const char * p, size_t n) {
+            llama_prefetch({ { p, n } });
+            if (touch) {
+                // map the pages into the working set too: the demand check then sees them and the team does not fault on them
+                volatile char sink = 0;
+                for (size_t off = 0; off < n; off += 4096) {
+                    sink = p[off];
+                }
+                sink = p[n - 1];
+                (void) sink;
+            }
+        };
+        ahead = std::make_unique<moe_ahead::reader>(std::move(c));
+        LLAMA_LOG_WARN("%s: moe_hybrid: predicted read-ahead is on: %d layer(s) ahead are read in %d KiB chunks, %d experts per layer, %d fetch threads, router bias %s, queue correction %s, page touch %s; "
+                       "it waits for demand reads; the lean prefetch is off\n", __func__, ahead_h, ahead_chunk_kb, ahead_k, ahead_threads, has_bias ? "used" : "not used", ahead_correct ? "on" : "off",
+                       ahead_touch ? "on" : "off");
     }
 
     // expert frequencies: initial fill and tie-break
@@ -2564,6 +2672,11 @@ void moe_hybrid_engine::serve() {
                 pf_miss_in_set_reqs += nmiss;
                 pf_last[(size_t) il].tok = -1;
             }
+            if (ahead) {
+                // predicted and read at arrival: the read runs while this layer is computed
+                ahead->score(il, pf_tok_no, (const int32_t *) m->ids, nmiss);
+                ahead->post(il, pf_tok_no, (const float *) m->x, map.data());
+            }
         }
         // the other rows of a verify step post their requests for the same layer with the same launch: serve the ones already posted in the same job
         int     grp[GGML_MOE_HYBRID_MAX_WIDTH];
@@ -2606,6 +2719,50 @@ void moe_hybrid_engine::serve() {
             }
             pool_wait_us += moe_hybrid_us(tp);
             pool_n_req++;
+        }
+        if (err == 0 && miss_read_min > 0 && g1_slots == 0) {
+            // the distinct experts of the served rows
+            int32_t ids[moe_lean::MAX_U], cold[moe_lean::MAX_U];
+            int     n = 0;
+            for (int r = -1; r < ng; ++r) {
+                const ggml_moe_hybrid_mailbox * mr = r < 0 ? m : mbs[grp[r]];
+                for (int i = 0; i < mr->nmiss; ++i) {
+                    const int32_t e = mr->ids[i];
+                    if (n < moe_lean::MAX_U && std::find(ids, ids + n, e) == ids + n) {
+                        ids[n++] = e;
+                    }
+                }
+            }
+            if (n >= miss_read_min) {
+                const moe_lean::layer_banks & lb = lean_lb[(size_t) il];
+                const auto tm = moe_clock::now();
+                const int  nc = moe_miss_read::not_resident(lb, ids, n, cold);
+                mr_check_us += moe_hybrid_us(tm);
+                mr_checked++;
+                if (nc < 0) {
+                    mr_fail++;
+                } else {
+                    mr_cold += nc;
+                    if (nc >= miss_read_min) {
+                        llama_memory_ranges ranges;
+                        for (int i = 0; i < nc; ++i) {
+                            moe_miss_read::add_ranges(lb, cold[i], ranges);
+                            mr_bytes += lb.up.expert_bytes + lb.gate.expert_bytes + lb.down.expert_bytes;
+                        }
+                        const auto tr = moe_clock::now();
+                        if (ahead) {
+                            ahead->demand_begin();     // the read-ahead waits: this read goes first
+                        }
+                        llama_prefetch(std::move(ranges));
+                        if (ahead) {
+                            ahead->demand_end();
+                        }
+                        mr_read_us += moe_hybrid_us(tr);
+                        mr_calls++;
+                        mr_read += nc;
+                    }
+                }
+            }
         }
         bool pf_job = false;
         if (err == 0 && lean_mode == 1 && g1_slots > 0) {
@@ -3759,6 +3916,9 @@ void moe_hybrid_engine::shutdown() {
         wake();
         th.join();
     }
+    if (ahead) {
+        ahead->stop();      // it reads the model's mapping
+    }
     if (dma_th.joinable()) {
         {
             std::lock_guard<std::mutex> lk(dma_mtx);
@@ -3850,6 +4010,30 @@ void moe_hybrid_engine::shutdown() {
                                lean_pf_k, (long long) pf_trig, (long long) pf_skipped, pf_trig ? pf_post_sum/pf_trig : 0.0, (long long) pf_issued, (long long) pf_useful,
                                pf_issued ? (double) pf_useful/pf_issued : 0.0, (long long) pf_req_with_set, (long long) pf_req_hit,
                                pf_miss_in_set_reqs ? (double) pf_useful/pf_miss_in_set_reqs : 0.0, (long long) pf_miss_in_set_reqs, n_tokens ? (double) pf_useful/n_tokens : 0.0);
+            }
+            if (ahead) {
+                const moe_ahead::stats a = ahead->get();
+                LLAMA_LOG_INFO("moe_hybrid: predicted read-ahead (%d ahead read, %d per layer): %lld tasks (%lld dropped, %.1f us to predict); %lld experts queued, %lld read completely, %lld dropped "
+                               "because their layer asked first, %lld already queued or read; %lld chunks (%.1f us each), %.2f GB; %lld checks failed\n",
+                               ahead_h, ahead_k, (long long) a.tasks, (long long) a.dropped, a.tasks ? a.predict_us/a.tasks : 0.0, (long long) a.queued, (long long) a.fetched, (long long) a.cancelled,
+                               (long long) a.already, (long long) a.chunks, a.chunks ? a.read_us/a.chunks : 0.0, (double) a.bytes/1e9, (long long) a.absent_fail);
+                LLAMA_LOG_INFO("moe_hybrid: read-ahead against demand: %lld experts needed from the host, %lld read ahead completely and %lld partly before their layer asked; %lld demand reads "
+                               "(%.1f us each)\n", (long long) a.needed, (long long) a.needed_fetched, (long long) a.needed_partial, (long long) a.demands, a.demands ? a.demand_us/a.demands : 0.0);
+                LLAMA_LOG_INFO("moe_hybrid: queue correction %s: %lld queued experts chosen again by a newer prediction (%.3f of them needed), %lld removed (%.3f of them needed after all); "
+                               "%lld requests held the queue for chunks in flight\n", ahead_correct ? "on" : "off", (long long) a.confirmed, a.confirmed ? (double) a.confirmed_needed/a.confirmed : 0.0,
+                               (long long) a.removed, a.removed ? (double) a.removed_needed/a.removed : 0.0, (long long) a.held);
+                for (int h = 0; h < moe_ahead::MAX_H; ++h) {
+                    const moe_ahead::horizon_stats & s = a.h[h];
+                    LLAMA_LOG_INFO("moe_hybrid: ahead %d: %lld predictions, %lld scored; precision %.3f (%lld of %lld chosen were needed), coverage %.3f (of %lld needed), %.3f of the hits read in time\n",
+                                   h + 1, (long long) s.predicted, (long long) s.requests, s.chosen ? (double) s.hits/s.chosen : 0.0, (long long) s.hits, (long long) s.chosen,
+                                   s.needed ? (double) s.hits/s.needed : 0.0, (long long) s.needed, s.hits ? (double) s.hits_fetched/s.hits : 0.0);
+                }
+            }
+            if (miss_read_min > 0) {
+                LLAMA_LOG_INFO("moe_hybrid: batched read of missing experts (>= %d): %lld requests checked (%.1f us each), %lld experts not in memory (%.2f per checked request), "
+                               "%lld calls (%.1f us each) for %lld experts, %.2f GB; %lld checks failed\n",
+                               miss_read_min, (long long) mr_checked, mr_checked ? mr_check_us/mr_checked : 0.0, (long long) mr_cold, mr_checked ? (double) mr_cold/mr_checked : 0.0,
+                               (long long) mr_calls, mr_calls ? mr_read_us/mr_calls : 0.0, (long long) mr_read, (double) mr_bytes/1e9, (long long) mr_fail);
             }
             if (lean_prof && lean_stats.n > 0) {
                 LLAMA_LOG_INFO("moe_hybrid: lean team stages (thread 0's view, mean per request over %lld requests, us): quantize x %.2f, up+gate %.2f, swiglu+quantize %.2f, down+sum %.2f\n",
