@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Verdicts of the deterministic equality arms (tools/pool/run-equality.sh).
 
-  python tools/pool/eq-check.py OUTDIR
+  python tools/pool/eq-check.py OUTDIR [--only-present]
 
 A pair that must be equal has equal "steps" (token, logprob and top-5 list of every generated token) for every prompt; a pair with a deliberately wrong expert source must differ.
-Also prints, per arm, the number of passes and the expert-reuse lines of the server log. Exit 1 if a verdict is not the expected one or a file is missing.
+Also prints, per arm, the number of passes and the expert-reuse lines of the server log. Exit 1 if a verdict is not the expected one or a file is missing
+(--only-present: pairs whose arm directory was not run are listed as not run and do not fail).
 """
 import json
 import os
@@ -30,6 +31,7 @@ def load(out, arm):
 
 def main():
     out = sys.argv[1]
+    only = "--only-present" in sys.argv[2:]
     arms = sorted({x for p in PAIRS for x in p[:2]})
     rc = 0
     for arm in arms:
@@ -44,8 +46,9 @@ def main():
     for a, b, equal, what in PAIRS:
         A, B = load(out, a), load(out, b)
         if A is None or B is None:
-            print("MISSING  %-28s %-28s %s" % (a, b, what))
-            rc = 1
+            absent = only and not (os.path.isdir(os.path.join(out, a)) and os.path.isdir(os.path.join(out, b)))
+            print("%-8s %-28s %-28s %s" % ("not run" if absent else "MISSING", a, b, what))
+            rc |= 0 if absent else 1
             continue
         keys = sorted(A)
         same = {k: k in B and A[k]["steps"] == B[k]["steps"] and len(A[k]["steps"]) > 0 for k in keys}

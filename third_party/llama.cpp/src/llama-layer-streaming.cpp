@@ -2292,6 +2292,9 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
         }
     }
     size_t member_i = 0;
+    // T-POOL-01 per-bank accounting (LLAMA_LM_REUSE_LOG=1): host bytes actually submitted, card bytes gathered, resident experts of the table
+    int64_t bank_host = 0, bank_card = 0, bank_bytes = 0;
+    int     bank_res  = -1;
 
     // T-GPLR-53: the recon sample carries the generation of the copy it brackets,
     // not the slot's pre-increment one, so recon_attr joins copy_submit / copy_complete.
@@ -2349,6 +2352,9 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
                         *staged_out = staging_off;
                         return false;
                     }
+                    if (e > run) {
+                        bank_host += (int64_t) ((size_t) (e - run)*slice);
+                    }
                     if (e < n_e) {
                         card_dst.push_back((char *) dst_t->data + (size_t) e*slice);
                         card_src.push_back(card);
@@ -2361,12 +2367,17 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
                 }
                 (inplace ? lm_inplace_bytes : lm_card_bytes) += (int64_t) (card_dst.size()*slice);     // T-POOL-04: in place nothing moves
                 lm_host_bytes += (int64_t) (bytes - card_dst.size()*slice);
+                bank_card  += (int64_t) (card_dst.size()*slice);
+                bank_bytes += (int64_t) bytes;
+                bank_res    = std::max(bank_res, (int) std::count_if(itr->second.begin(), itr->second.end(), [](const void * c) { return c != nullptr; }));
                 staging_off += bytes;
                 continue;
             }
         }
         if (lm_resident != nullptr) {
             lm_host_bytes += (int64_t) bytes;
+            bank_host     += (int64_t) bytes;
+            bank_bytes    += (int64_t) bytes;
         }
         if (span33 != nullptr && !span_dead33) {
             if (span_src33 == nullptr) {
@@ -2407,6 +2418,13 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
                                              remap.data(), (int) remap.size());
     }
     recon_end_bank();
+    if (lm_resident != nullptr) {
+        static const bool bank_log = getenv("LLAMA_LM_REUSE_LOG") != nullptr;
+        if (bank_log) {
+            LLAMA_LOG_WARN("%s: lm-prefill: reuse bank %d: %d resident experts, card %lld B, host %lld B, bank %lld B%s\n", __func__, il, bank_res, (long long) bank_card,
+                           (long long) bank_host, (long long) bank_bytes, inplace ? " (in place)" : "");
+        }
+    }
     *staged_out = staging_off;
     if (pace_on) {
         paced_pieces_last  = pace_issued;

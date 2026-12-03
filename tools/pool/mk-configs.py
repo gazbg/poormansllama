@@ -46,6 +46,12 @@ arms = {
     "pool-inplace":        (a.new_bin, POOL, INPLACE),
     "pool-frozen-inplace": (a.new_bin, POOL + FROZEN, INPLACE),
     "pool-frozen-inplace-corrupt": (a.new_bin, POOL + FROZEN, dict(INPLACE, LLAMA_LM_REUSE_CORRUPT="1")),
+    "base-soak":           (a.base_bin, [], {"LLAMA_HYBRID_FREE_WATCH_MS": "50"}),
+    "pool-soak":           (a.new_bin, POOL, {"LLAMA_HYBRID_FREE_WATCH_MS": "50"}),
+    "base-mt":             (a.base_bin, ["--lm-prefill-prearm", "auto"], {}),
+    "pool-mt":             (a.new_bin, POOL + ["--lm-prefill-prearm", "auto"], {}),
+    "reuse-frozen-banklog": (a.new_bin, FROZEN, dict(REUSE, LLAMA_LM_REUSE_LOG="1")),
+    "pool-banklog":        (a.new_bin, POOL, {"LLAMA_LM_REUSE_LOG": "1"}),
     "pool-verify":         (a.new_bin, POOL, {"LLAMA_MOE_HYBRID_RESIZE_VERIFY": "1", "LLAMA_HYBRID_SLACK_MIB": "0", "LLAMA_HYBRID_REGROW_STRESS": "3"}),
 }
 

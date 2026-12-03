@@ -9,7 +9,7 @@ for a in "$@"; do
   i=$((i + 1))
   ac=$(python -I -c "import importlib.util as u; s=u.spec_from_file_location('r','tools/run-tg-arms.py'); m=u.module_from_spec(s); s.loader.exec_module(m); print(m.power_state())")
   case "$ac" in *"'ac_line': 'mains'"*) ;; *) echo "REFUSING session $i: not on mains power ($ac)"; exit 1 ;; esac
-  bin=build/pool/bin-new; waive=0
+  bin=${NEWBIN:-build/pool/bin-new2}; waive=0
   case $a in base*) bin=build/pool/bin-base; waive=1;; esac
   tag="spd$(basename "$out")-$i-$a"
   tools/pool/arm.sh "$tag" "$bin" "$waive" "tools/pool/bench.py run --config build/pool/cfg/cfg-$a.json --out $out/$i-$a --prompt $P:1100 --prompt $P:4096 --prompt $P:24000 --prompt $P:50000 --reps 4 --n-predict $np --extra-arg=--ctx-checkpoints --extra-arg=0" > /dev/null
