@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include <unordered_map>
 #include <vector>
 
 struct llm_graph_context;
@@ -66,6 +67,25 @@ void llama_moe_hybrid_stash_poll_impl(bool force_release);
 int64_t llama_moe_hybrid_avail_phys_impl();
 int64_t llama_moe_hybrid_total_phys_impl();     // the machine's installed physical memory in bytes, -1 when unknown
 bool llama_moe_hybrid_layer_map_impl(std::vector<int> & eng_of_abs_out);   // absolute layer -> engine layer (-1: dense)
+
+// T-POOL-01: the experts that the expert cache holds, keyed by the host bank tensor they are a copy of (the three routed-expert banks of every MoE layer); entry e is the device
+// address of expert e's slice, or nullptr. Only published slots are listed (their copy has completed), and every submitted copy into the cache is waited for first. Valid until
+// the next decode step or cache resize (hold the cache meanwhile). *n_experts_out: the number of resident (layer, expert) units. False without exactly one engine.
+bool llama_moe_hybrid_resident_impl(std::unordered_map<const ggml_tensor *, std::vector<const void *>> & out, int64_t * n_experts_out);
+// while held, a cache resize is refused (and logged): a resize frees the buffers that a layer-major pass copies from
+void llama_moe_hybrid_hold_cache_impl(bool on);
+// --hybrid-moe-pool (T-POOL-03, docs/plans/unified-expert-pool-plan.md 2.3/2.4): the slot window of a layer-major pass inside the expert pool. Window slot s is the units
+// [s x n_expert, (s + 1) x n_expert) in expert order. enter: the decode cache moves above the window and keeps as many slots per layer (never more than it has) as leaves
+// need_free_bytes of device memory free (to_min: min_slots); experts on the device stay there; false (nothing changed) when min_slots does not. bind: where window slot s
+// holds a package member of host bank `host_bank`. leave: the window rejoins the cache; its units stay mapped until the next resize (compact_now: at once).
+bool llama_moe_hybrid_pool_active_impl();
+// whether a layer-major pass can put its slot window into the pool (T-POOL-04: only when all expert banks of the model have the same shape, i.e. the pool has one class)
+bool llama_moe_hybrid_pool_window_ok_impl();
+bool llama_moe_hybrid_window_enter_impl(int window_slots, int64_t need_free_bytes, int min_slots, bool to_min, int * slots_before, int * slots_after);
+bool llama_moe_hybrid_window_bind_impl(const ggml_tensor * host_bank, int window_slot, ggml_backend_buffer_t * buf, void ** addr);
+void llama_moe_hybrid_window_leave_impl(bool compact_now);
+// T-POOL-04: called before leave by a pass that completed: window slot s still holds the whole bank of the layer whose host up bank is slot_up_bank[s] (nullptr: nothing)
+void llama_moe_hybrid_window_keep_impl(const ggml_tensor * const * slot_up_bank, int n);
 
 bool llama_moe_hybrid_make_room_impl(int64_t need_free_bytes, int64_t slack_bytes, int min_slots, bool * shrunk);
 

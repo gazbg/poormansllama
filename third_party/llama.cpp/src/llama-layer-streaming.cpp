@@ -67,6 +67,26 @@
 #include <system_error>
 #include <thread>
 
+// T-POOL-01: defined in ggml-cuda/moe-hybrid.cu (not declared in ggml-cuda.h, see there)
+extern "C" {
+#ifdef _WIN32
+__declspec(dllimport)
+#endif
+void ggml_backend_cuda_gather_slices(ggml_backend_t backend, int stream_no, void * const * dsts, const void * const * srcs, size_t len, size_t count);
+#ifdef _WIN32
+__declspec(dllimport)
+#endif
+bool ggml_backend_cuda_set_expert_remap(const ggml_tensor * bank, const int32_t * map);     // ggml-cuda/mmid.cu
+#ifdef _WIN32
+__declspec(dllimport)
+#endif
+void ggml_backend_cuda_clear_expert_remap();
+#ifdef _WIN32
+__declspec(dllimport)
+#endif
+void ggml_backend_cuda_write_expert_remap(ggml_backend_t backend, int stream_no, int32_t * dst, const int32_t * values, int n);     // ggml-cuda/moe-hybrid.cu
+}
+
 // ---------------------------------------------------------------------------
 // T-GPLR-01: common package-descriptor plumbing.
 //
@@ -2088,6 +2108,44 @@ void llama_layer_streaming::ls_unregister_slot_source(llama_layer_streaming_slot
 // (legacy path, byte-identical). Returns false on a member/descriptor
 // mismatch (the caller owns the pool release and the error surface in that
 // case); *staged_out always receives the staged byte count.
+// T-POOL-04: the expert remap of one bundle in a pool window read in place: remap[e] is the expert offset from a bank's window data at which the matmul reads expert e, which is e (the
+// window, where the host copy goes) or the offset of the cache unit that holds the expert already; all members of the bundle must agree. False: this layer cannot be read in place
+static bool ls_inplace_remap(const std::unordered_map<const ggml_tensor *, std::vector<const void *>> & resident, const llama_ls_package & pkg, llama_layer & bundle,
+                             std::vector<int32_t> & remap) {
+    bool first = true;
+    for (const auto & m : pkg.members) {
+        const ggml_tensor * src = m.src;
+        const ggml_tensor * dst = src != nullptr ? ls_dst(bundle, m) : nullptr;
+        if (src == nullptr || dst == nullptr) {
+            continue;
+        }
+        const auto it = resident.find(src);
+        if (it == resident.end() || src->ne[3] != 1 || (int64_t) it->second.size() != src->ne[2] || dst->nb[2] != src->nb[2] || (int64_t) remap.size() != src->ne[2]) {
+            return false;
+        }
+        const ptrdiff_t slice  = (ptrdiff_t) dst->nb[2];
+        const int64_t   blocks = (int64_t) (dst->nb[2]/ggml_type_size(dst->type));     // the kernels index the weights in 32 bits, in blocks
+        for (size_t e = 0; e < remap.size(); ++e) {
+            int32_t      at   = (int32_t) e;
+            const void * card = it->second[e];
+            if (card != nullptr) {
+                const ptrdiff_t off = (const char *) card - (const char *) dst->data;
+                if (off < 0 || off % slice != 0 || (int64_t) (off/slice + 1)*blocks >= INT32_MAX) {
+                    return false;
+                }
+                at = (int32_t) (off/slice);
+            }
+            if (first) {
+                remap[e] = at;
+            } else if (remap[e] != at) {
+                return false;
+            }
+        }
+        first = false;
+    }
+    return !first;
+}
+
 bool llama_layer_streaming::stage_members(ggml_backend_t backend,
                                           const llama_ls_package & pkg,
                                           llama_layer & bundle,
@@ -2129,6 +2187,26 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
             span33 = nullptr;
         }
     }
+    if (lm_resident != nullptr || lm_window_bind) {
+        span33 = nullptr;   // T-POOL-01/03: a bank with resident experts, or one in pool units, is staged slice range by slice range
+    }
+    // T-POOL-04: a pool window read in place: the experts that the cache holds stay in their units, the window gets the others only
+    std::vector<int32_t> remap;
+    bool                 inplace = false;
+    if (lm_window_inplace) {
+        if (slot.n_remap <= 0 || !slot.buf_remap) {
+            error_msg = "in place: the slot of logical layer " + std::to_string(il) + " has no expert remap";
+            *staged_out = 0;
+            return false;
+        }
+        remap.resize((size_t) slot.n_remap);
+        inplace = lm_inplace_now && lm_resident != nullptr && ls_inplace_remap(*lm_resident, pkg, bundle, remap);
+        if (!inplace) {
+            for (size_t e = 0; e < remap.size(); ++e) {
+                remap[e] = (int32_t) e;
+            }
+        }
+    }
     char * span_src33 = nullptr;
     size_t span_staged33 = 0;
     bool   span_dead33 = false;
@@ -2157,9 +2235,10 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
     uint32_t pace_issued  = 0;      // pieces issued for this bank (the ring index counts across the members)
     double   pace_wait_us = 0.0;    // host time spent waiting for the event of piece i - window
     const bool pace_on = paced && pp_copy_piece_bytes > 0 && !pace_ev.empty();
-    auto submit = [&](ggml_tensor * dst_t, const void * src_p, size_t bytes) -> bool {
+    // `bytes` of the member starting at its byte offset `base`
+    auto submit_range = [&](ggml_tensor * dst_t, const void * src_p, size_t base, size_t bytes) -> bool {
         if (!pace_on || bytes <= pp_copy_piece_bytes) {
-            return issue_range(dst_t, src_p, 0, bytes);
+            return issue_range(dst_t, src_p, base, bytes);
         }
         const uint32_t win = (uint32_t) pace_ev.size();
         for (size_t off = 0; off < bytes; off += pp_copy_piece_bytes) {
@@ -2170,13 +2249,16 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
                 ggml_backend_event_synchronize((ggml_backend_event_t) pace_ev[pace_issued % win]);
                 pace_wait_us += (double) (ggml_time_us() - tw0);
             }
-            if (!issue_range(dst_t, src_p, off, len)) {
+            if (!issue_range(dst_t, src_p, base + off, len)) {
                 return false;
             }
             ls_stage_record(pace_ev[pace_issued % win]);
             pace_issued++;
         }
         return true;
+    };
+    auto submit = [&](ggml_tensor * dst_t, const void * src_p, size_t bytes) -> bool {
+        return submit_range(dst_t, src_p, 0, bytes);
     };
 
     // T-DV-07: the bank straight from the model files into the pinned staging buffer (the reader lays the members out itself; staging_off still counts the bytes)
@@ -2249,6 +2331,43 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
             memcpy(staging + staging_off, src_t->data, bytes);
             copy_src = staging + staging_off;
         }
+        if (lm_resident != nullptr) {
+            const auto itr = lm_resident->find(src_t);
+            if (itr != lm_resident->end() && src_t->ne[3] == 1 && (int64_t) itr->second.size() == src_t->ne[2] && dst_t->nb[2] == src_t->nb[2]) {
+                // T-POOL-01: experts that are on the card come from the card (one gather), the runs between them from the host
+                const size_t  slice = src_t->nb[2];
+                const int64_t n_e   = src_t->ne[2];
+                std::vector<void *>       card_dst;
+                std::vector<const void *> card_src;
+                int64_t run = 0;    // first expert of the current run of host experts
+                for (int64_t e = 0; e <= n_e; ++e) {
+                    const void * card = e < n_e ? itr->second[(size_t) e] : nullptr;
+                    if (e < n_e && card == nullptr) {
+                        continue;
+                    }
+                    if (e > run && !submit_range(dst_t, copy_src, (size_t) run*slice, (size_t) (e - run)*slice)) {
+                        *staged_out = staging_off;
+                        return false;
+                    }
+                    if (e < n_e) {
+                        card_dst.push_back((char *) dst_t->data + (size_t) e*slice);
+                        card_src.push_back(card);
+                    }
+                    run = e + 1;
+                }
+                if (!card_dst.empty() && !inplace) {
+                    // on the same stream as the host copies, so the bank's events cover the gather
+                    ggml_backend_cuda_gather_slices(pp_copy_overlap ? backend_compute : backend, pp_copy_overlap ? 1 : 0, card_dst.data(), card_src.data(), slice, card_dst.size());
+                }
+                (inplace ? lm_inplace_bytes : lm_card_bytes) += (int64_t) (card_dst.size()*slice);     // T-POOL-04: in place nothing moves
+                lm_host_bytes += (int64_t) (bytes - card_dst.size()*slice);
+                staging_off += bytes;
+                continue;
+            }
+        }
+        if (lm_resident != nullptr) {
+            lm_host_bytes += (int64_t) bytes;
+        }
         if (span33 != nullptr && !span_dead33) {
             if (span_src33 == nullptr) {
                 span_src33 = (char *) copy_src;
@@ -2281,6 +2400,11 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
     if (span_src33 != nullptr) {
         if (!submit(span33, span_src33, span_staged33)) { *staged_out = staging_off; return false; }
         span_src33 = nullptr;
+    }
+    if (lm_window_inplace) {
+        // on the stream of the copies, so the bank's events cover it
+        ggml_backend_cuda_write_expert_remap(pp_copy_overlap ? backend_compute : backend, pp_copy_overlap ? 1 : 0, (int32_t *) ggml_backend_buffer_get_base(slot.buf_remap.get()),
+                                             remap.data(), (int) remap.size());
     }
     recon_end_bank();
     *staged_out = staging_off;
@@ -8605,6 +8729,61 @@ bool llama_layer_streaming::lm_alloc_slots() {
     ggml_backend_buffer_type_t buft_cuda = ggml_backend_cuda_buffer_type(device);
     for (int s = 0; s < n_slots; ++s) {
         auto & slot = slots[s];
+        if (lm_window_bind) {
+            // T-POOL-03: the window is units of the hybrid expert pool: every bundle of the slot is bound there, member by member, in expert order
+            if (slot.buf || bank_reader) {
+                error_msg = "lm_alloc_slots: a pool window needs slots without buffers of their own and no bank reader";
+                return false;
+            }
+            for (auto & kv : slot.layers) {
+                const int il = kv.first;
+                if (is_cpu_leg(il)) {
+                    continue;
+                }
+                for (const auto & m : pkg_cache.at(il).members) {
+                    ggml_tensor * t = ls_dst(kv.second, m);
+                    if (t == nullptr) {
+                        continue;
+                    }
+                    ggml_backend_buffer_t buf  = nullptr;
+                    void *                addr = nullptr;
+                    if (m.src == nullptr || !lm_window_bind(m.src, s, &buf, &addr)) {
+                        error_msg = "lm_alloc_slots: no pool unit for a package member of layer " + std::to_string(il);
+                        return false;
+                    }
+                    t->buffer = nullptr;
+                    t->data   = nullptr;
+                    if (ggml_backend_tensor_alloc(buf, t, addr) != GGML_STATUS_SUCCESS) {
+                        error_msg = "lm_alloc_slots: failed to bind a tensor of layer " + std::to_string(il) + " in the expert pool";
+                        return false;
+                    }
+                    if (lm_window_inplace) {
+                        // T-POOL-04: one expert remap per window slot, registered for every bank bound there (the layers of a slot share the window's data pointers)
+                        if (!slot.buf_remap) {
+                            const int n = (int) t->ne[2];
+                            slot.buf_remap.reset(ggml_backend_buft_alloc_buffer(buft_cuda, (size_t) n*sizeof(int32_t)));
+                            if (!slot.buf_remap) {
+                                error_msg = "lm_alloc_slots: failed to allocate the expert remap of slot " + std::to_string(s);
+                                return false;
+                            }
+                            slot.n_remap = n;
+                            std::vector<int32_t> identity((size_t) n);
+                            for (int e = 0; e < n; ++e) {
+                                identity[(size_t) e] = e;
+                            }
+                            ggml_backend_cuda_write_expert_remap(backend_copy, 0, (int32_t *) ggml_backend_buffer_get_base(slot.buf_remap.get()), identity.data(), n);
+                            ggml_backend_synchronize(backend_copy);
+                        }
+                        lm_remap_on = true;
+                        if (t->ne[2] != slot.n_remap || !ggml_backend_cuda_set_expert_remap(t, (const int32_t *) ggml_backend_buffer_get_base(slot.buf_remap.get()))) {
+                            error_msg = "lm_alloc_slots: the expert bank of layer " + std::to_string(il) + " cannot be read in place";
+                            return false;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if (slot.buf) {
             continue;
         }
@@ -8662,8 +8841,20 @@ bool llama_layer_streaming::lm_alloc_slots() {
 void llama_layer_streaming::lm_release_slots() {
     af_wait_idle();
     ls_stage_drain();
+    if (lm_remap_on) {
+        // T-POOL-04: the graphs that read through the remaps are done before they go
+        if (backend_compute != nullptr) {
+            ggml_backend_synchronize(backend_compute);
+        }
+        ggml_backend_cuda_clear_expert_remap();
+        lm_remap_on = false;
+    }
+    lm_window_inplace = false;
+    lm_inplace_now    = false;
     for (auto & slot : slots) {
         slot.buf.reset();
+        slot.buf_remap.reset();
+        slot.n_remap = 0;
         if (!bank_reader) {
             slot.buf_staging.reset();     // T-DV-07: the bank reader's pinned staging stays for the next pass
         }

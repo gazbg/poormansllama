@@ -1700,6 +1700,33 @@ private:
 #endif
             SRV_INF("hybrid-moe: expert team of %s threads\n", n.c_str());
         }
+        if (params.hybrid_moe_pool) {
+            const char * why = nullptr;
+            if (!params.hybrid_moe) {
+                why = "--hybrid-moe-pool needs --hybrid-moe";
+            } else if (params.gpu_instances > 1) {
+                why = "--hybrid-moe-pool does not work with --gpu-instances";
+            } else if (!params.hybrid_moe_gpu1.empty()) {
+                why = "--hybrid-moe-pool does not work with --hybrid-moe-gpu1 (a second expert tier)";
+            } else {
+                for (const char * name : { "LLAMA_HYBRID_STASH", "LLAMA_HYBRID_MANIFEST" }) {
+                    if (const char * v = std::getenv(name); v != nullptr && atoi(v) != 0) {
+                        why = "--hybrid-moe-pool does not work with LLAMA_HYBRID_STASH / LLAMA_HYBRID_MANIFEST";
+                    }
+                }
+            }
+            if (why != nullptr) {
+                SRV_ERR("%s\n", why);
+                return false;
+            }
+            // read by the hybrid engine when it is created (with the model below)
+#if defined(_WIN32)
+            _putenv_s("LLAMA_MOE_HYBRID_UPOOL", "1");
+#else
+            setenv("LLAMA_MOE_HYBRID_UPOOL", "1", 1);
+#endif
+            SRV_INF("%s", "hybrid-moe: the expert cache is one pool of expert units (--hybrid-moe-pool)\n");
+        }
         if (params.hybrid_moe && params.hybrid_moe_prefill_free_all) {
             // read by the hybrid engine when a layer-major pass starts (after the model is loaded)
 #if defined(_WIN32)

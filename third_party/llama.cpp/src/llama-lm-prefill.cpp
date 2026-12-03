@@ -63,9 +63,17 @@
 
 // set by llama-hybrid-api.cpp when the VRAM expert cache exists: begin = make room for `need_bytes` (false: cannot, the pass is not run), end = give the room back
 bool (*llama_lm_vram_hook)(llama_context * ctx, int64_t need_bytes, int begin) = nullptr;
+// T-POOL-03 (--hybrid-moe-pool): the same for a pass whose slot window lives in the expert pool (need_bytes without the window). begin = 1: take a window of `window_slots` banks (false:
+// cannot); 0: give it back; 2: give it back and release its memory at once; -1: does this context's pass use the pool
+bool (*llama_lm_window_hook)(llama_context * ctx, int64_t need_bytes, int window_slots, int begin) = nullptr;
 
 int64_t llama_moe_hybrid_trim_working_set_impl();   // llama-moe-hybrid.cpp
 int64_t llama_moe_hybrid_avail_phys_impl();         // llama-moe-hybrid.cpp
+bool llama_moe_hybrid_resident_impl(std::unordered_map<const ggml_tensor *, std::vector<const void *>> & out, int64_t * n_experts_out);   // llama-moe-hybrid.cpp
+void llama_moe_hybrid_hold_cache_impl(bool on);     // llama-moe-hybrid.cpp
+bool llama_moe_hybrid_window_bind_impl(const ggml_tensor * host_bank, int window_slot, ggml_backend_buffer_t * buf, void ** addr);     // llama-moe-hybrid.cpp
+void llama_moe_hybrid_window_keep_impl(const ggml_tensor * const * slot_up_bank, int n);     // llama-moe-hybrid.cpp
+bool llama_moe_hybrid_pool_active_impl();     // llama-moe-hybrid.cpp
 
 // set by llama-hybrid-api.cpp when the expert cache is seeded from the prompt (G31s): fills in the callback that reads the router's top-k of a piece and returns true when seeding is on.
 // The pass installs it on the pieces of the batch's last chunk, so the tokens that precede the first generated one seed the cache although no ordinary decode ever sees them.
@@ -512,6 +520,97 @@ static bool lm_log_on() {
     return on;
 }
 
+// T-POOL-01 (LLAMA_LM_REUSE_RESIDENT=1): the banks are staged with the experts that the hybrid expert cache already holds copied card to card instead of over PCIe. The cache is held (no resize)
+// from the moment its table is built until the copies out of it have completed. LLAMA_LM_REUSE_CORRUPT=1 (test of the equivalence check): in every bank one resident expert's source is
+// another resident expert's slice.
+static bool lm_reuse_on() {
+    static const bool on = getenv("LLAMA_LM_REUSE_RESIDENT") != nullptr && atoi(getenv("LLAMA_LM_REUSE_RESIDENT")) != 0;
+    return on;
+}
+
+// T-POOL-04 (LLAMA_LM_POOL_INPLACE=1): in a pool window the resident experts are not copied into the window: the matmul reads them from their cache units (expert remap). Only the banks
+// staged inside a decode: the idle-time preparation releases the cache afterwards, which could then move the units under its staged banks, so it copies them like any other
+static bool lm_inplace_wanted(const llama_model & model) {
+    static const bool on = getenv("LLAMA_LM_POOL_INPLACE") != nullptr && atoi(getenv("LLAMA_LM_POOL_INPLACE")) != 0;
+    if (!on) {
+        return false;
+    }
+    for (const auto & l : model.layers) {
+        for (const ggml_tensor * t : { l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps }) {
+            if (t != nullptr && !ggml_is_quantized(t->type)) {
+                return false;     // only the quantized kernels read through the remap
+            }
+        }
+    }
+    return true;
+}
+
+// T-POOL: with the hybrid expert pool the pass takes the experts that are on the card from the pool whether or not LLAMA_LM_REUSE_RESIDENT asks for it
+static bool lm_reuse_wanted(const llama_lm_state & S) {
+    return lm_reuse_on() || S.pool_win || llama_moe_hybrid_pool_active_impl();
+}
+
+static bool lm_reuse_begin(llama_lm_state & S) {
+    if (!lm_reuse_wanted(S) || !S.ls || S.bank) {
+        return false;     // not asked for, or the banks come from the model files (V4.1, Laguna)
+    }
+    S.reuse.clear();
+    if (!llama_moe_hybrid_resident_impl(S.reuse, &S.reuse_n) || S.reuse_n == 0) {
+        S.reuse.clear();
+        return false;
+    }
+    static const bool corrupt = getenv("LLAMA_LM_REUSE_CORRUPT") != nullptr && atoi(getenv("LLAMA_LM_REUSE_CORRUPT")) != 0;
+    if (corrupt) {
+        for (auto & kv : S.reuse) {
+            const void ** first = nullptr;
+            for (const void *& p : kv.second) {
+                if (p == nullptr) {
+                    continue;
+                }
+                if (first == nullptr) {
+                    first = &p;
+                } else {
+                    *first = p;
+                    break;
+                }
+            }
+        }
+    }
+    llama_moe_hybrid_hold_cache_impl(true);
+    S.reuse_card0 = S.ls->lm_card_bytes.load();
+    S.reuse_host0 = S.ls->lm_host_bytes.load();
+    S.reuse_inplace0 = S.ls->lm_inplace_bytes.load();
+    S.ls->lm_resident = &S.reuse;
+    return true;
+}
+
+static void lm_reuse_end(llama_lm_state & S) {
+    if (!S.ls || S.ls->lm_resident == nullptr) {
+        return;
+    }
+    S.ls->lm_settle_staging();     // the copies out of the cache have completed: it may be resized again
+    S.ls->lm_resident = nullptr;
+    llama_moe_hybrid_hold_cache_impl(false);
+}
+
+// what the table holds and what the staging since lm_reuse_begin moved
+static void lm_reuse_log(const llama_lm_state & S) {
+    if (!S.ls || S.ls->lm_resident == nullptr || !lm_log_on()) {
+        return;
+    }
+    double table = 0.0, banks = 0.0;
+    for (const auto & kv : S.reuse) {
+        banks += (double) ggml_nbytes(kv.first);
+        for (const void * p : kv.second) {
+            table += p != nullptr ? (double) kv.first->nb[2] : 0.0;
+        }
+    }
+    LLAMA_LOG_WARN("lm-prefill: reuse: %lld resident experts in the cache (%.1f MiB of %.1f MiB of banks); staged %.1f MiB card to card and %.1f MiB from the host, read %.1f MiB in place%s\n",
+                   (long long) S.reuse_n, table/1048576.0, banks/1048576.0, (double) (S.ls->lm_card_bytes.load() - S.reuse_card0)/1048576.0,
+                   (double) (S.ls->lm_host_bytes.load() - S.reuse_host0)/1048576.0, (double) (S.ls->lm_inplace_bytes.load() - S.reuse_inplace0)/1048576.0,
+                   S.ls->lm_window_inplace ? " (in-place window)" : "");
+}
+
 // The context's memory as the pass sees it. Two shapes are served: the hybrid memory of the Qwen3.5/3.6 models (an attention cache and a recurrent cache) and the interleaved sliding-window memory of
 // flint (a base cache for the full-attention layers and a window cache for the others, no recurrent state). `attn` is the cache whose layout the plan checks and whose cells the pass forces to
 // c0 + position: the attention cache of the hybrid memory, the base cache of the window memory.
@@ -890,6 +989,12 @@ void llama_context::lm_sched_restore() {
     }
 }
 
+bool llama_context::lm_window_wanted() const {
+    const auto & S = *lm_state;
+    return llama_lm_window_hook != nullptr && !lm_follower && !S.bank && S.p.n_slots >= 1 && S.p.n_slots <= 8 &&
+           dynamic_cast<llama_memory_hybrid *>(memory.get()) != nullptr && llama_lm_window_hook(const_cast<llama_context *>(this), 0, S.p.n_slots, -1);
+}
+
 bool llama_context::lm_acquire(const llama_lm_plan & pl) {
     auto & S = *lm_state;
     int32_t wmax = 1;
@@ -911,6 +1016,15 @@ bool llama_context::lm_acquire(const llama_lm_plan & pl) {
         lm_release();
     }
     S.plan_depth = (int64_t) pl.p0 + pl.n;     // T-DV-08: the V4.1 compute buffer grows with the depth of the batch's last token
+    if (lm_window_wanted()) {
+        // T-POOL-03: the KV rows of the whole batch are committed before the window is taken, so that the cache size chosen for the pass accounts for them (a commit that needs memory
+        // shrinks the cache; the chunks' apply() would commit the same rows one chunk at a time)
+        const lm_mem_t m = lm_mem_of(memory.get());
+        if (m.attn != nullptr && m.attn->is_lazy()) {
+            const int64_t rows_end = (int64_t) pl.c0 + pl.n_old + pl.n;
+            m.attn->lazy_commit_rows((uint32_t) std::min<int64_t>(rows_end, (int64_t) m.attn->get_size()), this);
+        }
+    }
     return lm_acquire_n(pl.n, wmax, true);
 }
 
@@ -1057,7 +1171,9 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
             slot_bytes = std::max(slot_bytes, kv.second);
         }
     }
-    const int64_t slot_total = (int64_t) (slot_bytes + 4096) * P.n_slots;
+    // T-POOL-03: a window in the expert pool is taken from the pool (the window hook), not allocated: it is no part of the memory asked for here
+    S.pool_win = lm_window_wanted();
+    const int64_t slot_total = S.pool_win ? 0 : (int64_t) (slot_bytes + 4096) * P.n_slots;
     // a model with a sliding-window cache: one window mask per chunk of a segment (f16 [n_kv, chunk]; n_kv is at most the ring). A resumed pass starts with a short chunk, so one chunk more than
     // segment/ubatch can share a segment; two more are reserved.
     const lm_mem_t mem_ = lm_mem_of(memory.get());
@@ -1141,11 +1257,12 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
 
     auto * const vram_hook = lm_follower ? nullptr : llama_lm_vram_hook;     // H94: the follower's GPU has no hybrid expert cache
     static const int64_t dev_rows_env = getenv("LLAMA_LM_DEV_ROWS") != nullptr ? (int64_t) atoll(getenv("LLAMA_LM_DEV_ROWS")) : -1;
-    if (vram_hook != nullptr && !vram_hook(this, need, 1)) {
+    const auto take_room = [&]() { return S.pool_win ? llama_lm_window_hook(this, need, P.n_slots, 1) : vram_hook(this, need, 1); };
+    if ((S.pool_win || vram_hook != nullptr) && !take_room()) {
         bool made = false;
         if (P.free_main_sched != 0 && in_decode && !S.main_freed && !sched_need_reserve && sched) {
             lm_main_sched_free();
-            made = vram_hook(this, need, 1);
+            made = take_room();
             if (!made) {
                 lm_main_sched_back();
             }
@@ -1157,7 +1274,7 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
             return false;
         }
     }
-    if (vram_hook == nullptr) {
+    if (!S.pool_win && vram_hook == nullptr) {
         // no expert cache to shrink (dense models, MoE without the hybrid engine): the room has to exist already. A pass that runs out of device memory half way has changed the cache, and the
         // allocator of ggml does not survive a failed reservation, so the check is made BEFORE anything is touched
         // T-DV-08: LLAMA_LM_KEEP_FREE_MIB keeps that much device memory free while the pass runs (the crowded rule, e.g. 16000); the default margin is 96 MiB
@@ -1178,7 +1295,14 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
     S.free_pre   = lm_dev_free(P.device);
     S.slot_total = slot_total;
     S.cur_w      = wmax;
-    S.vram_hooked = vram_hook != nullptr;
+    S.vram_hooked = vram_hook != nullptr || S.pool_win;
+    if (S.pool_win) {
+        S.ls->lm_window_bind = llama_moe_hybrid_window_bind_impl;
+    } else {
+        S.ls->lm_window_bind = nullptr;
+    }
+    S.ls->lm_window_inplace = S.pool_win && lm_inplace_wanted(model);     // T-POOL-04: remaps for every pool window ...
+    S.ls->lm_inplace_now    = S.ls->lm_window_inplace && in_decode;       // ... read in place only for what is staged inside a decode
 
     S.slots_live = true;    // also for a window that is only partly allocated: lm_release frees what exists
     if (!S.ls->lm_alloc_slots()) {
@@ -1323,6 +1447,7 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
         S.dsv4_topk_max    = dsv4_topk_max;
         S.dsv4_cand_max    = dsv4_cand_max;
     }
+    S.pass_done    = false;
     S.t_acquire_us = ggml_time_us() - t_a0;
 
     // the pass runs on its own scheduler: its compute buffer is allocated by the pass and returned with it, and the context's persistent decode graphs keep the buffer they were planned on.
@@ -1384,9 +1509,22 @@ void llama_context::lm_release() {
     }
     S.sched_pp.reset();
     if (S.slots_live) {
+        if (S.pool_win && S.pass_done) {
+            // T-POOL-04: the banks the pass left in its window slots stay usable: the cache takes experts from them instead of the host
+            std::vector<const ggml_tensor *> left((size_t) S.p.n_slots, nullptr);
+            for (int s = 0; s < S.p.n_slots && s < (int) S.ls->slots.size(); ++s) {
+                const auto & slot = S.ls->slots[(size_t) s];
+                if (slot.logical_layer >= 0 && slot.logical_layer < (int) model.layers.size() && slot.generation > 0) {
+                    left[(size_t) s] = model.layers[(size_t) slot.logical_layer].ffn_up_exps;
+                }
+            }
+            llama_moe_hybrid_window_keep_impl(left.data(), (int) left.size());
+        }
         S.ls->lm_release_slots();
         S.slots_live = false;
     }
+    S.pass_done = false;
+    lm_reuse_end(S);    // T-POOL-01: the expert cache may be resized again (before the hook below)
     lm_ring_drop();     // T-RT-2: after the feed is idle (lm_release_slots waits), before the expert cache regrows
     S.slab.reset();
     // T-HS-1: the pinned host slab and the pinned host carries are per-pass scratch. Every row is written before a later piece reads it, inside the same pass (the embed piece
@@ -1425,9 +1563,14 @@ void llama_context::lm_release() {
         }
         reset_graph_reuse();
     }
+    if (S.vram_hooked && S.pool_win && S.main_freed) {
+        llama_lm_window_hook(this, 0, 0, 2);     // the context's compute buffers need the window's memory back now
+    }
     lm_main_sched_back();     // before the expert cache takes the room back
     const int64_t t_r1 = ggml_time_us();
-    if (S.vram_hooked && llama_lm_vram_hook != nullptr) {
+    if (S.vram_hooked && S.pool_win) {
+        llama_lm_window_hook(this, 0, 0, 0);
+    } else if (S.vram_hooked && llama_lm_vram_hook != nullptr) {
         llama_lm_vram_hook(this, 0, 0);
     }
     S.vram_hooked = false;
@@ -2377,6 +2520,18 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         }
     }
 
+    // T-POOL-01: the experts that the expert cache holds are copied from the card. The KV rows of the whole batch are committed first (a commit that needs memory shrinks the cache,
+    // which must not happen while the staging copies from it); the chunks' apply() would commit the same rows one chunk at a time.
+    if (lm_reuse_wanted(S) && !lm_follower && lm_role == 0 && lmem.swa == nullptr && lmem.dsv4 == nullptr && !S.bank) {
+        if (lmem.attn != nullptr && lmem.attn->is_lazy()) {
+            const int64_t rows_end = (int64_t) pl.c0 + pl.n_old + chunk_t0[n_chunks - 1] + pl.widths[n_chunks - 1];
+            lmem.attn->lazy_commit_rows((uint32_t) std::min<int64_t>(rows_end, (int64_t) lmem.attn->get_size()), this);
+        }
+        lm_reuse_end(S);
+        lm_reuse_begin(S);
+        S.ls->lm_inplace_now = S.ls->lm_window_inplace;     // T-POOL-04: inside the decode now, also for a pass prepared in the idle time (nothing is being staged at this point)
+    }
+
     for (int seg = 0; seg < n_segs; ++seg) {
         const int c0 = seg_first[(size_t) seg];
         const int c1 = seg_first[(size_t) seg + 1];
@@ -3226,6 +3381,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         LLAMA_LOG_WARN("lm-prefill: pass %lld: %d tokens at position %d in %d chunks / %d segments: %.3f s (%.0f t/s); embed %.0f ms, load wait %.0f ms, slot wait %.0f ms, head %.0f ms, %lld launches: build %.0f ms, alloc %.0f ms, inputs %.0f ms, compute %.0f ms (sum), recurrent prep %lld, hop wait %.0f ms, hop copy %.0f ms, first layer at %.0f ms\n",
                        (long long) S.n_pass, (int) pl.n, (int) pl.p0, n_chunks, n_segs, wall_s, (double) pl.n/wall_s, t_embed/1e3, t_loadwait/1e3, t_slotwait/1e3, t_head/1e3, (long long) n_launch,
                        t_build/1e3, t_alloc/1e3, t_inputs/1e3, t_compute/1e3, (long long) n_recurrent_prep, t_hopwait/1e3, t_hopcopy/1e3, t_first/1e3);
+        lm_reuse_log(S);
         if (S.hslab_on) {
             LLAMA_LOG_WARN("lm-prefill: row store: %lld rows, %lld on the device (%.1f MiB, copies %.0f ms), from row %lld in the host slab (%.1f MiB pinned), host copies %.0f ms; pipelined %s (%lld pieces, waited %.0f ms)\n",
                            (long long) S.hslab_rows, (long long) S.drows, (double) S.slab_extra/1048576.0, t_d2d/1e3, (long long) S.hrow0,
@@ -3264,6 +3420,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             }
         }
     }
+    S.pass_done = true;     // T-POOL-04: the window slots hold whole banks
     return 0;
 }
 
@@ -3286,6 +3443,15 @@ bool llama_context::lm_stage_first() {
     }
     ls.backend_compute = backend_cuda;
     ls.phase           = 0;
+    // T-POOL-01: the experts that the expert cache holds are copied from the card here too; the table lives only while these copies run (nothing resizes the cache afterwards
+    // that could free a source: they have completed when the guard goes)
+    struct reuse_guard_t {
+        llama_lm_state * s = nullptr;
+        ~reuse_guard_t() { if (s != nullptr) { lm_reuse_end(*s); } }
+    } reuse_guard;
+    if (!lm_follower && lm_role == 0 && dynamic_cast<llama_memory_hybrid *>(memory.get()) != nullptr && lm_reuse_begin(S)) {
+        reuse_guard.s = &S;
+    }
     // the same layers the pass preloads at the start of a segment: the first n_slots streamed ones, one per slot
     std::vector<uint8_t> slot_taken((size_t) ls.n_slots, 0);
     int preloaded = 0;

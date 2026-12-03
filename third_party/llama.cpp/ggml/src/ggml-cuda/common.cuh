@@ -1603,6 +1603,8 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    // T-POOL-04: expert e of the (routed) weight and gate banks is read at expert offset expert_remap[e] (mmid.cuh); nullptr: at offset e
+    const int32_t * expert_remap = nullptr;
 };
 
 struct ggml_cuda_kernel_launch_params {

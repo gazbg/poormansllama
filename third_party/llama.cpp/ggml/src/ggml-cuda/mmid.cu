@@ -1,6 +1,52 @@
 #include "common.cuh"
 #include "mmid.cuh"
 
+bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);     // mmq.cu
+
+// T-POOL-04: set, read and cleared by the thread that runs the graphs (the layer-major pass registers its window banks before its graphs and clears them when it releases the window)
+namespace {
+struct ggml_cuda_remap_entry {
+    const void    * data;
+    int64_t         n_expert;
+    const int32_t * map;
+};
+constexpr int         GGML_CUDA_REMAP_MAX = 32;     // window slots (8 at most) x the three expert banks
+ggml_cuda_remap_entry g_remap[GGML_CUDA_REMAP_MAX];
+int                   g_remap_n = 0;
+}
+
+const int32_t * ggml_cuda_expert_remap(const ggml_tensor * bank) {
+    for (int i = 0; i < g_remap_n; ++i) {
+        if (g_remap[i].data == bank->data && g_remap[i].n_expert == bank->ne[2]) {
+            return g_remap[i].map;
+        }
+    }
+    return nullptr;
+}
+
+// exported without touching ggml-cuda.h; the declarations live in src/llama-layer-streaming.cpp. False: not a quantized bank that the quantized kernels serve, or the table is full
+extern "C" GGML_CUDA_EXPORT bool ggml_backend_cuda_set_expert_remap(const ggml_tensor * bank, const int32_t * map) {
+    if (bank == nullptr || bank->data == nullptr || map == nullptr || !ggml_is_quantized(bank->type) ||
+            !ggml_cuda_should_use_mmq(bank->type, ggml_cuda_info().devices[ggml_cuda_get_device()].cc, /*ne11=*/1, bank->ne[2])) {
+        return false;
+    }
+    for (int i = 0; i < g_remap_n; ++i) {
+        if (g_remap[i].data == bank->data && g_remap[i].n_expert == bank->ne[2]) {
+            g_remap[i].map = map;
+            return true;
+        }
+    }
+    if (g_remap_n >= GGML_CUDA_REMAP_MAX) {
+        return false;
+    }
+    g_remap[g_remap_n++] = { bank->data, bank->ne[2], map };
+    return true;
+}
+
+extern "C" GGML_CUDA_EXPORT void ggml_backend_cuda_clear_expert_remap() {
+    g_remap_n = 0;
+}
+
 // To reduce shared memory use, store "it" and "iex_used" with 22/10 bits each.
 struct mm_ids_helper_store {
     uint32_t data;

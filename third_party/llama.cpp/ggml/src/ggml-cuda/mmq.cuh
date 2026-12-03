@@ -1005,7 +1005,8 @@ static __global__ void mul_mat_q(
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntx, const int tile_mode, const int rem_lo, const int col_main, const int32_t * __restrict__ tile_offsets) {
+        const uint3 ntx, const int tile_mode, const int rem_lo, const int col_main, const int32_t * __restrict__ tile_offsets,
+        const int32_t * __restrict__ expert_remap) {     // T-POOL-04: weights of expert e at expert offset expert_remap[e] (nullptr: e)
 
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool fusion_available = true;
@@ -1139,7 +1140,8 @@ static __global__ void mul_mat_q(
         const int tile_x_max_i = nrows_x  - it*I_dst - 1;
         const int tile_y_max_j = col_diff - col0 - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I_dst*stride_row_x;
+        const int xch      = fastdiv(zt, channel_ratio);
+        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + (expert_remap ? expert_remap[xch] : xch)*stride_channel_x + it*I_dst*stride_row_x;
 
         constexpr bool fixup = false;
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion>
@@ -1233,7 +1235,8 @@ static __global__ void mul_mat_q(
         const int tile_x_max_i = nrows_x  - it*I - 1;
         const int tile_y_max_j = col_diff - jt*J - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        const int xch      = fastdiv(zt, channel_ratio);
+        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + (expert_remap ? expert_remap[xch] : xch)*stride_channel_x + it*I*stride_row_x;
 
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
@@ -1317,7 +1320,8 @@ static __global__ void mul_mat_q(
     const int tile_x_max_i = nrows_x  - it*I - 1;
     const int tile_y_max_j = col_diff - jt*J - 1;
 
-    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+    const int xch      = fastdiv(zt, channel_ratio);
+    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + (expert_remap ? expert_remap[xch] : xch)*stride_channel_x + it*I*stride_row_x;
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
@@ -1591,7 +1595,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntx_fd, tile_mode, rem_lo, col_main, use_flat ? tile_offsets.ptr : nullptr);
+             ntx_fd, tile_mode, rem_lo, col_main, use_flat ? tile_offsets.ptr : nullptr, args.fusion.expert_remap);
         return;
     }
 
@@ -1622,7 +1626,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntx_fd, 0, 0, 0, nullptr);
+         ntx_fd, 0, 0, 0, nullptr, args.fusion.expert_remap);
 
     if (!fixup_needed) {
         return;

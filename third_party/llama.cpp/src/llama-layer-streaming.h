@@ -220,6 +220,10 @@ struct llama_layer_streaming_slot {
     // optional pinned host buffer for one complete package copy
     ggml_backend_buffer_ptr buf_staging;
 
+    // T-POOL-04: the slot's expert remap on the device, for a pool window read in place: the matmul reads expert e of the slot's window banks at expert offset entry e
+    ggml_backend_buffer_ptr buf_remap;
+    int                     n_remap = 0;
+
     // T-GPLR-37: the page-locked span of the mapped SOURCE currently backing
     // this slot (direct mmap-sourced staging). Unregistered before the next
     // staging of the same slot — safe, because a slot is only re-staged after
@@ -313,6 +317,22 @@ struct LLAMA_API llama_layer_streaming {
     // T-DV-07b: set when the bank reader serves the bytes out of its own read-ahead ring (staging is then not used): stage_members drains the copy stream after a bank's copies
     // and calls it, so the ring buffer can take the next bank while this slot's layer computes
     std::function<void(int il)> bank_release;
+    // T-POOL-01 (LLAMA_LM_REUSE_RESIDENT=1): the experts of the package banks that are on the card already, keyed by a member's host source tensor (a routed-expert bank
+    // [.., .., n_expert]); entry e is the device address of expert e's slice, or nullptr. stage_members copies those slices card to card (one gather launch per bank) and
+    // only the others from the host. Owned and filled by the caller, set before the first bank is staged, cleared once the last copy has completed; the feed thread only reads it.
+    const std::unordered_map<const ggml_tensor *, std::vector<const void *>> * lm_resident = nullptr;
+    // T-POOL-03: set by the layer-major pass when the slot window lives in the hybrid expert pool: lm_alloc_slots binds every package member of window slot s where this says
+    // (by the member's host source tensor) instead of allocating slot buffers; the banks are then staged slice range by slice range
+    std::function<bool(const ggml_tensor * src, int slot, ggml_backend_buffer_t * buf, void ** addr)> lm_window_bind;
+    // T-POOL-04: lm_window_inplace, set by the pass before lm_alloc_slots, gives every slot of a pool window an expert remap that the matmul reads through. While lm_inplace_now is set
+    // (the stages inside a decode; the cache must then stay held until the slots are released) the experts that the cache holds are not copied into the window, the remap points at their
+    // cache units. Otherwise (the idle-time preparation) every expert is staged into the window and the remap is the identity
+    bool lm_window_inplace = false;
+    bool lm_inplace_now    = false;
+    bool lm_remap_on       = false;     // window banks are registered with the CUDA backend
+    std::atomic<int64_t> lm_inplace_bytes{0};     // bank bytes read in place since init
+    std::atomic<int64_t> lm_card_bytes{0};     // bank bytes staged card to card since init
+    std::atomic<int64_t> lm_host_bytes{0};     // bank bytes staged from the host since init
     // per-layer registered source spans from register_all_pkg_sources (index =
     // logical layer; nullptr = not registered). Read-only after that call.
     std::vector<const void *> all_reg_base;
@@ -1384,6 +1404,11 @@ struct LLAMA_API llama_layer_streaming {
     // the bundles stay); lm_alloc_slots allocates them again and binds every bundle tensor.
     bool lm_alloc_slots();
     void lm_release_slots();
+    // T-POOL-01: wait until the feed worker is idle and every staging copy it or this thread issued has completed
+    void lm_settle_staging() {
+        af_wait_idle();
+        ls_stage_drain();
+    }
     // T-GPLR-61 S3: per slot, per expert: copies ISSUED but never observed
     // complete on the host (a skipped wait leaves them outstanding). An
     // outstanding row classifies PENDING -- it may compute on the host leg,

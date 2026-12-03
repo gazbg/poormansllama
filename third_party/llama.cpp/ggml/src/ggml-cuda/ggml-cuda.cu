@@ -786,6 +786,9 @@ struct ggml_cuda_lazy_buffer {
     std::vector<uint8_t>       mapped;  // one state per granule: 0 nothing mapped, 1 a committed read-write granule, 2 an alias of the shared zero granule (read-only)
     std::vector<ggml_tensor *> tensors; // the cache tensors registered by init_tensor
     size_t      n_alias         = 0;
+    // --hybrid-moe-pool (unified expert pool): the owner maps AND unmaps the range in handles of `gran` bytes (a multiple of the driver's granularity), nothing is cleared on commit,
+    // the tensors placed in it are not registered and the buffer never enters the KV commit-by-rows list
+    bool        unit_pool       = false;
 
     // Map every granule of the reserved range to ONE shared zeroed physical granule, read-only (G12-6). A kernel that reads the reserved but uncommitted window then reads
     // zeros instead of faulting: batch-major prefill attends over the whole pinned window (nothing narrows its views outside the layer-major controller) and crashed with an
@@ -890,12 +893,35 @@ struct ggml_cuda_lazy_buffer {
                 cuMemUnmap(at, gran);
                 return false;
             }
-            // the cache relies on zeroed padding rows (a NaN there would survive the attention mask)
-            CUDA_CHECK(cudaMemset((void *) at, 0, gran));
+            // the cache relies on zeroed padding rows (a NaN there would survive the attention mask); a pool unit is written whole before anything reads it
+            if (!unit_pool) {
+                CUDA_CHECK(cudaMemset((void *) at, 0, gran));
+            }
             mapped[g] = 1;
             n_mapped++;
         }
         return true;
+    }
+
+    // unit_pool only: unmap every committed granule that lies entirely inside [off, off + bytes); the physical memory returns to the device. The caller has synchronized every
+    // stream that may still read or write the range. Returns the bytes unmapped, or -1 when the driver refuses.
+    int64_t release(size_t off, size_t bytes) {
+        const size_t g0 = (off + gran - 1) / gran;
+        const size_t g1 = std::min((off + bytes) / gran, mapped.size());
+        int64_t n = 0;
+        ggml_cuda_set_device(device);
+        for (size_t g = g0; g < g1; ++g) {
+            if (mapped[g] != 1) {
+                continue;
+            }
+            if (cuMemUnmap(base + g*gran, gran) != CUDA_SUCCESS) {
+                return -1;
+            }
+            mapped[g] = 0;
+            n_mapped--;
+            n += (int64_t) gran;
+        }
+        return n;
     }
 
     ~ggml_cuda_lazy_buffer() {
@@ -960,6 +986,10 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
     if (tensor->view_src != NULL) {
         assert(tensor->view_src->buffer->buft == buffer->buft);
         return GGML_STATUS_SUCCESS;
+    }
+
+    if (ctx->lazy != nullptr && ctx->lazy->unit_pool) {
+        return GGML_STATUS_SUCCESS;   // nothing is mapped yet: the pool's owner commits, writes and clears
     }
 
     if (ctx->lazy != nullptr) {
@@ -1661,6 +1691,94 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
     }
 
     return size;
+}
+
+// --hybrid-moe-pool (unified expert pool, docs/plans/unified-expert-pool-plan.md): a device buffer of `size` bytes (rounded up to `handle`) whose address range is reserved and whose
+// physical memory the owner maps and unmaps in handles of `handle` bytes. Nothing is committed here. nullptr: not a CUDA device buffer type, no virtual memory management, a handle that
+// is not a multiple of the driver's granularity, or no address space.
+extern "C" GGML_CUDA_EXPORT ggml_backend_buffer_t ggml_backend_cuda_pool_buffer_new(ggml_backend_buffer_type_t buft, size_t size, size_t handle) {
+    if (buft == nullptr || buft->iface.get_name != ggml_backend_cuda_buffer_type_get_name || size == 0 || handle == 0) {
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+    ggml_cuda_set_device(buft_ctx->device);
+    const auto & info = ggml_cuda_info().devices[buft_ctx->device];
+    if (!info.vmm || info.vmm_granularity == 0 || handle % info.vmm_granularity != 0) {
+        GGML_LOG_ERROR("%s: device %d: virtual memory management %s, granularity %zu bytes, handle %zu bytes\n", __func__, buft_ctx->device, info.vmm ? "yes" : "no", (size_t) info.vmm_granularity, handle);
+        return nullptr;
+    }
+    ggml_cuda_lazy_buffer * lz = new ggml_cuda_lazy_buffer();
+    lz->unit_pool       = true;
+    lz->device          = buft_ctx->device;
+    lz->physical_device = ggml_cuda_get_physical_device(buft_ctx->device);
+    lz->gran            = handle;
+    lz->size            = handle*((size + handle - 1)/handle);
+    if (cuMemAddressReserve(&lz->base, lz->size, 0, 0, 0) != CUDA_SUCCESS) {
+        GGML_LOG_ERROR("%s: reserving %.2f MiB of address space failed\n", __func__, lz->size/1048576.0);
+        lz->base = 0;
+        delete lz;
+        return nullptr;
+    }
+    lz->mapped.assign(lz->size/lz->gran, 0);
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, (void *) lz->base);
+    ctx->lazy = lz;
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, lz->size);
+}
+
+static ggml_cuda_lazy_buffer * ggml_cuda_pool_of(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    return ctx->lazy != nullptr && ctx->lazy->unit_pool ? ctx->lazy : nullptr;
+}
+
+// map every handle that overlaps [off, off + bytes); handles that are mapped already stay as they are. False: not a pool, a range outside the pool, or out of device memory
+extern "C" GGML_CUDA_EXPORT bool ggml_backend_cuda_pool_buffer_commit(ggml_backend_buffer_t buffer, size_t off, size_t bytes) {
+    ggml_cuda_lazy_buffer * lz = ggml_cuda_pool_of(buffer);
+    return lz != nullptr && off <= lz->size && bytes <= lz->size - off && lz->commit(off, bytes);
+}
+
+// unmap every handle that lies entirely inside [off, off + bytes) and give its memory back, after a device synchronize. Returns the bytes unmapped, -1 on failure
+extern "C" GGML_CUDA_EXPORT int64_t ggml_backend_cuda_pool_buffer_release(ggml_backend_buffer_t buffer, size_t off, size_t bytes) {
+    ggml_cuda_lazy_buffer * lz = ggml_cuda_pool_of(buffer);
+    if (lz == nullptr || off > lz->size || bytes > lz->size - off) {
+        return -1;
+    }
+    ggml_cuda_set_device(lz->device);
+    CUDA_CHECK(cudaDeviceSynchronize());   // the owner has synchronized its streams already; no other kernel or copy may still touch the range either
+    return lz->release(off, bytes);
+}
+
+// clear [off, off + bytes), which must be mapped (used once for the pool's zero region)
+extern "C" GGML_CUDA_EXPORT bool ggml_backend_cuda_pool_buffer_clear(ggml_backend_buffer_t buffer, size_t off, size_t bytes) {
+    ggml_cuda_lazy_buffer * lz = ggml_cuda_pool_of(buffer);
+    if (lz == nullptr || off > lz->size || bytes > lz->size - off) {
+        return false;
+    }
+    ggml_cuda_set_device(lz->device);
+    CUDA_CHECK(cudaMemsetAsync((void *) (lz->base + off), 0, bytes, cudaStreamPerThread));
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    return true;
+}
+
+// physical bytes mapped in the pool buffer (0: not a pool)
+extern "C" GGML_CUDA_EXPORT size_t ggml_backend_cuda_pool_buffer_committed(ggml_backend_buffer_t buffer) {
+    const ggml_cuda_lazy_buffer * lz = ggml_cuda_pool_of(buffer);
+    return lz != nullptr ? lz->n_mapped*lz->gran : 0;
+}
+
+// true when a MUL_MAT_ID over a pool tensor (an expert dimension of thousands) takes a kernel whose cost does not depend on that dimension for up to `width` tokens: mmvq for quantized
+// banks, mmvf (through the duplicate-id flag) for floating banks
+extern "C" GGML_CUDA_EXPORT bool ggml_backend_cuda_pool_mmid_ok(ggml_backend_buffer_type_t buft, enum ggml_type type, int width) {
+    if (buft == nullptr || buft->iface.get_name != ggml_backend_cuda_buffer_type_get_name) {
+        return false;
+    }
+    const ggml_backend_cuda_buffer_type_context * buft_ctx = (const ggml_backend_cuda_buffer_type_context *) buft->context;
+    if (!ggml_is_quantized(type)) {
+        return width <= MMVF_MAX_BATCH_SIZE;
+    }
+    return width <= get_mmvq_mmid_max_batch(type, ggml_cuda_info().devices[buft_ctx->device].cc);
 }
 
 static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface = {

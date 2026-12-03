@@ -106,6 +106,26 @@ Measured on the final binary (G42), against the run's own baseline (BASE, the
 configuration before G42), mean request wall time: fixture A 4.84 s to 3.66 s (0.755x), with idle preparation
 3.46 s (0.714x). Small-turn fixture S 2.80 s to 2.53 s (0.902x).
 
+### 2.5 One expert pool (`--hybrid-moe-pool`, experimental, default off)
+
+Without the flag the hybrid decode keeps one VRAM buffer per layer, and a pass
+allocates its own two bank slots next to it, shrinking the cache to make room.
+With the flag both live in one pool of expert units (one unit holds one expert's
+gate, up and down weights) in a reserved device address range:
+
+- decode cache and pass window are regions of the same arrays; the decode graph,
+  the router kernels and the pass graph see the same tensor shapes as before;
+- the cache grows and shrinks by mapping and unmapping physical memory in
+  handles; nothing is reallocated;
+- an expert that is already on the card is not copied over PCIe again: it is
+  copied card to card into the window, or with `LLAMA_LM_POOL_INPLACE=1` read
+  where it is through a per-slot expert remap.
+
+Layers whose expert slices differ in type or size form separate classes of the
+pool; the pass window lives in the pool only when there is one class. Design,
+safety rules and measurements:
+[unified-expert-pool-plan.md](../plans/unified-expert-pool-plan.md).
+
 ## 3. Invariants
 
 These come from AGENTS.md and must hold in every change.

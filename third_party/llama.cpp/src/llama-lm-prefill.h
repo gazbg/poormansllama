@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef LLAMA_LAYER_STREAMING
@@ -88,6 +89,8 @@ struct llama_lm_peer_worker {
 };
 
 struct llama_lm_state {
+    bool    pool_win = false;     // T-POOL-03: this pass's slot window lives in the hybrid expert pool
+    bool    pass_done = false;    // T-POOL-04: the pass ran to its end (its window banks are whole)
     ~llama_lm_state();
 
     llama_lm_prefill_params p = {};
@@ -199,6 +202,13 @@ struct llama_lm_state {
     std::unique_ptr<llama_lm_peer_worker> peer_worker;
     int64_t                               n_split = 0;      // passes that ran split
     int64_t                               n_split_fallback = 0;
+
+    // T-POOL-01 (LLAMA_LM_REUSE_RESIDENT=1): the experts that the expert cache holds, per host bank tensor, while a pass or a preparation stages banks from them
+    std::unordered_map<const ggml_tensor *, std::vector<const void *>> reuse;
+    int64_t reuse_n     = 0;   // resident (layer, expert) units in `reuse`
+    int64_t reuse_card0 = 0;   // the slot window's card / host byte counters when `reuse` was set
+    int64_t reuse_host0 = 0;
+    int64_t reuse_inplace0 = 0;     // T-POOL-04: the bytes read in place
 
     // statistics
     int64_t n_pass  = 0;

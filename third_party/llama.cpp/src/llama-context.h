@@ -375,6 +375,7 @@ public:
     bool lm_ring_take_failure();     // T-RT-2: true once after a failed lm_ring_ensure
     void lm_main_sched_free();   // --lm-prefill-free-sched: free the context's own compute buffers for the pass
     void lm_main_sched_back();   // ... and reserve them again
+    bool lm_window_wanted() const;   // T-POOL-03: this context's pass takes its slot window from the hybrid expert pool
     int  lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all);   // 0 done, 1 nothing changed (ordinary path), < 0 failed
     bool lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode = false);               // G42: the resources for a batch of n_tokens whose widest chunk is wmax
     bool lm_stage_first();                                           // G42: copy the banks of the first streamed layers into the slot window
