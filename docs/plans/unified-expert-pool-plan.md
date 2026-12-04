@@ -481,7 +481,7 @@ task was gated on it, D2).
 
 ### T-POOL-04: later, not scheduled
 
-* Status: built 2026-12-03/04 (D2, D4: no gate; "default on" is left to the owner). Results in 6a; V4.1 comparison open (D14).
+* Status: built 2026-12-03/04 (D2, D4: no gate; "default on" is left to the owner). Results in 6a; V4.1 comparison open (D14). Commits: 30fe58f8, 58a3c0de, b5483396.
 
 Pool classes for mixed unit shapes; Flint, Laguna and V4.1; prefill reading
 resident experts in place through an id translation; claiming the leftover
