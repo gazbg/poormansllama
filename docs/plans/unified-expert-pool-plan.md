@@ -1,6 +1,6 @@
 # Unified expert pool for hybrid decode and layer-major prefill
 
-Status: **all tasks implemented, 2026-12-03/04; measured except the V4.1 output comparison.** Results in 6a, the record of what is and is not
+Status: **closed by the owner 2026-12-04 without the V4.1 output comparison (D15); all tasks implemented, 2026-12-03/04.** Results in 6a, the record of what is and is not
 met in 6b. Every new flag is off by default; nothing is pushed.
 Origin: owner discussion of 2026-12-03 ("treat everything as expert slots, no
 separate layer slots"), followed by "design the pool".
@@ -47,6 +47,8 @@ result 1st".
 | D12 | Sliding-window models pace their bank copies (64 MiB pieces, 2 in flight). With card reuse, paced pieces are filled across the host runs between resident experts, and the card-to-card gathers of a paced bank are issued after its host copies. Unpaced banks (Qwen) are issued as before | measured: card reuse made the Flint prefill 15-24% slower before this (6a, Flint) | yes |
 | D13 | Laguna (and V4.1) pool runs use `-fitt 1024` instead of 16,000 | at 16,000 MiB only 13,783 MiB were free after the Laguna start, so its pass (4,972 MiB) cannot run at all; the first run at 16,000 was stopped after its first declined pass (own processes only; files in `build/quarantine/eq-laguna-fitt16000`) | yes |
 | D14 | The V4.1 flag-off against pool comparison is not run again | the owner wrote "do not test" on 2026-12-04 while a GPU check was starting; read strictly: no further GPU run without a new request | yes |
+| D15 | The work is closed without the V4.1 comparison (owner's answer "Close without it", 2026-12-04) | the owner's decision; V4.1 output equality with the pool stays unproven | yes: run the comparison of 6a later |
+| D16 | Laguna server command without `--swa-full`: `-c 524288 -b 524288 -ub 2048 -ctk q4_0 -ctv q4_0 --lm-prefill-ubatch 2048 --lm-prefill-segment 65536 -fitt 1024` (owner: "maximize the batch size") | the command given first failed the start-up window-cache check (1,024 cells, 2,560 needed: no `-ub`); `-b` alone does not cut Laguna sweeps (one per segment, auto 32,768); untested (owner: "do not test"), sizes estimated from `build/pool/eq-laguna` and `build/quarantine/eq-laguna-fitt16000` | yes: lower `-c`, `-b` or the segment |
 
 ### Acceptance contract
 
@@ -481,7 +483,7 @@ task was gated on it, D2).
 
 ### T-POOL-04: later, not scheduled
 
-* Status: built 2026-12-03/04 (D2, D4: no gate; "default on" is left to the owner). Results in 6a; V4.1 comparison open (D14). Commits: 30fe58f8, 58a3c0de, b5483396.
+* Status: built 2026-12-03/04 (D2, D4: no gate; "default on" is left to the owner). Results in 6a; V4.1 comparison not run; closed without it by the owner (D14, D15). Commits: 30fe58f8, 58a3c0de, b5483396.
 
 Pool classes for mixed unit shapes; Flint, Laguna and V4.1; prefill reading
 resident experts in place through an id translation; claiming the leftover
@@ -682,7 +684,7 @@ Output equality for V4.1 is therefore unproven.
 | T-POOL-01 | all criteria met |
 | T-POOL-02 | criteria 1, 2, 4 met; criterion 3 **not met in its strict two-sided reading** (D10: the pool's decode figure is about 11% higher because of the regrow accounting; without the regrow +1.2%). Not weakened, left to the owner |
 | T-POOL-03 | all criteria met (criterion 2: no allocation per pass; the one start-up allocation is unchanged) |
-| T-POOL-04 | pool classes, in-place reads, leftover-bank claim, Flint and Laguna built and checked as in 6a; V4.1 built and smoke-run only, **its comparison with flag-off is not done** (6a, D14), so this task is not complete; "default on" not done (D4) |
+| T-POOL-04 | pool classes, in-place reads, leftover-bank claim, Flint and Laguna built and checked as in 6a; V4.1 built and smoke-run only, **its comparison with flag-off is not done** (6a, D14), so this task closed incomplete (D15); "default on" not done (D4) |
 
 Scope of every claim: one RTX 5090 Laptop GPU; the files named in 6a; greedy
 equality with a fixed expert cache; speed with the dynamic cache on the named
