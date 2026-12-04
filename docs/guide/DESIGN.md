@@ -122,8 +122,18 @@ gate, up and down weights) in a reserved device address range:
   where it is through a per-slot expert remap.
 
 Layers whose expert slices differ in type or size form separate classes of the
-pool; the pass window lives in the pool only when there is one class. Design,
-safety rules and measurements:
+pool; the pass window lives in the pool only when there is one class (and only
+for hybrid memories). Sliding-window models also copy resident experts card to
+card, with the copies kept paced like their host copies. Passes that read their
+banks from the model files (DeepSeek V4.1, Laguna) get no card copies.
+
+Measured on one qwen35moe 35B file quantized to Q4_K, RTX 5090 Laptop GPU, 128
+generated tokens: prefill 5% to 12% faster than without the flag at 1k to 50k
+prompt tokens, expert-cache shrink plus regrow 137 ms instead of about 362 ms,
+generation speed unchanged once the regrow is excluded. With a fixed cache the
+tokens and logprobs equal the run without the flag. On the sliding-window
+Flint model (no pool window) prefill changed by -0.3% to +1.5% and request wall
+by -1% to -4%. Design, safety rules and measurements:
 [unified-expert-pool-plan.md](../plans/unified-expert-pool-plan.md).
 
 ## 3. Invariants

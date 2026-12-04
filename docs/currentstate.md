@@ -25,6 +25,14 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-04 (unified expert pool for hybrid MoE: decode cache and prefill window in one pool)
+
+Opt-in `--hybrid-moe-pool` (default off; `docs/plans/unified-expert-pool-plan.md`). Qwen 35B all-Q4_K: prefill
++5..+12% at 1k-50k, cache resize 137 ms against 362 ms, decode equal without the regrow time; with a fixed cache
+tokens equal flag-off and baseline (also Flint and Laguna). Flint: prefill -0.3..+1.5%, request wall -1..-4%.
+Soaks, 3 seeds: no declined pass. Open: V4.1 built (CUDA 12.3) and smoke-run only, no comparison with flag-off;
+the decode band of T-POOL-02 fails in its strict two-sided reading. Binaries `build/pool/bin-new5`, `bin-v41`.
+
 ## 2026-11-30 (DeepSeek V4.1 decode: predicted read-ahead in the gaps of the demand reads, 8% faster)
 
 Opt-in `LLAMA_MOE_HYBRID_AHEAD_READ=H` (default off; plan sections 14-15, `src/llama-moe-ahead.h`): at a request's

@@ -2522,10 +2522,13 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
 
     // T-POOL-01: the experts that the expert cache holds are copied from the card. The KV rows of the whole batch are committed first (a commit that needs memory shrinks the cache,
     // which must not happen while the staging copies from it); the chunks' apply() would commit the same rows one chunk at a time.
-    if (lm_reuse_wanted(S) && !lm_follower && lm_role == 0 && lmem.swa == nullptr && lmem.dsv4 == nullptr && !S.bank) {
+    if (lm_reuse_wanted(S) && !lm_follower && lm_role == 0 && lmem.dsv4 == nullptr && !S.bank) {
         if (lmem.attn != nullptr && lmem.attn->is_lazy()) {
             const int64_t rows_end = (int64_t) pl.c0 + pl.n_old + chunk_t0[n_chunks - 1] + pl.widths[n_chunks - 1];
             lmem.attn->lazy_commit_rows((uint32_t) std::min<int64_t>(rows_end, (int64_t) lmem.attn->get_size()), this);
+        }
+        if (lmem.swa != nullptr && lmem.swa->is_lazy()) {
+            lmem.swa->lazy_commit_rows(lmem.swa->get_size(), this);     // the sliding-window ring is written anywhere: all of it before the cache is held
         }
         lm_reuse_end(S);
         lm_reuse_begin(S);
@@ -3449,7 +3452,8 @@ bool llama_context::lm_stage_first() {
         llama_lm_state * s = nullptr;
         ~reuse_guard_t() { if (s != nullptr) { lm_reuse_end(*s); } }
     } reuse_guard;
-    if (!lm_follower && lm_role == 0 && dynamic_cast<llama_memory_hybrid *>(memory.get()) != nullptr && lm_reuse_begin(S)) {
+    if (!lm_follower && lm_role == 0 && (dynamic_cast<llama_memory_hybrid *>(memory.get()) != nullptr || dynamic_cast<llama_kv_cache_iswa *>(memory.get()) != nullptr) &&
+        lm_reuse_begin(S)) {
         reuse_guard.s = &S;
     }
     // the same layers the pass preloads at the start of a segment: the first n_slots streamed ones, one per slot

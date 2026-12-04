@@ -2260,6 +2260,41 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
     auto submit = [&](ggml_tensor * dst_t, const void * src_p, size_t bytes) -> bool {
         return submit_range(dst_t, src_p, 0, bytes);
     };
+    // T-POOL: with card copies a paced bank is cut into host runs between the resident experts, mostly smaller than a piece. submit_range issues such a range unpaced, so the whole bank queued on
+    // the copy engine at once and the sliding-window MoE pass waited behind it (G22). Here the runs fill pieces: one pace event per piece's worth of bytes, at most `window` pieces in flight
+    size_t pace_fill = 0;       // bytes of the open piece
+    auto submit_run = [&](ggml_tensor * dst_t, const void * src_p, size_t base, size_t bytes) -> bool {
+        if (!pace_on) {
+            return issue_range(dst_t, src_p, base, bytes);
+        }
+        const uint32_t win = (uint32_t) pace_ev.size();
+        for (size_t off = 0; off < bytes; ) {
+            if (pace_fill == 0 && pace_issued >= win) {
+                const int64_t tw0 = ggml_time_us();
+                ggml_backend_event_synchronize((ggml_backend_event_t) pace_ev[pace_issued % win]);
+                pace_wait_us += (double) (ggml_time_us() - tw0);
+            }
+            const size_t len = std::min(pp_copy_piece_bytes - pace_fill, bytes - off);
+            if (!issue_range(dst_t, src_p, base + off, len)) {
+                return false;
+            }
+            off       += len;
+            pace_fill += len;
+            if (pace_fill >= pp_copy_piece_bytes) {
+                ls_stage_record(pace_ev[pace_issued % win]);
+                pace_issued++;
+                pace_fill = 0;
+            }
+        }
+        return true;
+    };
+    auto close_run_piece = [&]() {
+        if (pace_fill > 0) {
+            ls_stage_record(pace_ev[pace_issued % (uint32_t) pace_ev.size()]);
+            pace_issued++;
+            pace_fill = 0;
+        }
+    };
 
     // T-DV-07: the bank straight from the model files into the pinned staging buffer (the reader lays the members out itself; staging_off still counts the bytes)
     std::vector<const char *> rd_src;
@@ -2295,6 +2330,14 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
     // T-POOL-01 per-bank accounting (LLAMA_LM_REUSE_LOG=1): host bytes actually submitted, card bytes gathered, resident experts of the table
     int64_t bank_host = 0, bank_card = 0, bank_bytes = 0;
     int     bank_res  = -1;
+    // T-POOL: in a paced bank the card gathers are issued after all host copies. A gather is a kernel on the copy stream: between paced pieces it held the pieces behind it until the compute
+    // engine ran it, and the sliding-window MoE pass (paced by default) became 15-24% slower with card copies than without
+    struct card_gather_t {
+        std::vector<void *>       dst;
+        std::vector<const void *> src;
+        size_t                    slice = 0;
+    };
+    std::vector<card_gather_t> late_gathers;
 
     // T-GPLR-53: the recon sample carries the generation of the copy it brackets,
     // not the slot's pre-increment one, so recon_attr joins copy_submit / copy_complete.
@@ -2348,7 +2391,7 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
                     if (e < n_e && card == nullptr) {
                         continue;
                     }
-                    if (e > run && !submit_range(dst_t, copy_src, (size_t) run*slice, (size_t) (e - run)*slice)) {
+                    if (e > run && !submit_run(dst_t, copy_src, (size_t) run*slice, (size_t) (e - run)*slice)) {
                         *staged_out = staging_off;
                         return false;
                     }
@@ -2361,13 +2404,18 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
                     }
                     run = e + 1;
                 }
-                if (!card_dst.empty() && !inplace) {
-                    // on the same stream as the host copies, so the bank's events cover the gather
-                    ggml_backend_cuda_gather_slices(pp_copy_overlap ? backend_compute : backend, pp_copy_overlap ? 1 : 0, card_dst.data(), card_src.data(), slice, card_dst.size());
+                const size_t n_card = card_dst.size();
+                if (n_card > 0 && !inplace) {
+                    if (pace_on) {
+                        late_gathers.push_back({ std::move(card_dst), std::move(card_src), slice });
+                    } else {
+                        // on the same stream as the host copies, so the bank's events cover the gather
+                        ggml_backend_cuda_gather_slices(pp_copy_overlap ? backend_compute : backend, pp_copy_overlap ? 1 : 0, card_dst.data(), card_src.data(), slice, n_card);
+                    }
                 }
-                (inplace ? lm_inplace_bytes : lm_card_bytes) += (int64_t) (card_dst.size()*slice);     // T-POOL-04: in place nothing moves
-                lm_host_bytes += (int64_t) (bytes - card_dst.size()*slice);
-                bank_card  += (int64_t) (card_dst.size()*slice);
+                (inplace ? lm_inplace_bytes : lm_card_bytes) += (int64_t) (n_card*slice);     // T-POOL-04: in place nothing moves
+                lm_host_bytes += (int64_t) (bytes - n_card*slice);
+                bank_card  += (int64_t) (n_card*slice);
                 bank_bytes += (int64_t) bytes;
                 bank_res    = std::max(bank_res, (int) std::count_if(itr->second.begin(), itr->second.end(), [](const void * c) { return c != nullptr; }));
                 staging_off += bytes;
@@ -2375,6 +2423,7 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
             }
         }
         if (lm_resident != nullptr) {
+            close_run_piece();
             lm_host_bytes += (int64_t) bytes;
             bank_host     += (int64_t) bytes;
             bank_bytes    += (int64_t) bytes;
@@ -2411,6 +2460,10 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
     if (span_src33 != nullptr) {
         if (!submit(span33, span_src33, span_staged33)) { *staged_out = staging_off; return false; }
         span_src33 = nullptr;
+    }
+    close_run_piece();
+    for (const card_gather_t & g : late_gathers) {
+        ggml_backend_cuda_gather_slices(pp_copy_overlap ? backend_compute : backend, pp_copy_overlap ? 1 : 0, g.dst.data(), g.src.data(), g.slice, g.dst.size());
     }
     if (lm_window_inplace) {
         // on the stream of the copies, so the bank's events cover it
