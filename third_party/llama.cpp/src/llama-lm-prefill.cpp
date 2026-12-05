@@ -562,7 +562,7 @@ static size_t lm_host_slab_cap() {
 
 // the width of one slab row: the HC state (n_embd x hc floats) for V4.1, the embedding otherwise
 static int64_t lm_row_elems(const llama_model & model) {
-    if (model.arch == LLM_ARCH_DEEPSEEK41) {
+    if (model.arch == LLM_ARCH_DEEPSEEK41 || model.arch == LLM_ARCH_QWEN4EXP) {
         return (int64_t) model.hparams.n_embd*(int64_t) model.hparams.dsv4_hc_mult;
     }
     return model.hparams.n_embd_inp();
@@ -708,6 +708,19 @@ llama_lm_plan llama_context::lm_make_plan(const llama_batch & b) const {
         }
         if (mem.dsv4_swa->get_has_shift()) {
             pl.why = "a K-shift is pending";
+            return pl;
+        }
+    }
+
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        // G43: token batches only (the slab row is the wide residual, not an embedding), and no in-pass checkpoints (their writer serves two recurrent rows per layer; qwen4exp has a third, and an indexer cache)
+        if (pl.embd) {
+            pl.why = "an embedding batch is not taken by the qwen4exp pass";
+            pl.embd = false;
+            return pl;
+        }
+        if (!lm_state->snap_req.empty()) {
+            pl.why = "in-pass checkpoints are not taken by the qwen4exp pass (drop --lm-prefill-fuse)";
             return pl;
         }
     }
@@ -921,13 +934,14 @@ void llama_context::lm_main_sched_free() {
     auto & S = *lm_state;
     synchronize();
     const int64_t f0 = lm_dev_free(S.p.device);
-    const size_t max_nodes = gf_res_reserve ? gf_res_reserve->get_max_nodes() : this->graph_max_nodes(std::min(cparams.n_ctx, cparams.n_ubatch));
+    const size_t max_nodes = gf_res_reserve ? gf_res_reserve->get_max_nodes() : this->graph_max_nodes();
     sched.reset();                       // frees the compute buffers (the persistent decode graphs point into them: dropped below)
-    for (auto & res : gf_res_prev) {
-        res.reset();
-    }
-    gf_res_prev_active = nullptr;
-    sched_new(max_nodes, cparams.pipeline_parallel);   // empty: no buffer until something is allocated on it
+    reset_graph_reuse();
+    sched_new({
+        /*.max_nodes  =*/ max_nodes,
+        /*.parallel   =*/ cparams.pipeline_parallel,
+        /*.op_offload =*/ cparams.op_offload,
+    });                                 // empty: no buffer until something is allocated on it
     S.main_freed = true;
     LLAMA_LOG_WARN("lm-prefill: gave the context's compute buffers back for the pass: free %lld -> %lld MiB\n", (long long) (f0/1048576), (long long) (lm_dev_free(S.p.device)/1048576));
 }
@@ -1069,9 +1083,8 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
     }
     // behind the masks: per chunk the positions (up to 4 values of 4 bytes per token), four index vectors (I64) and, once, the rotation matrices of the two caches (F32, up to 128 x 128 each)
     const size_t inp_slot  = mem_.swa != nullptr ? 6*GGML_PAD((size_t) wmax*8, (size_t) 256) : 0;     // six units of 8 bytes per token: the positions take two, each index vector one
-    const size_t inp_const = mem_.swa != nullptr ? (size_t) 4*65536 : 0;
     const int64_t swa_mask_total = (int64_t) swa_slot * swa_slots;
-    const int64_t swa_total = swa_mask_total + (int64_t) (inp_slot * (size_t) swa_slots + inp_const);
+    const int64_t swa_total = swa_mask_total + (int64_t) (inp_slot * (size_t) swa_slots);
     int64_t sched_est = S.sched_est > 0 ? (int64_t) S.sched_est : (int64_t) ((double) P.ubatch/2048.0*560.0*1048576.0) + (int64_t) 96*1048576;
     const bool dense = model.arch == LLM_ARCH_QWEN35;
     if (dense) {
@@ -1306,7 +1319,6 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
         S.swa_mask_slots = swa_slots;
         S.swa_inp_off    = (size_t) swa_mask_total;
         S.swa_inp_slot   = inp_slot;
-        S.swa_inp_const  = (size_t) swa_mask_total + inp_slot*(size_t) swa_slots;
         S.swa_alloc_bytes = (size_t) swa_total;
     }
     if (dsv4_carry_bytes > 0) {
@@ -1409,7 +1421,7 @@ void llama_context::lm_release() {
     S.swa_mask.reset();
     S.swa_mask_slot  = 0;
     S.swa_mask_slots = 0;
-    S.swa_inp_off = S.swa_inp_slot = S.swa_inp_const = S.swa_alloc_bytes = 0;
+    S.swa_inp_off = S.swa_inp_slot = S.swa_alloc_bytes = 0;
     if (S.ctx_sched_freed) {
         // T-DV-08: the context's scheduler comes back (after the slots and the slab are gone) before anything outside the pass can use it
         S.ctx_sched_freed  = false;
@@ -1943,6 +1955,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         int64_t                  slab_row = 0; // first row of the chunk inside the segment's slab half
         std::vector<uint8_t>     raw_mask;     // V4.1: the raw window mask as the stock graph of this ubatch would see it (captured right after apply)
         std::vector<llama_token> prev;         // V4.1: the Engram token history of the chunk (captured right after apply)
+        llm_graph_lm_kpool       kpool;        // qwen4exp: the QSA k-pool inputs of the chunk (captured right after apply)
     };
     std::vector<chunk_t> chunks((size_t) n_chunks);
 
@@ -2510,7 +2523,9 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                 ggml_backend_tensor_alloc(swa_host.get(), ht, ggml_backend_buffer_get_base(swa_host.get()));
                 ggml_backend_tensor_alloc(S.swa_mask.get(), dt, (char *) ggml_backend_buffer_get_base(S.swa_mask.get()) + (size_t) slot*S.swa_mask_slot);
                 const int64_t su_m0 = ggml_time_us();
-                sc->set_input_kq_mask(ht, &vmctx->get_ubatch(), cparams.causal_attn);
+                llm_attn_mask am;
+                am.raw = ht;
+                sc->set_input_attn_mask(am, &vmctx->get_ubatch(), cparams.causal_attn);
                 const int64_t su_m1 = ggml_time_us();
                 ggml_backend_tensor_set(dt, ht->data, 0, bytes);
                 su_mask += (double) (su_m1 - su_m0);
@@ -2548,24 +2563,6 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                 };
                 fill_idxs(ic->get_base(), reg + 2*unit, reg + 3*unit);
                 fill_idxs(ic->get_swa(),  reg + 4*unit, reg + 5*unit);
-                if (c == c0) {
-                    // the constant rotation matrices of the two caches (a host-only fill)
-                    auto fill_rot = [&](ggml_tensor * dd, size_t off, bool is_k, const llama_kv_cache_context * cc) {
-                        if (dd == nullptr) {
-                            return;
-                        }
-                        GGML_ASSERT(ggml_nbytes(dd) <= 65536 && S.swa_inp_const + off + ggml_nbytes(dd) <= S.swa_alloc_bytes);
-                        ggml_tensor * hd = ggml_new_tensor_2d(hc2.get(), GGML_TYPE_F32, dd->ne[0], dd->ne[1]);
-                        ggml_backend_tensor_alloc(swa_host.get(), hd, ggml_backend_buffer_get_base(swa_host.get()));
-                        ggml_backend_tensor_alloc(S.swa_mask.get(), dd, pbase + S.swa_inp_const + off);
-                        if (is_k) { cc->set_input_k_rot(hd); } else { cc->set_input_v_rot(hd); }
-                        ggml_backend_tensor_set(dd, hd->data, 0, ggml_nbytes(dd));
-                    };
-                    fill_rot(ic->get_base()->build_input_k_rot(hc2.get()), 0,      true,  ic->get_base());
-                    fill_rot(ic->get_base()->build_input_v_rot(hc2.get()), 65536,  false, ic->get_base());
-                    fill_rot(ic->get_swa()->build_input_k_rot(hc2.get()),  131072, true,  ic->get_swa());
-                    fill_rot(ic->get_swa()->build_input_v_rot(hc2.get()),  196608, false, ic->get_swa());
-                }
                 }   // persist_inputs
             }
 
@@ -2581,6 +2578,13 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                     static_cast<const llama_kv_cache_dsv4_context *>(vmctx.get())->get_raw()->get_prev_tokens(vmctx->get_ubatch(), hparams.ple_ngram_size - 1, chunks[c].prev);
                 }
                 su_mask += (double) (ggml_time_us() - su_m0);
+            }
+
+            if (model.arch == LLM_ARCH_QWEN4EXP) {
+                // G43: the k-pool inputs come from the memory-wide pool layout, which holds the later chunks' pools by the time the pass runs a layer: take them now
+                if (!llm_graph_qwen4exp_capture_kpool(vmctx.get(), model, vmctx->get_ubatch(), chunks[c].kpool)) {
+                    return fail("could not capture the k-pool inputs of a chunk", -3);
+                }
             }
 
             if (c == 0 && lmem.mh != nullptr) {
@@ -2601,7 +2605,8 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                         if (!hparams.is_recr(il)) {
                             continue;
                         }
-                        for (ggml_tensor * t : { rc->get_r_l(il), rc->get_s_l(il) }) {
+                        // qwen4exp: a PLE layer has a second convolution history (p), in the same cells
+                        for (ggml_tensor * t : { rc->get_r_l(il), rc->get_s_l(il), model.arch == LLM_ARCH_QWEN4EXP && hparams.is_ple(il) ? rc->get_p_l(il) : nullptr }) {
                             if (t == nullptr) {
                                 continue;
                             }
@@ -2757,6 +2762,9 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                     lmi.kind       = 1;
                     lmi.il         = il;
                     lmi.layer      = &layer_of(il);
+                    if (model.arch == LLM_ARCH_QWEN4EXP) {
+                        lmi.kpool = &chunks[c].kpool;
+                    }
                     lmi.act_buf    = S.slab.get();
                     lmi.act_type   = S.act_type;
                     const bool on_dev = chunk_on_dev(chunks[c].slab_row, chunks[c].n);     // T-DV-08g: read the device rows in place, write the chunk buffer, copy back
@@ -2805,10 +2813,6 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                             lmi.inp_v_idxs     = reg + 3*unit;
                             lmi.inp_k_idxs_swa = reg + 4*unit;
                             lmi.inp_v_idxs_swa = reg + 5*unit;
-                            lmi.inp_k_rot      = pbase + S.swa_inp_const;
-                            lmi.inp_v_rot      = pbase + S.swa_inp_const + 65536;
-                            lmi.inp_k_rot_swa  = pbase + S.swa_inp_const + 131072;
-                            lmi.inp_v_rot_swa  = pbase + S.swa_inp_const + 196608;
                         }
                     }
                     double tc = 0.0;
@@ -3494,13 +3498,18 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
         err = "already enabled";
         return false;
     }
+    if (model.has_weight_keyed_transforms()) {
+        err = "the model has per-weight scale tensors or Hadamard-folded weights, which the pass's bank copies cannot carry";
+        return false;
+    }
     const bool dense = model.arch == LLM_ARCH_QWEN35;
     const bool flint  = model.arch == LLM_ARCH_FLINT;
     const bool laguna = model.arch == LLM_ARCH_LAGUNA;   // plan docs/plans/dsv4-exclusive-expert-tiers-plan.md 12.34: a sliding-window MoE like Flint (base + window cache, dense leading layers, a shared expert)
     const bool swa_moe = flint || laguna;
     const bool dsv41  = model.arch == LLM_ARCH_DEEPSEEK41;
-    if (model.arch != LLM_ARCH_QWEN35MOE && !dense && !swa_moe && !dsv41) {
-        err = "the layer-major prefill supports the Qwen3.5/3.6 MoE, the dense Qwen3.5/3.8, the Flint MoE, the Laguna MoE and the DeepSeek V4.1 architectures only";
+    const bool qwen4  = model.arch == LLM_ARCH_QWEN4EXP;
+    if (model.arch != LLM_ARCH_QWEN35MOE && !qwen4 && !dense && !swa_moe && !dsv41) {
+        err = "the layer-major prefill supports the Qwen3.5/3.6 MoE, the Qwen4 MoE, the dense Qwen3.5/3.8, the Flint MoE, the Laguna MoE and the DeepSeek V4.1 architectures only";
         return false;
     }
     const lm_mem_t mem = lm_mem_of(memory.get());
@@ -3540,6 +3549,10 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
     // (a 10k-token prompt took 22.7 minutes on the ordinary path, 27 times slower, plan 12.22): refused here by name. LLAMA_LM_ALLOW_MULTI_SEQ=1 lifts the refusal for research.
     if (dsv41 && cparams.n_seq_max > 1 && !allow_multi_seq) {
         err = "the DeepSeek V4.1 layer-major pass needs one slot (-np " + std::to_string(cparams.n_seq_max) + " gives every sequence its own KV stream, with or without -kvu, and the pass would decline every batch): use -np 1";
+        return false;
+    }
+    if (qwen4 && cparams.n_rs_seq != 0) {
+        err = "the qwen4exp pass does not take a context with rollback snapshots (MTP / --spec)";
         return false;
     }
     if (!cparams.flash_attn || !cparams.causal_attn) {
@@ -3598,7 +3611,8 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
             streamed_list.push_back(il);
             continue;
         }
-        if (ly.attn_norm == nullptr || ly.attn_norm->buffer == nullptr || ggml_backend_buffer_is_host(ly.attn_norm->buffer)) {
+        const ggml_tensor * ln = qwen4 ? ly.hc_attn_norm : ly.attn_norm;     // qwen4exp: hyper-connections in place of the layer norms
+        if (ln == nullptr || ln->buffer == nullptr || ggml_backend_buffer_is_host(ln->buffer)) {
             err = "layer " + std::to_string(il) + " is not offloaded to the device (its attention weights are on the host): the layer-major pass computes everything but the routed experts on the device";
             return false;
         }
@@ -3613,7 +3627,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
             err = "layer " + std::to_string(il) + " has no routed-expert bank";
             return false;
         }
-        if (swa_moe || dsv41) {
+        if (swa_moe || dsv41 || qwen4) {
             // the stock fit may put some tensors of a layer's expert bank on the device and the rest on the host (a partial layer); the pass stages a bank as one package, so a bank must be wholly on one side
             const ggml_tensor * bank[] = { ly.ffn_gate_exps, ly.ffn_up_exps, ly.ffn_down_exps, ly.ffn_gate_up_exps };
             int n_host = 0, n_dev = 0;

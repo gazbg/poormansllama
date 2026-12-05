@@ -290,3 +290,33 @@ Status: **done for the contract below** (W1-W6 merged, `third_party/llama.cpp` =
 | Claims limited to what was run | this section |
 
 Decisions taken during the work (all reversible; section 7 has the reasons): pin b12004 (D1), six waypoints (D2), keep the fork MoE / MTP engines and leave upstream's off (D3), sync on need (D4); drop the fork's G30 and G31l and the T-GPLR-16 sched probe in favour of upstream's; move the fork's causal `op_params` to slots 12-14; upstream's parameters before the fork's in `build_moe_ffn`; fork hooks in `decode()` run on the sanitised batch; re-apply the KV pin through `set_attn_n_pad`; perplexity instead of greedy text as the cross-build numerical gate; IQ-family-level instead of case-level backend-op gate; the performance cells of the control were not recorded in advance (G7 is a same-session A/B); intermediate waypoints skip the full `test-backend-ops` run.
+
+## 10. Second sync (2026-12-05): b12004 -> b13010, for Qwen4
+
+Owner request (`/goal`): add Qwen4 35B support by merging the latest official llama.cpp, and support the model in the layer-major prefill. Owner redirect during the work: "1st finish the gtx 5090 support , later we will explore the gtx 1070".
+
+**State.** Done for the merge. `third_party/llama.cpp` = upstream b13010 (`3bf411934`) plus the fork delta, tree `ecde2a5dccf52c5c5b9c9516c483eaa0af9bb647`. Scratch commits on `sync/q1`: `556442747` (merge), `a79a1d2b9` (build fixes), `13d93c70f` (dup-ids guard). Qwen4 on the layer-major path is NOT part of this section.
+
+**Decisions** (all reversible):
+- One merge to b13010 (1,006 upstream commits), no waypoints. 28 conflicting files.
+- The fork's duplicate-expert-ID helper in MUL_MAT_ID is dropped: upstream handles it (#32505). Upstream's new few-column MMQ keeps one entry per (expert, token), so its dispatch skips nodes flagged `GGML_MOE_HYBRID_ID_FLAG_DUP`.
+- GTX 1070 (Pascal) paths are deferred, not ported: the int8 Q/K attention tile (`LLAMA_FATTN_TILE_Q8QK`; `--lm-prefill-attn-int8` now warns that it has no effect) and `GGML_CUDA_MMQ_ID_FLAT` / `_REMAINDER`. `setup.ps1` / `setup.sh` rows for that card still mention them.
+- Fork residency paths refuse models with weight-keyed scales or Hadamard transforms.
+- Server: the upstream checkpoint blob type forces a copy where the fork moved the in-pass checkpoint blob (H111); expected cost ~10-15 ms per in-pass checkpoint, not measured. The fork's hybrid-only speculative fit block is ported to the new fit API.
+- A textual merge broke the fork's last-layer output crop in `laguna.cpp`; restored.
+- The G4 / G6 reference model of the first sync is no longer on disk; Ornith-1.0-35B Q4_K_M (`qwen35moe`) is used instead.
+
+**Evidence** (RTX 5090 Laptop, MSVC, CUDA 13.2; logs `build/llama-cuda/sync-gates/q1-b13010/`):
+
+| Check | Result |
+|---|---|
+| build | exit 0 |
+| host ctest (layer-streaming regex) | 87/87 |
+| full ctest without a GPU | 64/66; the two failures are missing Python modules (numpy, torch) |
+| perplexity, 8 chunks of 512 | synced 10.5566 = pure upstream b13010 10.5566 (every chunk equal); pre-merge control 10.5378 |
+| `test-backend-ops` | 168 failing cases on synced and on pure upstream; 0 synced failures outside the known IQ family (2 IQ-family cases fail on synced only) |
+| flash attention q8_0 head 256 (GQA8) | OK |
+| `test-moe-hybrid-dup-ids` | 80/80 after the guard and an F32 tolerance fix (upstream sends F32 banks to MMF with TF32) |
+| server `--hybrid-moe --lm-prefill`, Ornith | generated text equal to the control on 4 requests; warm cold-prompt prefill 1,076-1,077 (control) against 1,090-1,095 t/s, decode 155-181 on both |
+
+**Not tested:** DeepSeek V4.1, Laguna, Flint, dense Qwen3.8, vision / mtmd (the vision-on-demand port), `--gpu-instances` (compiled only), `--lm-prefill` without `--hybrid-moe`, MTP with the hybrid server, the Linux build, the GTX 1070. No memcheck run in this sync.

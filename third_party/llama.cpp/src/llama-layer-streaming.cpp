@@ -139,6 +139,8 @@ const llama_ls_adapter * llama_ls_select_adapter(llm_arch arch, std::string & re
             return llama_ls_qwen35_adapter();
         case LLM_ARCH_QWEN35MOE:
             return llama_ls_qwen35moe_adapter();
+        case LLM_ARCH_QWEN4EXP:
+            return llama_ls_qwen4exp_adapter();
         case LLM_ARCH_FLINT:
             return llama_ls_flint_adapter();
         case LLM_ARCH_LAGUNA:
@@ -172,6 +174,11 @@ std::string llama_ls_probe_capability(const char * model_path, llama_ls_capabili
     cap.arch = arch_name;
     std::string sel_reason;
     const llama_ls_adapter * adapter = llama_ls_select_adapter(llm_arch_from_string(arch_name), sel_reason);
+    if (adapter != nullptr && llm_arch_from_string(arch_name) == LLM_ARCH_QWEN4EXP) {
+        cap.supported = false;
+        cap.reason = "the qwen4exp adapter serves the server's --lm-prefill only (the layer-streaming runner has no qwen4exp graph)";
+        return "off";
+    }
     if (adapter != nullptr && llm_arch_from_string(arch_name) == LLM_ARCH_FLINT) {
         // the Flint adapter serves the server's --lm-prefill (src/llama-lm-prefill.cpp); the layer-streaming runner has no Flint graph, so it must not report the architecture as supported
         cap.supported = false;
@@ -3406,6 +3413,10 @@ bool llama_layer_streaming::init(const llama_model & model, int n_slots_, int de
     act_slab_dtype = act_slab_dtype_;
     tg_max_width = tg_max_width_ > 0 ? tg_max_width_ : 1;
 
+    if (model.has_weight_keyed_transforms()) {
+        error_msg = "the model has per-weight scale tensors or Hadamard-folded weights, which device slot copies cannot carry";
+        return false;
+    }
     if (n_slots <= 0 || n_slots > 16) {
         error_msg = "invalid slot count: must be in 1..16";
         return false;

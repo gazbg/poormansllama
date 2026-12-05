@@ -113,11 +113,9 @@ struct llama_lm_state {
     ggml_backend_buffer_ptr swa_mask;
     size_t                 swa_mask_slot = 0;
     int32_t                swa_mask_slots = 0;
-    // the same buffer, behind the masks: the small per-chunk inputs of the pieces (positions and the cell indices of the two caches; one slot of `swa_inp_slot` bytes per chunk) and the constant
-    // rotation matrices of the two caches (`swa_inp_const`, 4 x 64 KiB)
+    // the same buffer, behind the masks: the small per-chunk inputs of the pieces (positions and the cell indices of the two caches; one slot of `swa_inp_slot` bytes per chunk)
     size_t                 swa_inp_off = 0;
     size_t                 swa_inp_slot = 0;
-    size_t                 swa_inp_const = 0;
     size_t                 swa_alloc_bytes = 0;     // the whole buffer (what the footprint accounting subtracts)
     // DeepSeek V4.1 (T-DV-06): the values a layer hands to a later one, per row of the segment: the FFN pre-mix (two halves of [hc, slab_tokens] F32), the indexer top-k
     // ([dsv4_topk_max, slab_tokens] I32) and the candidate blocks ([dsv4_cand_max, slab_tokens] I32)
