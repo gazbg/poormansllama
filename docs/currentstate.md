@@ -28,11 +28,11 @@ risk tail.
 ## 2026-12-05 (llama.cpp synced to upstream b13010 for Qwen4)
 
 Record: `docs/plans/upstream-sync-plan.md` section 10 (decisions, gates, untested areas).
-Qwen4 runs with `--hybrid-moe` and `--lm-prefill`: `docs/plans/qwen4-layer-major.md`.
+Qwen4 with `--hybrid-moe --lm-prefill` (`docs/plans/qwen4-layer-major.md`): decode 64 t/s, no disk reads.
 
 ## 2026-12-04 (exclusive RAM/VRAM expert tiers: replay, probe, engine swap)
 
-`unique-expert-tiers-sim.md`: a fixed GPU core from other tasks hits 19-30 points less; flushed two-way swaps overlap; a copy-back per promotion cost +9..11% decode.
+`unique-expert-tiers-sim.md`: fixed GPU core from other tasks -19..-30 points; flushed swaps overlap; copy-back +9..11% decode.
 `expert-swap-plan.md`: swap built (`LLAMA_MOE_HYBRID_SWAP=1`, off), bytes exact; Laguna decodes 4.5 tok/s, RAM pool 7.6, today 18.2. Do not use.
 
 ## 2026-12-04 (unified expert pool for hybrid MoE: decode cache and prefill window in one pool)

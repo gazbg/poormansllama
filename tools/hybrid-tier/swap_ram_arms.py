@@ -7,7 +7,9 @@
 
 Arms: T = today (experts read through the file mapping), P = engine-owned RAM expert pool (experts stay in RAM while
 in VRAM), S = pool with swapping (RAM holds only experts that are not in VRAM; an evicted expert is copied back),
-SV = S with every copied-back expert and every published slot compared with the model file (exactness, no timing).
+SV = S with every copied-back expert and every published slot compared with the model file (exactness, no timing),
+C = stock decode with the experts on the CPU (--cpu-moe -fit off), no hybrid engine,
+N = T with the whole expert set page-locked (LLAMA_MOE_HYBRID_PIN_MIB=--pin-mib).
 Each session: one warm-up request, then the measured ones. Per request the prompt is evaluated first (n_predict 0) and
 the decode request reuses it, so its disk reads are those of decoding. Disk bytes are the machine's physical-disk read
 counter. stdlib only.
@@ -34,10 +36,13 @@ def disk_read_bytes():
 
 
 def config(a, arm, d):
-    args = ["-m", a.model, "-c", "8192", "-np", "1", "-fa", "on", "--hybrid-moe", "-fitt", str(a.fitt), "--swa-full", "--ctx-checkpoints", "0",
-            "--cache-ram", "0"]
+    args = ["-m", a.model, "-c", str(a.ctx), "-np", "1", "-fa", "on", "--swa-full", "--ctx-checkpoints", "0", "--cache-ram", "0"]
+    args += ["--cpu-moe", "-ngl", "99", "-fit", "off"] if arm == "C" else ["--hybrid-moe", "-fitt", str(a.fitt)]
+    args += [x for e in a.extra for x in e.split()]
     env = {"LLAMA_MOE_HYBRID_LOG": os.path.join(d, "hybrid.jsonl")}
-    if arm != "T":
+    if arm == "N":
+        env["LLAMA_MOE_HYBRID_PIN_MIB"] = str(a.pin_mib)
+    if arm not in ("T", "C", "N"):
         env["LLAMA_MOE_HYBRID_POOL_MIB"] = str(a.pool_mib)
         env["LLAMA_HYBRID_TRIM_AVAIL_MIB"] = "0"       # a trim would page the pool out
     if arm in ("S", "SV"):
@@ -91,12 +96,18 @@ def run(a):
             res["start_s"] = time.time() - t0
             sampler = wpc.Sampler(srv.proc.pid, os.path.join(d, "counters.jsonl"))
             sampler.start()
+            prefix = ""
+            if a.prefix_file:
+                prefix = open(a.prefix_file, encoding="utf-8", errors="replace").read()
+                prefix = (prefix[: a.prefix_chars] if a.prefix_chars else prefix) + "\n\n"
             for i, text in enumerate(PROMPTS[: a.requests + 1]):
+                text = prefix + text
                 body = {"prompt": text, "n_predict": 0, "cache_prompt": True, "temperature": 0.0}
                 st, js = srv.api("/completion", body)
                 if st != 200:
                     raise RuntimeError("prompt request %d: status %s %s" % (i, st, js))
                 prompt_ms = js.get("timings", {}).get("prompt_ms", 0.0)
+                prompt_n, cache_n = js.get("timings", {}).get("prompt_n"), js.get("timings", {}).get("cache_n")
                 before, log0 = disk_read_bytes(), last_log(d)
                 c0 = wpc.snapshot(srv.proc.pid)
                 body["n_predict"] = a.tokens
@@ -107,12 +118,12 @@ def run(a):
                 c1 = wpc.snapshot(srv.proc.pid)
                 after, log1 = disk_read_bytes(), last_log(d)
                 tm = js.get("timings", {})
-                r = {"warmup": i == 0, "prompt_ms": prompt_ms, "predicted_n": tm.get("predicted_n"), "predicted_ms": tm.get("predicted_ms"),
-                     "disk_gb": (after - before) / 1e9, "log_before": log0, "log_after": log1, "counters_before": c0, "counters_after": c1,
+                r = {"warmup": i == 0, "prompt_ms": prompt_ms, "prompt_n": prompt_n, "cache_n": cache_n, "predicted_n": tm.get("predicted_n"), "predicted_ms": tm.get("predicted_ms"),
+                     "decode_prompt_n": tm.get("prompt_n"), "decode_prompt_ms": tm.get("prompt_ms"), "disk_gb": (after - before) / 1e9, "log_before": log0, "log_after": log1, "counters_before": c0, "counters_after": c1,
                      "text": js.get("content", "")}
                 res["requests"].append(r)
-                print("%-3s req %d%s: prompt %.1f s, %s tokens in %.1f s = %.2f tok/s, disk read %.2f GB" % (
-                    arm, i, " (warm-up)" if i == 0 else "", prompt_ms / 1e3, r["predicted_n"], r["predicted_ms"] / 1e3,
+                print("%-3s req %d%s: prompt %s new + %s cached in %.1f s, decode request reprocessed %s, %s tokens in %.1f s = %.2f tok/s, disk read %.2f GB" % (
+                    arm, i, " (warm-up)" if i == 0 else "", prompt_n, cache_n, prompt_ms / 1e3, r["decode_prompt_n"], r["predicted_n"], r["predicted_ms"] / 1e3,
                     1e3 * r["predicted_n"] / r["predicted_ms"], r["disk_gb"]), flush=True)
                 json.dump(res, open(os.path.join(d, "result.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
         finally:
@@ -185,6 +196,11 @@ def main():
     r.add_argument("--requests", type=int, default=3)
     r.add_argument("--pool-mib", type=int, default=36864)
     r.add_argument("--fitt", type=int, default=1024)
+    r.add_argument("--pin-mib", type=int, default=33792)
+    r.add_argument("--ctx", type=int, default=8192)
+    r.add_argument("--extra", action="append", default=[], help="extra server arguments for every arm (one string, split at spaces)")
+    r.add_argument("--prefix-file", help="text put before every prompt")
+    r.add_argument("--prefix-chars", type=int, default=0, help="only the first N characters of the prefix file")
     r.add_argument("--env", action="append", default=[], help="extra NAME=VALUE for every arm")
     r.add_argument("--allow-noisy", action="store_true", help="run although the machine reads by itself or holds a large system cache")
     r.add_argument("--port", type=int, default=18080)

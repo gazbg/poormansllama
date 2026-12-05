@@ -106,3 +106,55 @@ Decode speed from the same sessions (not a controlled measurement): about 24-27 
 
 Vision, the MTP block, contexts above 32k, `-np > 1`, `--lm-prefill-fuse`, bf16 slab, other quantisations of this model, Linux, the
 GTX 1070. No memcheck run. Hit-versus-fresh equality with `--hybrid-moe` (the dynamic cache is not residency invariant).
+
+## RAM and VRAM fit, decode on this machine (2026-12-05, merged tree)
+
+Question (owner): this model's size is the target; does it fit when system memory and VRAM are used together.
+
+Size split from the GGUF headers (58.0 GiB):
+
+| part | GiB |
+|---|---|
+| routed expert banks, 40 trunk layers (q8_0, 816 MiB per layer) | 31.9 |
+| per-layer embedding table (read row by row) | 20.3 |
+| MTP block (bf16, not used here) | 1.5 |
+| everything else | about 4.3 |
+
+Setup: RTX 5090 Laptop 24 GB, 61.7 GiB RAM, mains power, quiet machine (reads 2 MB/s, 54 GB available before the first arm),
+build of the merged tree (host tests 90/90). Server: `-c 32768 -np 1 -fa on --swa-full --ctx-checkpoints 0 --cache-ram 0
+--lm-prefill --lm-prefill-prearm off`. T adds `--hybrid-moe -fitt 1024`; N is T with `LLAMA_MOE_HYBRID_PIN_MIB=33792`; C is
+`--cpu-moe -ngl 99 -fit off`. Prompt of about 9.7k tokens, 200 greedy tokens, one warm-up and three measured requests per session
+(`tools/hybrid-tier/swap_ram_arms.py`). With these flags the decode request reprocesses the whole prompt (the recurrent memory
+cannot roll back one token), so every request is a full prefill and 200 decoded tokens.
+
+Order T N N T C (verdict `qwen4-pin1`, PASS, GPU clean):
+
+| arm | decode, pooled median | session medians | prefill of 9.7k tokens | disk read per request |
+|---|---|---|---|---|
+| T hybrid | 15.67 ms/token (63.8 tok/s) | 15.60, 15.74 | 4.7 s | 0.00 GB |
+| N hybrid, experts page-locked | 15.60 ms/token (64.1 tok/s) | 15.63, 15.58 | 4.7 s | 0.00 GB |
+| C stock, experts on the CPU (one session) | 36.73 ms/token (27.2 tok/s) | 36.73 | 4.4 s | up to 0.01 GB |
+
+An earlier single T session (`qwen4-t1`, first run after the build) gave 60.6-63.8 tok/s, 0.01 GB of disk per request, no
+pagefile writes and no server hard faults after the warm-up.
+
+Engine log, T, measured requests: expert cache 134 slots per layer of 256 at start (109 after a pass, then it regrows), hit rate
+90.6%, 14.4 promotions per token. Mean per token: engine span 10.3 ms (6.9 ms of it the attention front), host serve 1.8 ms,
+GPU waiting for the CPU experts 0.9 ms, gap between tokens 2.2 ms.
+
+Page-locking: without N nothing is locked (31.9 GiB is above the 24 GiB default budget). N reports 34.2 GB registered with no
+error; the reported registration time of 0.6 ms is surprising for that size and was not looked into. Hit rate, promotions, stall
+and generated text equal T. The rule set before the run (N counts only with a pooled median at least 5% lower and both sessions
+below both T sessions) is not met: no gain seen.
+
+Memory: system commit peaked at 79.2 GB of about 80 GB with the hybrid server (the pagefile grew), 64.5 GB with C, and returned
+to 18.8 GB afterwards. Available RAM stayed at 13.6 GB or more. What the commit consists of was not looked into.
+
+Conclusions and limits:
+
+- The model fits this machine as the engine is: requests read nothing from disk to speak of. Exclusive RAM/VRAM tiers (the swap of
+  `expert-swap-plan.md`) cannot make it faster here, since what they save is disk reads.
+- The GPU waits 0.9 ms per 15.7 ms token for the CPU experts, so a cache that never misses would gain on the order of 6%
+  (read off the log, not measured; promotion traffic not counted).
+- Not tested: contexts above 32k, other programs competing for RAM (the table and the experts then compete for the file cache),
+  decodes above 200 tokens, MTP, vision, `LLAMA_LM_POOL_INPLACE=1` on this model. All of it is one machine and short sessions.
