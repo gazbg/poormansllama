@@ -562,7 +562,7 @@ static size_t lm_host_slab_cap() {
 
 // the width of one slab row: the HC state (n_embd x hc floats) for V4.1, the embedding otherwise
 static int64_t lm_row_elems(const llama_model & model) {
-    if (model.arch == LLM_ARCH_DEEPSEEK41) {
+    if (model.arch == LLM_ARCH_DEEPSEEK41 || model.arch == LLM_ARCH_QWEN4EXP) {
         return (int64_t) model.hparams.n_embd*(int64_t) model.hparams.dsv4_hc_mult;
     }
     return model.hparams.n_embd_inp();
@@ -708,6 +708,19 @@ llama_lm_plan llama_context::lm_make_plan(const llama_batch & b) const {
         }
         if (mem.dsv4_swa->get_has_shift()) {
             pl.why = "a K-shift is pending";
+            return pl;
+        }
+    }
+
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        // G43: token batches only (the slab row is the wide residual, not an embedding), and no in-pass checkpoints (their writer serves two recurrent rows per layer; qwen4exp has a third, and an indexer cache)
+        if (pl.embd) {
+            pl.why = "an embedding batch is not taken by the qwen4exp pass";
+            pl.embd = false;
+            return pl;
+        }
+        if (!lm_state->snap_req.empty()) {
+            pl.why = "in-pass checkpoints are not taken by the qwen4exp pass (drop --lm-prefill-fuse)";
             return pl;
         }
     }
@@ -1942,6 +1955,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         int64_t                  slab_row = 0; // first row of the chunk inside the segment's slab half
         std::vector<uint8_t>     raw_mask;     // V4.1: the raw window mask as the stock graph of this ubatch would see it (captured right after apply)
         std::vector<llama_token> prev;         // V4.1: the Engram token history of the chunk (captured right after apply)
+        llm_graph_lm_kpool       kpool;        // qwen4exp: the QSA k-pool inputs of the chunk (captured right after apply)
     };
     std::vector<chunk_t> chunks((size_t) n_chunks);
 
@@ -2566,6 +2580,13 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                 su_mask += (double) (ggml_time_us() - su_m0);
             }
 
+            if (model.arch == LLM_ARCH_QWEN4EXP) {
+                // G43: the k-pool inputs come from the memory-wide pool layout, which holds the later chunks' pools by the time the pass runs a layer: take them now
+                if (!llm_graph_qwen4exp_capture_kpool(vmctx.get(), model, vmctx->get_ubatch(), chunks[c].kpool)) {
+                    return fail("could not capture the k-pool inputs of a chunk", -3);
+                }
+            }
+
             if (c == 0 && lmem.mh != nullptr) {
                 // the first chunk of the pass: make the recurrent state cell what the in-graph "zero this cell, then gather from src" would have made it, and let every
                 // chunk (this one included) run with the identity gather it will see once all chunks are applied
@@ -2584,7 +2605,8 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                         if (!hparams.is_recr(il)) {
                             continue;
                         }
-                        for (ggml_tensor * t : { rc->get_r_l(il), rc->get_s_l(il) }) {
+                        // qwen4exp: a PLE layer has a second convolution history (p), in the same cells
+                        for (ggml_tensor * t : { rc->get_r_l(il), rc->get_s_l(il), model.arch == LLM_ARCH_QWEN4EXP && hparams.is_ple(il) ? rc->get_p_l(il) : nullptr }) {
                             if (t == nullptr) {
                                 continue;
                             }
@@ -2740,6 +2762,9 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                     lmi.kind       = 1;
                     lmi.il         = il;
                     lmi.layer      = &layer_of(il);
+                    if (model.arch == LLM_ARCH_QWEN4EXP) {
+                        lmi.kpool = &chunks[c].kpool;
+                    }
                     lmi.act_buf    = S.slab.get();
                     lmi.act_type   = S.act_type;
                     const bool on_dev = chunk_on_dev(chunks[c].slab_row, chunks[c].n);     // T-DV-08g: read the device rows in place, write the chunk buffer, copy back
@@ -3482,8 +3507,9 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
     const bool laguna = model.arch == LLM_ARCH_LAGUNA;   // plan docs/plans/dsv4-exclusive-expert-tiers-plan.md 12.34: a sliding-window MoE like Flint (base + window cache, dense leading layers, a shared expert)
     const bool swa_moe = flint || laguna;
     const bool dsv41  = model.arch == LLM_ARCH_DEEPSEEK41;
-    if (model.arch != LLM_ARCH_QWEN35MOE && !dense && !swa_moe && !dsv41) {
-        err = "the layer-major prefill supports the Qwen3.5/3.6 MoE, the dense Qwen3.5/3.8, the Flint MoE, the Laguna MoE and the DeepSeek V4.1 architectures only";
+    const bool qwen4  = model.arch == LLM_ARCH_QWEN4EXP;
+    if (model.arch != LLM_ARCH_QWEN35MOE && !qwen4 && !dense && !swa_moe && !dsv41) {
+        err = "the layer-major prefill supports the Qwen3.5/3.6 MoE, the Qwen4 MoE, the dense Qwen3.5/3.8, the Flint MoE, the Laguna MoE and the DeepSeek V4.1 architectures only";
         return false;
     }
     const lm_mem_t mem = lm_mem_of(memory.get());
@@ -3523,6 +3549,10 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
     // (a 10k-token prompt took 22.7 minutes on the ordinary path, 27 times slower, plan 12.22): refused here by name. LLAMA_LM_ALLOW_MULTI_SEQ=1 lifts the refusal for research.
     if (dsv41 && cparams.n_seq_max > 1 && !allow_multi_seq) {
         err = "the DeepSeek V4.1 layer-major pass needs one slot (-np " + std::to_string(cparams.n_seq_max) + " gives every sequence its own KV stream, with or without -kvu, and the pass would decline every batch): use -np 1";
+        return false;
+    }
+    if (qwen4 && cparams.n_rs_seq != 0) {
+        err = "the qwen4exp pass does not take a context with rollback snapshots (MTP / --spec)";
         return false;
     }
     if (!cparams.flash_attn || !cparams.causal_attn) {
@@ -3581,7 +3611,8 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
             streamed_list.push_back(il);
             continue;
         }
-        if (ly.attn_norm == nullptr || ly.attn_norm->buffer == nullptr || ggml_backend_buffer_is_host(ly.attn_norm->buffer)) {
+        const ggml_tensor * ln = qwen4 ? ly.hc_attn_norm : ly.attn_norm;     // qwen4exp: hyper-connections in place of the layer norms
+        if (ln == nullptr || ln->buffer == nullptr || ggml_backend_buffer_is_host(ln->buffer)) {
             err = "layer " + std::to_string(il) + " is not offloaded to the device (its attention weights are on the host): the layer-major pass computes everything but the routed experts on the device";
             return false;
         }
@@ -3596,7 +3627,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
             err = "layer " + std::to_string(il) + " has no routed-expert bank";
             return false;
         }
-        if (swa_moe || dsv41) {
+        if (swa_moe || dsv41 || qwen4) {
             // the stock fit may put some tensors of a layer's expert bank on the device and the rest on the host (a partial layer); the pass stages a bank as one package, so a bank must be wholly on one side
             const ggml_tensor * bank[] = { ly.ffn_gate_exps, ly.ffn_up_exps, ly.ffn_down_exps, ly.ffn_gate_up_exps };
             int n_host = 0, n_dev = 0;

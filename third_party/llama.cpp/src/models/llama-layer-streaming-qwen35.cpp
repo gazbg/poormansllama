@@ -160,6 +160,16 @@ static const llama_ls_adapter adapter_qwen35moe = {
     nullptr,
 };
 
+// G43: Qwen4. The same rolling package as the Qwen3.5/3.6 MoE (the routed-expert bank of one layer); the layer-streaming runner has no qwen4exp graph, the adapter serves --lm-prefill only.
+static const llama_ls_adapter adapter_qwen4exp = {
+    "qwen4exp",
+    "moe-expert-bank",
+    /*merge_resident=*/true,
+    /*causal_implicit=*/true,
+    qwen35moe_package,
+    nullptr,
+};
+
 } // anonymous namespace
 
 static const llama_ls_adapter adapter_qwen35 = {
@@ -177,6 +187,10 @@ const llama_ls_adapter * llama_ls_qwen35_adapter() {
 
 const llama_ls_adapter * llama_ls_qwen35moe_adapter() {
     return &adapter_qwen35moe;
+}
+
+const llama_ls_adapter * llama_ls_qwen4exp_adapter() {
+    return &adapter_qwen4exp;
 }
 
 #endif // LLAMA_LAYER_STREAMING

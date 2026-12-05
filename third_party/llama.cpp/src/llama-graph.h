@@ -900,6 +900,18 @@ struct llama_dense_stream;
 // act_in / act_out are device addresses inside the pass's slab (act_buf); the flash attention of kind 1 uses the implicit causal mask:
 // the ubatch's first query sits in cell kv_cell0 + q_pos_base, keys [kv_cell0, kv_cell0 + n_kv_valid) are live (the sequence's cells are kv_cell0 + the row's index in the sequence, which is its
 // position except behind M-RoPE image rows, which share one position: VOD-4).
+// G43 (qwen4exp): the QSA k-pool inputs of one chunk, as the stock graph of this ubatch would fill them. They are captured on the host right after the chunk was applied: the pool layout is
+// memory-wide and already holds the later chunks' pools when the pass runs a layer.
+struct llm_graph_lm_kpool {
+    std::vector<int32_t>     pool_cells;
+    std::vector<int32_t>     pool_idxs;
+    std::vector<ggml_fp16_t> pool_mask;
+    std::vector<int32_t>     tail_idxs;
+    std::vector<int32_t>     new_pool_idxs;
+    std::vector<int64_t>     new_pool_rep;
+    std::vector<int32_t>     new_pool_pos;
+};
+
 struct llm_graph_lm {
     int                  kind            = 0;
     int                  il              = -1;
@@ -937,7 +949,11 @@ struct llm_graph_lm {
     void *                           dsv4_cand           = nullptr;
     int32_t                          dsv4_cand_max       = 0;
     bool                             dsv4_engram_nopf    = false;     // T-DV-08f: the pass prefetches the Engram rows itself (a background thread); the piece's input does not
+    const llm_graph_lm_kpool *       kpool               = nullptr;   // qwen4exp: the chunk's k-pool inputs (see above)
 };
+
+// G43 (qwen4exp): fill `out` from the chunk's memory context, to be called right after its apply(). false: the context is not the indexer memory the architecture needs.
+bool llm_graph_qwen4exp_capture_kpool(const llama_memory_context_i * mctx, const llama_model & model, const llama_ubatch & ubatch, llm_graph_lm_kpool & out);
 
 // T-DV-06: the raw window mask the stock graph of this ubatch would see, filled from the cell metadata as it stands now (host bytes, the layout of the graph's input tensor)
 bool llm_graph_dsv4_capture_raw_mask(const llama_memory_context_i * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams, std::vector<uint8_t> & out);

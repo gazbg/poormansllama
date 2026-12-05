@@ -9,5 +9,5 @@ base_found_by=tools/find-upstream-base.py on commit 6dae153 (3403 of 3488 files 
 # State of the sync (docs/plans/upstream-sync-plan.md): the vendored tree is upstream synced_tag plus the fork delta.
 synced_tag=b13010
 synced_sha=3bf411934ca8e79759b8dd676dfdf0cf6aad3f73
-# Second sync (2026-12-05, upstream-sync-plan.md section 10): b12004 -> b13010 in one merge; fork delta 188 files (123 added, 65 modified).
+# Second sync (2026-12-05, upstream-sync-plan.md section 10): b12004 -> b13010 in one merge; fork delta 190 files (123 added, 67 modified) with the Qwen4 layer-major commit.
 # The sync of 2026-10-30 (decision D1: target b12004) is complete; base_* is the OLD fork point, kept for the record.

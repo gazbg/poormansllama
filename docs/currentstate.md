@@ -27,7 +27,8 @@ risk tail.
 
 ## 2026-12-05 (llama.cpp synced to upstream b13010 for Qwen4)
 
-Record: `docs/plans/upstream-sync-plan.md` section 10 (decisions, gates, untested areas). Qwen4 work: next.
+Record: `docs/plans/upstream-sync-plan.md` section 10 (decisions, gates, untested areas).
+Qwen4 runs with `--hybrid-moe` and `--lm-prefill`: `docs/plans/qwen4-layer-major.md`.
 
 ## 2026-11-30 (DeepSeek V4.1 decode: predicted read-ahead in the gaps of the demand reads, 8% faster)
 

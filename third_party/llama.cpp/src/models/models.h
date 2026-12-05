@@ -3217,6 +3217,10 @@ struct llama_model_qwen4exp : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     protected:
+#ifdef LLAMA_LAYER_STREAMING
+        // G43: one piece of a layer-major prefill pass, per launch (params.lm; llama-lm-prefill.cpp)
+        void build_lm_graph();
+#endif
         // the helpers alone, graph_mtp builds its own body
         struct no_build {};
         graph(const llm_graph_params & params, no_build) :

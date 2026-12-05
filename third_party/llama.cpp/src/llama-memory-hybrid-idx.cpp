@@ -12,6 +12,10 @@
 #include <stdexcept>
 #include <type_traits>
 
+#ifdef LLAMA_LAYER_STREAMING
+extern bool llama_kv_lazy_suppress;   // llama-kv-cache.cpp
+#endif
+
 //
 // llama_memory_hybrid_idx
 //
@@ -64,6 +68,15 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
+
+#ifdef LLAMA_LAYER_STREAMING
+        // never a lazy KV buffer for the indexer: the lazy commit (LLAMA_KV_LAZY, which --hybrid-moe turns on) is one process-wide region and the attention cache takes it
+        struct lazy_guard_t {
+            bool prev;
+            lazy_guard_t() : prev(llama_kv_lazy_suppress) { llama_kv_lazy_suppress = true; }
+            ~lazy_guard_t() { llama_kv_lazy_suppress = prev; }
+        } lazy_guard;
+#endif
 
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,

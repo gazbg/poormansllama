@@ -3422,7 +3422,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         }
-        if (use_implicit_causal_mask()) {
+        // a pass piece that brings its own mask (the QSA selection of qwen4exp, over the ordinary views) keeps it
+        if (use_implicit_causal_mask() && !(lm != nullptr && kq_mask != nullptr)) {
 #ifdef LLAMA_LAYER_STREAMING
             if (lm != nullptr) {
                 // G32: the K/V views are as wide as the chunk's memory context made them (padded to 256); the kernel iterates the view, so cut it to the live keys, as layer_major_pp's per-chunk patch does

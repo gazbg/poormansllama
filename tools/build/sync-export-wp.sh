@@ -11,7 +11,7 @@ T=$(git -C "$SCRATCH" rev-parse "$BRANCH^{tree}")
 # a parentless commit of the tree: the blobless scratch clone cannot serve its own history to another repository
 R=$(echo "export of $BRANCH $(git -C "$SCRATCH" rev-parse "$BRANCH")" | git -C "$SCRATCH" commit-tree "$T")
 git -C "$SCRATCH" update-ref "refs/export/$NAME" "$R"
-git fetch -q "$SCRATCH" "refs/export/$NAME:refs/sync/$NAME"
+git fetch -q "$SCRATCH" "+refs/export/$NAME:refs/sync/$NAME"   # "+": a second export of a branch is another parentless commit
 test "$(git rev-parse "refs/sync/$NAME^{tree}")" = "$T" || { echo "fetched tree differs"; exit 1; }
 git rm -r -q -f third_party/llama.cpp
 git read-tree --prefix=third_party/llama.cpp/ -u "refs/sync/$NAME"
