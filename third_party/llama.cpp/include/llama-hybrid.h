@@ -67,6 +67,22 @@ LLAMA_API bool llama_lm_prefill_enable(struct llama_context * ctx, const struct 
 LLAMA_API void llama_lm_prefill_disable(struct llama_context * ctx);
 LLAMA_API bool llama_lm_prefill_active(const struct llama_context * ctx);
 
+// Statistics of a running layer-major pass. The whole batch runs inside one llama_decode, and no token of it is finished before the last layer, so the caller cannot measure progress from outside.
+// The callback runs on the thread inside llama_decode: after each layer of a segment (done false) and once when the pass has finished (done true).
+struct llama_lm_prefill_progress {
+    int32_t n_tokens;     // tokens in the pass
+    int32_t layer;        // layers finished in the current segment
+    int32_t n_layer;
+    int32_t segment;      // current segment, counted from 1 (each segment is one sweep of the layers)
+    int32_t n_segments;
+    float   fraction;     // 0 .. 1: layer sweeps weighted by the segment's tokens (an estimate of the work done)
+    double  seconds;      // since the pass started
+    bool    done;
+};
+typedef void (*llama_lm_prefill_progress_cb)(const struct llama_lm_prefill_progress * p, void * user_data);
+// call after llama_lm_prefill_enable; cb == NULL: off (the default)
+LLAMA_API void llama_lm_prefill_set_progress(struct llama_context * ctx, llama_lm_prefill_progress_cb cb, void * user_data);
+
 // G42: checkpoints taken INSIDE the layer-major pass. For the NEXT llama_decode only: token counts (from the batch's first token, 0 < cut < n_tokens) at which the sequence's recurrent state is wanted.
 // A pass that takes the batch cuts a chunk boundary at each of them and keeps the state there; llama_lm_prefill_snap_count says how many it made (0: the batch took the ordinary path, nothing was kept).
 LLAMA_API void    llama_lm_prefill_snap_request(struct llama_context * ctx, const int32_t * cuts, int32_t n_cuts);

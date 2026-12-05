@@ -2535,6 +2535,23 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         S.ls->lm_inplace_now = S.ls->lm_window_inplace;     // T-POOL-04: inside the decode now, also for a pass prepared in the idle time (nothing is being staged at this point)
     }
 
+    // statistics for the caller (llama_lm_prefill_set_progress)
+    const auto progress = [&](int layers_done, int seg, double fraction, double seconds, bool done) {
+        if (S.progress_cb == nullptr || lm_follower) {
+            return;
+        }
+        llama_lm_prefill_progress p = {};
+        p.n_tokens   = (int32_t) pl.n;
+        p.layer      = layers_done;
+        p.n_layer    = (int32_t) hparams.n_layer();
+        p.segment    = seg + 1;
+        p.n_segments = n_segs;
+        p.fraction   = (float) fraction;
+        p.seconds    = seconds;
+        p.done       = done;
+        S.progress_cb(&p, S.progress_ud);
+    };
+
     for (int seg = 0; seg < n_segs; ++seg) {
         const int c0 = seg_first[(size_t) seg];
         const int c1 = seg_first[(size_t) seg + 1];
@@ -3151,6 +3168,13 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                         }
                     }
                 }
+
+                {
+                    const int64_t seg_t0  = chunk_t0[(size_t) c0];
+                    const int64_t seg_end = c1 < n_chunks ? chunk_t0[(size_t) c1] : (int64_t) pl.n;
+                    const double  frac    = ((double) seg_t0 + (double) (seg_end - seg_t0)*(double) (il + 1)/(double) n_layer)/(double) pl.n;
+                    progress(il + 1, seg, frac, (double) (ggml_time_us() - t_start)/1e6, false);
+                }
             }
 
             if (pipe) {
@@ -3373,6 +3397,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     S.n_pass++;
     S.n_tok   += pl.n;
     S.t_total += wall_s;
+    progress(n_layer, n_segs - 1, 1.0, wall_s, true);
     if (ilv_trace && !ilv_tl.empty()) {
         std::string tl;
         for (const auto & e : ilv_tl) {
@@ -3430,6 +3455,13 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
 //
 // G42: the pass prepared in the idle time, and the snapshots
 //
+
+void llama_context::lm_set_progress(void (*cb)(const struct llama_lm_prefill_progress *, void *), void * user_data) {
+    if (lm_state) {
+        lm_state->progress_cb = cb;
+        lm_state->progress_ud = user_data;
+    }
+}
 
 bool llama_context::lm_stage_first() {
     auto & S  = *lm_state;
@@ -4135,6 +4167,12 @@ int64_t llama_lm_prefill_n_pass(const struct llama_context * ctx) {
     return ctx != nullptr ? ctx->lm_n_pass() : 0;
 }
 
+void llama_lm_prefill_set_progress(struct llama_context * ctx, llama_lm_prefill_progress_cb cb, void * user_data) {
+    if (ctx != nullptr) {
+        ctx->lm_set_progress(cb, user_data);
+    }
+}
+
 #else // LLAMA_LAYER_STREAMING
 
 struct llama_lm_prefill_params llama_lm_prefill_default_params(void) {
@@ -4164,6 +4202,7 @@ bool llama_lm_prefill_arm(struct llama_context *, llama_seq_id, int32_t) { retur
 void llama_lm_prefill_disarm(struct llama_context *) {}
 bool llama_lm_prefill_armed(const struct llama_context *) { return false; }
 int64_t llama_lm_prefill_n_pass(const struct llama_context *) { return 0; }
+void llama_lm_prefill_set_progress(struct llama_context *, llama_lm_prefill_progress_cb, void *) {}
 void llama_lm_prefill_follower_scope(bool) {}
 bool llama_lm_prefill_set_peer(struct llama_context *, struct llama_context *, int32_t) { return false; }
 

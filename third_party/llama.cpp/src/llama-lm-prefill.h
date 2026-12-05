@@ -210,6 +210,8 @@ struct llama_lm_state {
     int64_t reuse_host0 = 0;
     int64_t reuse_inplace0 = 0;     // T-POOL-04: the bytes read in place
 
+    llama_lm_prefill_progress_cb progress_cb = nullptr;     // the caller's statistics of a running pass
+    void *                       progress_ud = nullptr;
     // statistics
     int64_t n_pass  = 0;
     int64_t n_attempt = 0;     // lm_run entries (fault injection)

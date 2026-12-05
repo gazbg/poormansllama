@@ -25,6 +25,7 @@ struct llama_layer_streaming;
 
 // G32: the server's layer-major prefill (llama-lm-prefill.cpp)
 struct llama_lm_prefill_params;
+struct llama_lm_prefill_progress;
 struct llama_lm_state;
 struct llama_lm_state_deleter { void operator()(llama_lm_state * s) const; };
 struct llama_lm_link;
@@ -391,6 +392,7 @@ public:
     bool    lm_snap_take(int32_t i, std::vector<uint8_t> & out);
     int64_t lm_n_pass() const;
     bool    lm_is_armed() const;
+    void    lm_set_progress(void (*cb)(const struct llama_lm_prefill_progress *, void *), void * user_data);     // see llama_lm_prefill_set_progress
 #endif
 
     // both result buffers (since llama_batch_ext the context keeps two) and the active marker, without a synchronize().
