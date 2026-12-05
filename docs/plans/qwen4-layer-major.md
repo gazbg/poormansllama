@@ -183,4 +183,27 @@ at 10k), with 2.8 ms of GPU wait for the CPU experts and 9.5 ms of attention fro
 commit peak 79.8 GB (hybrid) and 73.3 GB (stock) of about 80 GB, available RAM at least 12.9 GB.
 
 Limits: one session per arm at 250k, so the 4% prefill difference between the arms is not separated from session noise. One prompt
-type (repetitive filler). KV at the server default (no `-ctk`/`-ctv`, f16); a quantized KV cache would leave the expert cache more slots at deep fill (not tested).
+type (repetitive filler). KV at the server default (no `-ctk`/`-ctv`, f16); q8_0 KV: next section.
+
+### q8_0 KV cache at 262,144 context (2026-12-05)
+
+Owner request: "Yes use q8." Arm Q = T plus `-ctk q8_0 -ctv q8_0`.
+
+Smoke (verdict `qwen4-q8-smoke`, 10k prompt, 100 tokens): the pass runs, the attention stays on the GPU (attention front 7.1 ms
+per token against 7.0 with f16), decode 52.6 tok/s over 100 tokens (not comparable with the 200-token f16 figures; per-token times
+match f16 within the spread of the f16 requests).
+
+250,000-token needle prompt, order Q T Q (verdict `qwen4-q8-250k`, PASS, one request per session):
+
+| arm | prefill | decode | expert cache at the end | hit rate | attention front | GPU wait for CPU experts |
+|---|---|---|---|---|---|---|
+| T f16 KV (this session / previous session) | 130.3 s / 130.0 s | 20.50 / 20.61 ms per token (48.8 / 48.5 tok/s) | 49 slots | 77.2% | 9.5 ms | 2.8 ms |
+| Q q8_0 KV (two sessions) | 130.0 s / 131.1 s | 23.45 / 23.20 ms per token (42.6 / 43.1 tok/s) | 63 slots | 79.2% | 12.2 ms | 2.3 ms |
+
+- q8 KV gives the expert cache 14 more slots per layer (about 1.75 GiB) and 2 points of hit rate, which saves 0.5 ms of waiting per
+  token, but its attention costs 2.8 ms more per token: decode is 12% slower. Prefill is unchanged.
+- At 10k tokens the attention front is the same for both types; the extra q8 cost appears with depth.
+- Likely reason (from the kernel selection in `fattn.cu`, not profiled): one-row decode with a quantized KV always takes the vector
+  kernel, f16 KV with grouped heads takes the tile / MMA kernel.
+- Answers: all four codes and Paris in every run. The q8 runs first repeat the question and then answer; the f16 runs answer directly.
+- Recommendation for this model: keep the f16 KV cache at 262k. q8 KV is only worth it if VRAM is needed for something else.

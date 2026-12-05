@@ -9,7 +9,8 @@ Arms: T = today (experts read through the file mapping), P = engine-owned RAM ex
 in VRAM), S = pool with swapping (RAM holds only experts that are not in VRAM; an evicted expert is copied back),
 SV = S with every copied-back expert and every published slot compared with the model file (exactness, no timing),
 C = stock decode with the experts on the CPU (--cpu-moe -fit off), no hybrid engine,
-N = T with the whole expert set page-locked (LLAMA_MOE_HYBRID_PIN_MIB=--pin-mib).
+N = T with the whole expert set page-locked (LLAMA_MOE_HYBRID_PIN_MIB=--pin-mib),
+Q = T with a q8_0 KV cache, K = C with a q8_0 KV cache.
 Each session: one warm-up request, then the measured ones. Per request the prompt is evaluated first (n_predict 0) and
 the decode request reuses it, so its disk reads are those of decoding. Disk bytes are the machine's physical-disk read
 counter. stdlib only.
@@ -37,12 +38,14 @@ def disk_read_bytes():
 
 def config(a, arm, d):
     args = ["-m", a.model, "-c", str(a.ctx), "-np", "1", "-fa", "on", "--swa-full", "--ctx-checkpoints", "0", "--cache-ram", "0"]
-    args += ["--cpu-moe", "-ngl", "99", "-fit", "off"] if arm == "C" else ["--hybrid-moe", "-fitt", str(a.fitt)]
+    args += ["--cpu-moe", "-ngl", "99", "-fit", "off"] if arm in ("C", "K") else ["--hybrid-moe", "-fitt", str(a.fitt)]
+    if arm in ("Q", "K"):
+        args += ["-ctk", "q8_0", "-ctv", "q8_0"]
     args += [x for e in a.extra for x in e.split()]
     env = {"LLAMA_MOE_HYBRID_LOG": os.path.join(d, "hybrid.jsonl")}
     if arm == "N":
         env["LLAMA_MOE_HYBRID_PIN_MIB"] = str(a.pin_mib)
-    if arm not in ("T", "C", "N"):
+    if arm not in ("T", "C", "N", "Q", "K"):
         env["LLAMA_MOE_HYBRID_POOL_MIB"] = str(a.pool_mib)
         env["LLAMA_HYBRID_TRIM_AVAIL_MIB"] = "0"       # a trim would page the pool out
     if arm in ("S", "SV"):
