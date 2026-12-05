@@ -1,6 +1,6 @@
 # Qwen4 (qwen4exp) in the layer-major prefill (`--lm-prefill`)
 
-Status: done within the contract below (2026-12-05); Q1-Q5 met. Commit field: (this commit).
+Status: done within the contract below (2026-12-05); Q1-Q5 met. Commit field: 2627b7e4.
 Depends on: the upstream sync to b13010 (`upstream-sync-plan.md` section 10), which added the architecture.
 Owner request (2026-12-05): "make our layer major also supported"; hardware for now: RTX 5090 Laptop.
 
