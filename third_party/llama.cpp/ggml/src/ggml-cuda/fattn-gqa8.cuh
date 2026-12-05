@@ -311,7 +311,8 @@ static bool ggml_cuda_fattn_gqa8_applies(const ggml_tensor * dst) {
     float max_bias = 0.0f, softcap = 0.0f;
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
-    return sinks == nullptr && mask != nullptr && max_bias == 0.0f && softcap == 0.0f &&
+    // the packed kernel reads K/V in place at the mask column: no row selection (kv_rows) and no per-head bias
+    return sinks == nullptr && mask != nullptr && max_bias == 0.0f && softcap == 0.0f && dst->src[5] == nullptr && !ggml_flash_attn_ext_has_bias(dst) &&
         Q->type == GGML_TYPE_F32 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && mask->type == GGML_TYPE_F16 &&
         Q->ne[0] == fattn_gqa8::D && K->ne[0] == fattn_gqa8::D && V->ne[0] == fattn_gqa8::D &&
         Q->ne[1] >= 1 && Q->ne[1] <= 4 && mask->ne[1] >= Q->ne[1] && Q->nb[1] % sizeof(float) == 0 && mask->nb[1] % sizeof(ggml_fp16_t) == 0 &&

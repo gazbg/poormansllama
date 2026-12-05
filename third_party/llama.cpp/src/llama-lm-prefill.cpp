@@ -921,13 +921,14 @@ void llama_context::lm_main_sched_free() {
     auto & S = *lm_state;
     synchronize();
     const int64_t f0 = lm_dev_free(S.p.device);
-    const size_t max_nodes = gf_res_reserve ? gf_res_reserve->get_max_nodes() : this->graph_max_nodes(std::min(cparams.n_ctx, cparams.n_ubatch));
+    const size_t max_nodes = gf_res_reserve ? gf_res_reserve->get_max_nodes() : this->graph_max_nodes();
     sched.reset();                       // frees the compute buffers (the persistent decode graphs point into them: dropped below)
-    for (auto & res : gf_res_prev) {
-        res.reset();
-    }
-    gf_res_prev_active = nullptr;
-    sched_new(max_nodes, cparams.pipeline_parallel);   // empty: no buffer until something is allocated on it
+    reset_graph_reuse();
+    sched_new({
+        /*.max_nodes  =*/ max_nodes,
+        /*.parallel   =*/ cparams.pipeline_parallel,
+        /*.op_offload =*/ cparams.op_offload,
+    });                                 // empty: no buffer until something is allocated on it
     S.main_freed = true;
     LLAMA_LOG_WARN("lm-prefill: gave the context's compute buffers back for the pass: free %lld -> %lld MiB\n", (long long) (f0/1048576), (long long) (lm_dev_free(S.p.device)/1048576));
 }
@@ -1069,9 +1070,8 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
     }
     // behind the masks: per chunk the positions (up to 4 values of 4 bytes per token), four index vectors (I64) and, once, the rotation matrices of the two caches (F32, up to 128 x 128 each)
     const size_t inp_slot  = mem_.swa != nullptr ? 6*GGML_PAD((size_t) wmax*8, (size_t) 256) : 0;     // six units of 8 bytes per token: the positions take two, each index vector one
-    const size_t inp_const = mem_.swa != nullptr ? (size_t) 4*65536 : 0;
     const int64_t swa_mask_total = (int64_t) swa_slot * swa_slots;
-    const int64_t swa_total = swa_mask_total + (int64_t) (inp_slot * (size_t) swa_slots + inp_const);
+    const int64_t swa_total = swa_mask_total + (int64_t) (inp_slot * (size_t) swa_slots);
     int64_t sched_est = S.sched_est > 0 ? (int64_t) S.sched_est : (int64_t) ((double) P.ubatch/2048.0*560.0*1048576.0) + (int64_t) 96*1048576;
     const bool dense = model.arch == LLM_ARCH_QWEN35;
     if (dense) {
@@ -1306,7 +1306,6 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
         S.swa_mask_slots = swa_slots;
         S.swa_inp_off    = (size_t) swa_mask_total;
         S.swa_inp_slot   = inp_slot;
-        S.swa_inp_const  = (size_t) swa_mask_total + inp_slot*(size_t) swa_slots;
         S.swa_alloc_bytes = (size_t) swa_total;
     }
     if (dsv4_carry_bytes > 0) {
@@ -1409,7 +1408,7 @@ void llama_context::lm_release() {
     S.swa_mask.reset();
     S.swa_mask_slot  = 0;
     S.swa_mask_slots = 0;
-    S.swa_inp_off = S.swa_inp_slot = S.swa_inp_const = S.swa_alloc_bytes = 0;
+    S.swa_inp_off = S.swa_inp_slot = S.swa_alloc_bytes = 0;
     if (S.ctx_sched_freed) {
         // T-DV-08: the context's scheduler comes back (after the slots and the slab are gone) before anything outside the pass can use it
         S.ctx_sched_freed  = false;
@@ -2510,7 +2509,9 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                 ggml_backend_tensor_alloc(swa_host.get(), ht, ggml_backend_buffer_get_base(swa_host.get()));
                 ggml_backend_tensor_alloc(S.swa_mask.get(), dt, (char *) ggml_backend_buffer_get_base(S.swa_mask.get()) + (size_t) slot*S.swa_mask_slot);
                 const int64_t su_m0 = ggml_time_us();
-                sc->set_input_kq_mask(ht, &vmctx->get_ubatch(), cparams.causal_attn);
+                llm_attn_mask am;
+                am.raw = ht;
+                sc->set_input_attn_mask(am, &vmctx->get_ubatch(), cparams.causal_attn);
                 const int64_t su_m1 = ggml_time_us();
                 ggml_backend_tensor_set(dt, ht->data, 0, bytes);
                 su_mask += (double) (su_m1 - su_m0);
@@ -2548,24 +2549,6 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                 };
                 fill_idxs(ic->get_base(), reg + 2*unit, reg + 3*unit);
                 fill_idxs(ic->get_swa(),  reg + 4*unit, reg + 5*unit);
-                if (c == c0) {
-                    // the constant rotation matrices of the two caches (a host-only fill)
-                    auto fill_rot = [&](ggml_tensor * dd, size_t off, bool is_k, const llama_kv_cache_context * cc) {
-                        if (dd == nullptr) {
-                            return;
-                        }
-                        GGML_ASSERT(ggml_nbytes(dd) <= 65536 && S.swa_inp_const + off + ggml_nbytes(dd) <= S.swa_alloc_bytes);
-                        ggml_tensor * hd = ggml_new_tensor_2d(hc2.get(), GGML_TYPE_F32, dd->ne[0], dd->ne[1]);
-                        ggml_backend_tensor_alloc(swa_host.get(), hd, ggml_backend_buffer_get_base(swa_host.get()));
-                        ggml_backend_tensor_alloc(S.swa_mask.get(), dd, pbase + S.swa_inp_const + off);
-                        if (is_k) { cc->set_input_k_rot(hd); } else { cc->set_input_v_rot(hd); }
-                        ggml_backend_tensor_set(dd, hd->data, 0, ggml_nbytes(dd));
-                    };
-                    fill_rot(ic->get_base()->build_input_k_rot(hc2.get()), 0,      true,  ic->get_base());
-                    fill_rot(ic->get_base()->build_input_v_rot(hc2.get()), 65536,  false, ic->get_base());
-                    fill_rot(ic->get_swa()->build_input_k_rot(hc2.get()),  131072, true,  ic->get_swa());
-                    fill_rot(ic->get_swa()->build_input_v_rot(hc2.get()),  196608, false, ic->get_swa());
-                }
                 }   // persist_inputs
             }
 
@@ -2805,10 +2788,6 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                             lmi.inp_v_idxs     = reg + 3*unit;
                             lmi.inp_k_idxs_swa = reg + 4*unit;
                             lmi.inp_v_idxs_swa = reg + 5*unit;
-                            lmi.inp_k_rot      = pbase + S.swa_inp_const;
-                            lmi.inp_v_rot      = pbase + S.swa_inp_const + 65536;
-                            lmi.inp_k_rot_swa  = pbase + S.swa_inp_const + 131072;
-                            lmi.inp_v_rot_swa  = pbase + S.swa_inp_const + 196608;
                         }
                     }
                     double tc = 0.0;
@@ -3492,6 +3471,10 @@ bool llama_context::lm_is_armed() const {
 bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::string & err) {
     if (lm_state != nullptr) {
         err = "already enabled";
+        return false;
+    }
+    if (model.has_weight_keyed_transforms()) {
+        err = "the model has per-weight scale tensors or Hadamard-folded weights, which the pass's bank copies cannot carry";
         return false;
     }
     const bool dense = model.arch == LLM_ARCH_QWEN35;

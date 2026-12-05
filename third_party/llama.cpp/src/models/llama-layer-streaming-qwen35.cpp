@@ -24,11 +24,7 @@ const layer_member REC_PACKAGE[] = {
     &llama_layer::ssm_out,
     &llama_layer::ffn_gate,    &llama_layer::ffn_down,
     &llama_layer::ffn_up,
-    &llama_layer::wqkv_s,      &llama_layer::wqkv_gate_s,
-    &llama_layer::ssm_out_s,   &llama_layer::ssm_alpha_s,
-    &llama_layer::ssm_beta_s,
-    &llama_layer::ffn_gate_s,  &llama_layer::ffn_up_s,
-    &llama_layer::ffn_down_s,
+    &llama_layer::wqkv_z,      &llama_layer::ssm_beta_alpha_cat,
 };
 
 const layer_member ATT_PACKAGE[] = {
@@ -38,10 +34,6 @@ const layer_member ATT_PACKAGE[] = {
     &llama_layer::attn_q_norm, &llama_layer::attn_k_norm,
     &llama_layer::ffn_gate,    &llama_layer::ffn_down,
     &llama_layer::ffn_up,
-    &llama_layer::wq_s,        &llama_layer::wk_s,
-    &llama_layer::wv_s,        &llama_layer::wo_s,
-    &llama_layer::ffn_gate_s,  &llama_layer::ffn_up_s,
-    &llama_layer::ffn_down_s,
 };
 
 // T-Q38HG-06: the NextN (MTP) layer is a full-attention block plus its
@@ -59,14 +51,10 @@ const layer_mtp_member MTP_MEMBERS[] = {
     { &llama_layer::attn_q_norm }, { &llama_layer::attn_k_norm },
     { &llama_layer::ffn_gate },    { &llama_layer::ffn_down },
     { &llama_layer::ffn_up },
-    { &llama_layer::wq_s },        { &llama_layer::wk_s },
-    { &llama_layer::wv_s },        { &llama_layer::wo_s },
-    { &llama_layer::ffn_gate_s },  { &llama_layer::ffn_up_s },
-    { &llama_layer::ffn_down_s },
-    { nullptr, &llama_layer_nextn::eh_proj },          { nullptr, &llama_layer_nextn::eh_proj_s },
+    { nullptr, &llama_layer_nextn::eh_proj },
     { nullptr, &llama_layer_nextn::embed_tokens },     { nullptr, &llama_layer_nextn::enorm },
     { nullptr, &llama_layer_nextn::hnorm },
-    { nullptr, &llama_layer_nextn::shared_head_head }, { nullptr, &llama_layer_nextn::shared_head_head_s },
+    { nullptr, &llama_layer_nextn::shared_head_head },
     { nullptr, &llama_layer_nextn::shared_head_norm },
 };
 

@@ -3406,6 +3406,10 @@ bool llama_layer_streaming::init(const llama_model & model, int n_slots_, int de
     act_slab_dtype = act_slab_dtype_;
     tg_max_width = tg_max_width_ > 0 ? tg_max_width_ : 1;
 
+    if (model.has_weight_keyed_transforms()) {
+        error_msg = "the model has per-weight scale tensors or Hadamard-folded weights, which device slot copies cannot carry";
+        return false;
+    }
     if (n_slots <= 0 || n_slots > 16) {
         error_msg = "invalid slot count: must be in 1..16";
         return false;

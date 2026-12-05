@@ -866,6 +866,10 @@ bool llama_context::dense_stream_enable(const llama_dense_stream_params & p, std
         err = "already enabled";
         return false;
     }
+    if (model.has_weight_keyed_transforms()) {
+        err = "the model has per-weight scale tensors or Hadamard-folded weights, which device slot copies cannot carry";
+        return false;
+    }
     if (model.arch != LLM_ARCH_QWEN35) {
         err = "dense decode streaming supports the dense Qwen3.5/3.8 architecture only";
         return false;
