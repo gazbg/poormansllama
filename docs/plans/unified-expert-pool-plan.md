@@ -49,6 +49,7 @@ result 1st".
 | D14 | The V4.1 flag-off against pool comparison is not run again | the owner wrote "do not test" on 2026-12-04 while a GPU check was starting; read strictly: no further GPU run without a new request | yes |
 | D15 | The work is closed without the V4.1 comparison (owner's answer "Close without it", 2026-12-04) | the owner's decision; V4.1 output equality with the pool stays unproven | yes: run the comparison of 6a later |
 | D16 | Laguna server command without `--swa-full`: `-c 524288 -b 524288 -ub 2048 -ctk q4_0 -ctv q4_0 --lm-prefill-ubatch 2048 --lm-prefill-segment 65536 -fitt 1024` (owner: "maximize the batch size") | the command given first failed the start-up window-cache check (1,024 cells, 2,560 needed: no `-ub`); `-b` alone does not cut Laguna sweeps (one per segment, auto 32,768); untested (owner: "do not test"), sizes estimated from `build/pool/eq-laguna` and `build/quarantine/eq-laguna-fitt16000` | yes: lower `-c`, `-b` or the segment |
+| D17 | The server prints statistics of a layer-major pass at the default log level: a `slot print_timing` progress line at most every 3 s and a done line (library callback `llama_lm_prefill_set_progress`, server `print_timings_lm`) | the stock progress line is checked only before a batch (a pass takes the whole prompt in one) and the pass line needs `LLAMA_LM_LOG`, which `-lv` does not set; compiled (`build/pool/bin-new6`), not run: the owner's server held the GPU | yes |
 
 ### Acceptance contract
 

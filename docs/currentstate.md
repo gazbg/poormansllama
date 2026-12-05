@@ -25,6 +25,11 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-04 (exclusive RAM/VRAM expert tiers: replay, probe, engine swap)
+
+`unique-expert-tiers-sim.md`: a fixed GPU core from other tasks hits 19-30 points less (discarded); flushed two-way swaps overlap; a copy-back per promotion cost +9..11% decode.
+`expert-swap-plan.md`: swap built (`LLAMA_MOE_HYBRID_SWAP=1`, off), bytes exact; Laguna decodes 4.5 tok/s, RAM pool 7.6, today 18.2. Do not use.
+
 ## 2026-12-04 (unified expert pool for hybrid MoE: decode cache and prefill window in one pool)
 
 Opt-in `--hybrid-moe-pool` (default off; `docs/plans/unified-expert-pool-plan.md`). Qwen 35B all-Q4_K: prefill

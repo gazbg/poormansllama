@@ -75,6 +75,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -6601,6 +6602,139 @@ void ggml_backend_cuda_aux_flush(ggml_backend_t backend) {
         return;
     }
     CUDA_CHECK(err);
+}
+
+// expert swap, see ggml-cuda.h
+struct ggml_cuda_copyback_state {
+    cudaStream_t             stream = nullptr;
+    std::vector<cudaEvent_t> events;
+};
+static ggml_cuda_copyback_state g_copyback[GGML_CUDA_MAX_DEVICES];
+
+void ggml_backend_cuda_copyback(ggml_backend_t backend, void * const * dsts, const void * const * srcs, const size_t * sizes, size_t n_pairs, size_t per_pair) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_copyback_state & cb = g_copyback[cuda_ctx->device];
+    if (cb.stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cb.stream, cudaStreamNonBlocking));
+    }
+    while (cb.events.size() < n_pairs) {
+        cudaEvent_t ev;
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        cb.events.push_back(ev);
+    }
+    for (size_t i = 0; i < n_pairs; ++i) {
+        for (size_t k = i*per_pair; k < (i + 1)*per_pair; ++k) {
+            CUDA_CHECK(cudaMemcpyAsync(dsts[k], srcs[k], sizes[k], cudaMemcpyDeviceToHost, cb.stream));
+        }
+        CUDA_CHECK(cudaEventRecord(cb.events[i], cb.stream));
+    }
+    const cudaError_t err = cudaStreamQuery(cb.stream);   // flush, else WDDM holds the copies back
+    if (err == cudaErrorNotReady) {
+        (void) cudaGetLastError();
+        return;
+    }
+    CUDA_CHECK(err);
+}
+
+void ggml_backend_cuda_copyback_wait(ggml_backend_t backend, size_t pair) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_copyback_state & cb = g_copyback[cuda_ctx->device];
+    GGML_ASSERT(pair < cb.events.size());
+    CUDA_CHECK(cudaEventSynchronize(cb.events[pair]));
+}
+
+void ggml_backend_cuda_copyback_synchronize(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_copyback_state & cb = g_copyback[cuda_ctx->device];
+    if (cb.stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(cb.stream));
+    }
+}
+
+// swap probe, see ggml-cuda.h. One batch at a time per device
+struct ggml_cuda_swap_probe {
+    cudaStream_t stream;
+    cudaEvent_t  up0, up1, down0, down1;
+    bool         init;
+    bool         pending;
+};
+static ggml_cuda_swap_probe g_swap_probe[GGML_CUDA_MAX_DEVICES] = {};
+
+void ggml_backend_cuda_swap_down_begin(ggml_backend_t backend, int mode, void * const * dsts, const void * const * srcs, const size_t * sizes, size_t count, double * prev_ms) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_swap_probe & p = g_swap_probe[cuda_ctx->device];
+    cudaStream_t aux = cuda_ctx->stream(cuda_ctx->device, 1);
+    if (!p.init) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&p.stream, cudaStreamNonBlocking));
+        for (cudaEvent_t * e : { &p.up0, &p.up1, &p.down0, &p.down1 }) {
+            CUDA_CHECK(cudaEventCreate(e));
+        }
+        p.init = true;
+    }
+    if (prev_ms != nullptr) {
+        prev_ms[0] = prev_ms[1] = prev_ms[2] = prev_ms[3] = -1.0;
+        if (p.pending && cudaEventQuery(p.up1) == cudaSuccess && cudaEventQuery(p.down1) == cudaSuccess) {
+            float up = 0.0f, down = 0.0f, d0 = 0.0f, d1 = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&up,   p.up0, p.up1));
+            CUDA_CHECK(cudaEventElapsedTime(&down, p.down0, p.down1));
+            CUDA_CHECK(cudaEventElapsedTime(&d0,   p.up0, p.down0));
+            CUDA_CHECK(cudaEventElapsedTime(&d1,   p.up0, p.down1));
+            prev_ms[0] = up;
+            prev_ms[1] = down;
+            prev_ms[2] = std::max(up, d1) - std::min(0.0f, d0);
+            prev_ms[3] = d0;
+        }
+        (void) cudaGetLastError();
+    }
+    cudaStream_t ds = mode == 1 || mode == 4 || mode == 5 ? p.stream : aux;
+    p.pending = false;
+    CUDA_CHECK(cudaEventRecord(p.down0, ds));
+    for (size_t i = 0; i < count; ++i) {
+        CUDA_CHECK(cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDeviceToHost, ds));
+    }
+    CUDA_CHECK(cudaEventRecord(p.down1, ds));
+    if (mode == 1 || mode == 4 || mode == 5) {
+        const cudaError_t err = cudaStreamQuery(ds);   // flush, else WDDM holds the down copies back
+        if (err != cudaErrorNotReady) {
+            CUDA_CHECK(err);
+        }
+        (void) cudaGetLastError();
+    }
+    if (mode != 4 && mode != 5) {
+        CUDA_CHECK(cudaEventRecord(p.up0, aux));
+    }
+}
+
+double ggml_backend_cuda_swap_up_begin(ggml_backend_t backend, bool wait) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_swap_probe & p = g_swap_probe[cuda_ctx->device];
+    GGML_ASSERT(p.init);
+    cudaStream_t aux = cuda_ctx->stream(cuda_ctx->device, 1);
+    // wait on the host: a stream wait on this event also waits for device-to-host copies queued after it, such as the logits copy behind the whole graph (WDDM)
+    const auto t0 = std::chrono::steady_clock::now();
+    if (wait) {
+        CUDA_CHECK(cudaEventSynchronize(p.down1));
+    }
+    const double wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CUDA_CHECK(cudaEventRecord(p.up0, aux));
+    return wait_ms;
+}
+
+void ggml_backend_cuda_swap_down_end(ggml_backend_t backend, int mode) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_swap_probe & p = g_swap_probe[cuda_ctx->device];
+    cudaStream_t aux = cuda_ctx->stream(cuda_ctx->device, 1);
+    CUDA_CHECK(cudaEventRecord(p.up1, aux));
+    if (mode == 1) {
+        CUDA_CHECK(cudaStreamWaitEvent(aux, p.down1, 0));
+    }
+    p.pending = true;
 }
 
 // T-GPLR-37 experimental: page-lock a mapped source range for direct

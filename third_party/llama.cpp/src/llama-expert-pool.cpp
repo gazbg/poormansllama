@@ -3,6 +3,7 @@
 #include "llama-expert-pool.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -246,6 +247,120 @@ bool llama_expert_pool::make_room(uint64_t need, std::string & err) {
     return true;
 }
 
+template <typename F> bool llama_expert_pool::read_slices(int layer, const std::vector<int> & experts, F done, std::string & err) {
+    std::vector<llama_expert_source::request> reqs;
+    reqs.reserve(experts.size() * 3);
+    for (int e : experts) {
+        for (int k = 0; k < 3; ++k) {
+            const bank_state & b = banks_[(size_t) layer][(size_t) k];
+            llama_expert_source::request r;
+            r.file    = b.d.file;
+            r.offset  = b.d.offset + (uint64_t) e * b.d.slice_bytes;
+            r.length  = b.d.slice_bytes;
+            r.dst_cap = llama_expert_source::aligned_len(r.offset, r.length);
+            const size_t idx = reqs.size();
+            while (staging_.size() <= idx) {
+                staging_.push_back(nullptr);
+                staging_cap_.push_back(0);
+            }
+            if (staging_cap_[idx] < r.dst_cap) {
+                if (staging_[idx] != nullptr) {
+                    pool_aligned_free(staging_[idx]);
+                }
+                staging_[idx]     = pool_aligned_alloc((size_t) r.dst_cap);
+                staging_cap_[idx] = staging_[idx] != nullptr ? r.dst_cap : 0;
+                if (staging_[idx] == nullptr) {
+                    err = "expert pool: could not allocate read staging";
+                    return false;
+                }
+            }
+            r.dst = staging_[idx];
+            reqs.push_back(r);
+        }
+    }
+    const uint64_t id = src_.submit(reqs.data(), reqs.size(), err, [&](llama_expert_source::request & r) {
+        if (r.status == 0) {
+            const size_t i = (size_t) (&r - reqs.data());
+            done(experts[i / 3], (int) (i % 3), (const char *) r.dst + r.skew, (size_t) r.length);
+        }
+    });
+    return id != 0 && src_.wait(id, err);
+}
+
+bool llama_expert_pool::put(int layer, int expert, const void * const * src, std::string & err) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!opened || broken_ || layer < 0 || layer >= n_layer_ || expert < 0 || expert >= n_expert_ || src == nullptr) {
+        err = "expert pool: put refused (not open, unusable, or a bad layer / expert)";
+        return false;
+    }
+    entry & en = entries_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+    if (en.state == 1) {
+        en.tick = ++tick_;
+        st_.put_resident++;
+        return true;
+    }
+    uint64_t per_expert = 0;
+    for (int k = 0; k < 3; ++k) {
+        per_expert += banks_[(size_t) layer][(size_t) k].d.slice_bytes;
+    }
+    if (!make_room(per_expert, err)) {
+        return false;
+    }
+    if (!commit_slice(layer, expert)) {
+        err = "expert pool: could not commit the pages of expert " + std::to_string(expert) + " of layer " + std::to_string(layer);
+        broken_ = true;
+        return false;
+    }
+    for (int k = 0; k < 3; ++k) {
+        const bank_state & b = banks_[(size_t) layer][(size_t) k];
+        memcpy(b.base + (uint64_t) expert * b.d.slice_bytes, src[k], (size_t) b.d.slice_bytes);
+    }
+    en.state = 1;
+    en.pins  = 0;
+    en.tick  = ++tick_;
+    st_.resident_bytes += per_expert;
+    st_.puts++;
+    return true;
+}
+
+bool llama_expert_pool::drop(int layer, int expert) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!opened || layer < 0 || layer >= n_layer_ || expert < 0 || expert >= n_expert_) {
+        return false;
+    }
+    entry & en = entries_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+    if (en.state != 1 || en.pins > 0) {
+        return false;
+    }
+    decommit_slice(layer, expert);
+    en.state = 0;
+    for (int k = 0; k < 3; ++k) {
+        st_.resident_bytes -= banks_[(size_t) layer][(size_t) k].d.slice_bytes;
+    }
+    st_.drops++;
+    return true;
+}
+
+bool llama_expert_pool::compare(int layer, int expert, const void * const * src, bool & same, std::string & err) {
+    std::lock_guard<std::mutex> lk(mu);
+    same = false;
+    if (!opened || layer < 0 || layer >= n_layer_ || expert < 0 || expert >= n_expert_ || src == nullptr) {
+        err = "expert pool: compare refused (not open, or a bad layer / expert)";
+        return false;
+    }
+    std::atomic<int> differ{0};
+    const bool ok = read_slices(layer, std::vector<int>{ expert }, [&](int, int k, const char * bytes, size_t n) {
+        if (memcmp(bytes, src[k], n) != 0) {
+            differ++;
+        }
+    }, err);
+    if (!ok) {
+        return false;
+    }
+    same = differ.load() == 0;
+    return true;
+}
+
 bool llama_expert_pool::acquire(int layer, const int32_t * ids, int n, std::string & err) {
     std::lock_guard<std::mutex> lk(mu);
     if (!opened || layer < 0 || layer >= n_layer_ || ids == nullptr || n < 1) {
@@ -297,8 +412,6 @@ bool llama_expert_pool::acquire(int layer, const int32_t * ids, int n, std::stri
         return false;
     }
 
-    std::vector<llama_expert_source::request> reqs;
-    reqs.reserve(missing.size() * 3);
     size_t committed_upto = 0;                // missing[0 .. committed_upto) are committed (rolled back on failure)
     bool ok = true;
     for (int e : missing) {
@@ -309,56 +422,14 @@ bool llama_expert_pool::acquire(int layer, const int32_t * ids, int n, std::stri
             break;
         }
         committed_upto++;
-        for (int k = 0; k < 3; ++k) {
-            const bank_state & b = banks_[(size_t) layer][(size_t) k];
-            llama_expert_source::request r;
-            r.file    = b.d.file;
-            r.offset  = b.d.offset + (uint64_t) e * b.d.slice_bytes;
-            r.length  = b.d.slice_bytes;
-            r.dst_cap = llama_expert_source::aligned_len(r.offset, r.length);
-            const size_t idx = reqs.size();
-            while (staging_.size() <= idx) {
-                staging_.push_back(nullptr);
-                staging_cap_.push_back(0);
-            }
-            if (staging_cap_[idx] < r.dst_cap) {
-                if (staging_[idx] != nullptr) {
-                    pool_aligned_free(staging_[idx]);
-                }
-                staging_[idx]     = pool_aligned_alloc((size_t) r.dst_cap);
-                staging_cap_[idx] = staging_[idx] != nullptr ? r.dst_cap : 0;
-                if (staging_[idx] == nullptr) {
-                    err = "expert pool: could not allocate read staging";
-                    ok = false;
-                    break;
-                }
-            }
-            r.dst = staging_[idx];
-            reqs.push_back(r);
-        }
-        if (!ok) {
-            break;
-        }
     }
-    if (ok && !reqs.empty()) {
+    if (ok && !missing.empty()) {
         const auto t0 = clk::now();
         // each completed read copies its slice bytes out of the aligned staging into the committed slice, on the reader thread that read them
-        std::vector<char *> dsts(reqs.size());
-        for (size_t i = 0; i < reqs.size(); ++i) {
-            const int e = missing[i / 3];
-            const int k = (int) (i % 3);
+        ok = read_slices(layer, missing, [&](int e, int k, const char * bytes, size_t n) {
             const bank_state & b = banks_[(size_t) layer][(size_t) k];
-            dsts[i] = b.base + (uint64_t) e * b.d.slice_bytes;
-        }
-        const uint64_t id = src_.submit(reqs.data(), reqs.size(), err, [&](llama_expert_source::request & r) {
-            if (r.status == 0) {
-                const size_t i = (size_t) (&r - reqs.data());
-                memcpy(dsts[i], (const char *) r.dst + r.skew, (size_t) r.length);
-            }
-        });
-        if (id == 0 || !src_.wait(id, err)) {
-            ok = false;
-        }
+            memcpy(b.base + (uint64_t) e * b.d.slice_bytes, bytes, n);
+        }, err);
         st_.read_s += std::chrono::duration<double>(clk::now() - t0).count();
     }
     if (!ok) {
