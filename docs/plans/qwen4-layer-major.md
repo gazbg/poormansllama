@@ -156,5 +156,31 @@ Conclusions and limits:
   `expert-swap-plan.md`) cannot make it faster here, since what they save is disk reads.
 - The GPU waits 0.9 ms per 15.7 ms token for the CPU experts, so a cache that never misses would gain on the order of 6%
   (read off the log, not measured; promotion traffic not counted).
-- Not tested: contexts above 32k, other programs competing for RAM (the table and the experts then compete for the file cache),
+- Not tested: other programs competing for RAM (the table and the experts then compete for the file cache),
   decodes above 200 tokens, MTP, vision, `LLAMA_LM_POOL_INPLACE=1` on this model. All of it is one machine and short sessions.
+
+### At 262,144 context (2026-12-05, same build and flags, `-c 262144`)
+
+Owner request: "Use 262K".
+
+10k prompt, order T C T (verdict `qwen4-c262-10k`, PASS): hybrid 15.89 / 15.64 ms per token (63-64 tok/s, the same as at
+32k), stock `--cpu-moe` 36.42 ms per token (27.5 tok/s); prefill of 9.7k tokens 4.7 s against 4.4 s; no disk reads. The larger
+context costs the expert cache 11 slots at start (123 against 134 per layer; free VRAM 15,277 against 16,677 MiB) and nothing
+measurable in decode (hit rate 89.3%).
+
+Prompt of 250,000 tokens (needle prompt `tools/semantic-qa/gen-needle-prompt.py --target-tokens 250000`, four codes at 25/50/75/95%
+depth plus one knowledge item), one request per arm, prefill in the decode request, order T C (verdict `qwen4-c262-250k`, PASS):
+
+| arm | prefill of 250,000 tokens | decode of 200 tokens at 250k | answer |
+|---|---|---|---|
+| T hybrid | 130.0 s (1,922 tok/s) | 20.6 ms/token (48.5 tok/s) | all four codes and Paris |
+| C stock, `--cpu-moe` with `--lm-prefill` | 124.8 s (2,003 tok/s) | 40.3 ms/token (24.8 tok/s) | all four codes and Paris |
+
+Both prefills are layer-major passes of 16,384 tokens (15 full passes and one of 4,240); the pass rate falls from 2,740 tok/s on the
+first batch to 1,591 on the last (attention over the growing context). In the hybrid arm every batch's KV commit shrinks the expert
+cache, 123 -> 49 slots per layer at the end of the prompt (about 9.4 GiB given to KV and pass buffers). Decode then hits 77.2% (89%
+at 10k), with 2.8 ms of GPU wait for the CPU experts and 9.5 ms of attention front per token. Disk reads 0.04 GB per request, system
+commit peak 79.8 GB (hybrid) and 73.3 GB (stock) of about 80 GB, available RAM at least 12.9 GB.
+
+Limits: one session per arm at 250k, so the 4% prefill difference between the arms is not separated from session noise. One prompt
+type (repetitive filler). KV at the server default (no `-ctk`/`-ctv`, f16); a quantized KV cache would leave the expert cache more slots at deep fill (not tested).

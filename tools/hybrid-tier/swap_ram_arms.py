@@ -100,14 +100,19 @@ def run(a):
             if a.prefix_file:
                 prefix = open(a.prefix_file, encoding="utf-8", errors="replace").read()
                 prefix = (prefix[: a.prefix_chars] if a.prefix_chars else prefix) + "\n\n"
-            for i, text in enumerate(PROMPTS[: a.requests + 1]):
-                text = prefix + text
+            prompts = PROMPTS[: a.requests + 1]
+            if a.prompt_file:
+                prompts = [open(a.prompt_file, encoding="utf-8", errors="replace").read()] * (a.requests + 1)
+            for i, text in enumerate(prompts):
+                text = text if a.prompt_file else prefix + text
                 body = {"prompt": text, "n_predict": 0, "cache_prompt": True, "temperature": 0.0}
-                st, js = srv.api("/completion", body)
-                if st != 200:
-                    raise RuntimeError("prompt request %d: status %s %s" % (i, st, js))
-                prompt_ms = js.get("timings", {}).get("prompt_ms", 0.0)
-                prompt_n, cache_n = js.get("timings", {}).get("prompt_n"), js.get("timings", {}).get("cache_n")
+                prompt_ms, prompt_n, cache_n = 0.0, None, None
+                if not a.no_prompt_request:
+                    st, js = srv.api("/completion", body)
+                    if st != 200:
+                        raise RuntimeError("prompt request %d: status %s %s" % (i, st, js))
+                    prompt_ms = js.get("timings", {}).get("prompt_ms", 0.0)
+                    prompt_n, cache_n = js.get("timings", {}).get("prompt_n"), js.get("timings", {}).get("cache_n")
                 before, log0 = disk_read_bytes(), last_log(d)
                 c0 = wpc.snapshot(srv.proc.pid)
                 body["n_predict"] = a.tokens
@@ -118,12 +123,12 @@ def run(a):
                 c1 = wpc.snapshot(srv.proc.pid)
                 after, log1 = disk_read_bytes(), last_log(d)
                 tm = js.get("timings", {})
-                r = {"warmup": i == 0, "prompt_ms": prompt_ms, "prompt_n": prompt_n, "cache_n": cache_n, "predicted_n": tm.get("predicted_n"), "predicted_ms": tm.get("predicted_ms"),
-                     "decode_prompt_n": tm.get("prompt_n"), "decode_prompt_ms": tm.get("prompt_ms"), "disk_gb": (after - before) / 1e9, "log_before": log0, "log_after": log1, "counters_before": c0, "counters_after": c1,
+                r = {"warmup": i == 0 and not a.no_warmup, "prompt_ms": prompt_ms, "prompt_n": prompt_n, "cache_n": cache_n, "predicted_n": tm.get("predicted_n"), "predicted_ms": tm.get("predicted_ms"),
+                     "decode_prompt_n": tm.get("prompt_n"), "decode_prompt_ms": tm.get("prompt_ms"), "decode_cache_n": tm.get("cache_n"), "disk_gb": (after - before) / 1e9, "log_before": log0, "log_after": log1, "counters_before": c0, "counters_after": c1,
                      "text": js.get("content", "")}
                 res["requests"].append(r)
                 print("%-3s req %d%s: prompt %s new + %s cached in %.1f s, decode request reprocessed %s, %s tokens in %.1f s = %.2f tok/s, disk read %.2f GB" % (
-                    arm, i, " (warm-up)" if i == 0 else "", prompt_n, cache_n, prompt_ms / 1e3, r["decode_prompt_n"], r["predicted_n"], r["predicted_ms"] / 1e3,
+                    arm, i, " (warm-up)" if r["warmup"] else "", prompt_n, cache_n, prompt_ms / 1e3, r["decode_prompt_n"], r["predicted_n"], r["predicted_ms"] / 1e3,
                     1e3 * r["predicted_n"] / r["predicted_ms"], r["disk_gb"]), flush=True)
                 json.dump(res, open(os.path.join(d, "result.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
         finally:
@@ -201,6 +206,9 @@ def main():
     r.add_argument("--extra", action="append", default=[], help="extra server arguments for every arm (one string, split at spaces)")
     r.add_argument("--prefix-file", help="text put before every prompt")
     r.add_argument("--prefix-chars", type=int, default=0, help="only the first N characters of the prefix file")
+    r.add_argument("--prompt-file", help="the whole prompt of every request (instead of prefix + built-in prompts)")
+    r.add_argument("--no-prompt-request", action="store_true", help="no separate prompt request: the decode request prefills")
+    r.add_argument("--no-warmup", action="store_true", help="the first request is measured too")
     r.add_argument("--env", action="append", default=[], help="extra NAME=VALUE for every arm")
     r.add_argument("--allow-noisy", action="store_true", help="run although the machine reads by itself or holds a large system cache")
     r.add_argument("--port", type=int, default=18080)
