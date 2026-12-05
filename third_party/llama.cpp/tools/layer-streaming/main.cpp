@@ -5149,7 +5149,7 @@ int main(int argc, char ** argv) {
         setenv("LLAMA_KV_LAZY", "1", 1);
 #endif
     }
-    llama_context * ctx = llama_new_context_with_model(model, cparams);
+    llama_context * ctx = llama_init_from_model(model, cparams);
     if (ctx == nullptr) {
         fprintf(stderr, "error: failed to create context (is VRAM sufficient?)\n");
         return 1;

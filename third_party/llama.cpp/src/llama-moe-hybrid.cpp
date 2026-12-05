@@ -1291,7 +1291,7 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
     for (int il = 0; il < n_layer; ++il) {
         const int ia = abs_of_eng[(size_t) il];   // the absolute layer of this engine layer
         const llama_layer & L = mdl.layers[ia];
-        if (L.ffn_gate_inp == nullptr || L.ffn_gate_up_exps || L.ffn_up_exps_s || L.ffn_gate_exps_s || L.ffn_down_exps_s ||
+        if (L.ffn_gate_inp == nullptr || L.ffn_gate_up_exps ||
             L.ffn_up_exps_b || L.ffn_gate_exps_b || L.ffn_down_exps_b || L.ffn_gate_up_exps_b || L.ffn_gate_inp_b) {
             GGML_ABORT("moe_hybrid: layer %d has an unsupported MoE tensor set", il);
         }
@@ -5534,6 +5534,14 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
         return nullptr;
     }
 
+    if (model.has_weight_keyed_transforms()) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            LLAMA_LOG_ERROR("moe-hybrid: refused: the model has per-weight scale tensors or Hadamard-folded weights, which the expert cache cannot carry; the stock graph runs\n");
+        }
+        return nullptr;
+    }
+
     moe_hybrid_engine * eng = moe_hybrid_get(g, model, n_slot);
 
     // a dense layer (flint's leading layers) has no routed experts: the stock graph runs it
@@ -5577,10 +5585,10 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
     // router: identical to build_moe_ffn (the gating, the selection bias, norm_w, expert_weights_scale), so the topk-moe fusion still applies.
     // DeepSeek V4.1 (T-DV-10): the caller passes the F32-accumulated logits it computed (the stock graph hands the same tensor to build_moe_ffn), the router bias is added to the
     // scores the top-k SELECTS on but not to the weights, and the weights are normalised by (sum + 1e-20) only when more than one expert is used.
-    const bool v41 = g.arch == LLM_ARCH_DEEPSEEK41;
+    const bool v41 = g.model.arch == LLM_ARCH_DEEPSEEK41;
     // Laguna (plan 12.33): build_moe_ffn normalises the weights only when the model says so (expert_weights_norm, an optional key), whatever the number of experts used; the other non-V4.1
     // callers (Qwen, flint) always have it on
-    const bool lag = g.arch == LLM_ARCH_LAGUNA;
+    const bool lag = g.model.arch == LLM_ARCH_LAGUNA;
     ggml_tensor * logits = logits_in != nullptr ? logits_in : g.build_lora_mm(L.ffn_gate_inp, cur); // [n_expert, T]
     g.cb(logits, "ffn_moe_logits", il);
 
@@ -5661,8 +5669,7 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
     ggml_tensor * ids  = ggml_view_2d(ctx0, p, n_expert_used, n_tok, p->nb[1], 0);
     ggml_tensor * cur3 = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tok);
 
-    // every miss in `ids` is the zero slot, so a token's ids repeat a slot; the CUDA dispatch must keep these nodes on the kernels that read one id per output
-    // (floating-point banks, e.g. the bf16 layers of the Q8_K_XL quants, would take mmf, which writes one output per (token, expert) and leaves the rest unwritten)
+    // every miss in `ids` is the zero slot, so a token's ids repeat a slot: every output of such a node must still be written (see GGML_MOE_HYBRID_ID_FLAG_DUP in ggml.h)
     auto mark_dup_ids = [](ggml_tensor * mm) {
         ((int32_t *) mm->op_params)[GGML_MOE_HYBRID_ID_FLAG_IDX] = GGML_MOE_HYBRID_ID_FLAG_DUP;
         return mm;
@@ -5677,7 +5684,7 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
     // flint and Laguna: the rescale of the down-projection input of llm_graph_context::build_moe_ffn, undone after the down projection (on the device only: the host leg
     // computes the same product in its own arithmetic, a rounding-level difference that the routing does not see)
     ggml_tensor * amax_scale = nullptr;
-    if (g.arch == LLM_ARCH_FLINT || lag) {
+    if (g.model.arch == LLM_ARCH_FLINT || lag) {
         llm_graph_amax_src1 amax = g.build_amax_src1_f16(act);
         act = amax.res;
         amax_scale = amax.scale_s;

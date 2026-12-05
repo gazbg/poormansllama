@@ -71,8 +71,18 @@ void llama_model_flint::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+llama_rope_params llama_model_flint::get_rope_params(const llama_cparams & cparams, int il) const {
+    auto res = llama_model::get_rope_params(cparams, il);
+
+    // the SWA layers use the global base and scale
+    res.freq_base  = cparams.rope_freq_base;
+    res.freq_scale = cparams.rope_freq_scale;
+
+    return res;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_flint::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
 const llama_layer & llama_model_flint::graph::layer(int il) const {
@@ -95,18 +105,14 @@ ggml_tensor * llama_model_flint::graph::build_layer_attn(llm_graph_input_attn_kv
 
     Qcur = build_norm(Qcur, layer(il).attn_q_norm, nullptr, LLM_NORM_RMS, il);
     Kcur = build_norm(Kcur, layer(il).attn_k_norm, nullptr, LLM_NORM_RMS, il);
-    if (hparams.has_rope(il)) {
-        Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig,
-                freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
-        Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig,
-                freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
-    }
+    Qcur = build_rope(Qcur, inp_pos, il);
+    Kcur = build_rope(Kcur, inp_pos, il);
     cb(Qcur, "Qcur", il);
     cb(Kcur, "Kcur", il);
     cb(Vcur, "Vcur", il);
 
     return build_attn(inp_attn,
-            layer(il).wo, layer(il).wo_b, layer(il).wo_s,
+            layer(il).wo, layer(il).wo_b,
             Qcur, Kcur, Vcur, nullptr, layer(il).attn_sinks, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
 }
 
@@ -114,9 +120,9 @@ ggml_tensor * llama_model_flint::graph::build_layer_attn(llm_graph_input_attn_kv
 ggml_tensor * llama_model_flint::graph::build_layer_ffn(ggml_tensor * cur, int il) {
     if ((uint32_t) il < hparams.n_layer_dense_lead) {
         cur = build_ffn(cur,
-                layer(il).ffn_up, NULL, layer(il).ffn_up_s,
-                layer(il).ffn_gate, NULL, layer(il).ffn_gate_s,
-                layer(il).ffn_down, NULL, layer(il).ffn_down_s,
+                layer(il).ffn_up, NULL,
+                layer(il).ffn_gate, NULL,
+                layer(il).ffn_down, NULL,
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
         return cur;
@@ -141,19 +147,16 @@ ggml_tensor * llama_model_flint::graph::build_layer_ffn(ggml_tensor * cur, int i
             LLM_FFN_SILU, hparams.expert_weights_norm,
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
-            il, nullptr, nullptr,
-            layer(il).ffn_up_exps_s,
-            layer(il).ffn_gate_exps_s,
-            layer(il).ffn_down_exps_s);
+            il);
     }
     cb(moe_out, "ffn_moe_out", il);
 
     {
         ggml_tensor * ffn_shexp =
             build_ffn(cur,
-                layer(il).ffn_up_shexp, NULL, layer(il).ffn_up_shexp_s,
-                layer(il).ffn_gate_shexp, NULL, layer(il).ffn_gate_shexp_s,
-                layer(il).ffn_down_shexp, NULL, layer(il).ffn_down_shexp_s,
+                layer(il).ffn_up_shexp, NULL,
+                layer(il).ffn_gate_shexp, NULL,
+                layer(il).ffn_down_shexp, NULL,
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(ffn_shexp, "ffn_shexp", il);
 
@@ -169,8 +172,8 @@ ggml_tensor * llama_model_flint::graph::build_layer_ffn(ggml_tensor * cur, int i
     return cur;
 }
 
-llama_model_flint::graph::graph(const llama_model & model, const llm_graph_params & params) :
-    llm_graph_context(params), model(model) {
+llama_model_flint::graph::graph(const llm_graph_params & params) :
+    llm_graph_context(params) {
 #ifdef LLAMA_LAYER_STREAMING
     if (params.lm != nullptr) {
         build_lm_graph();
@@ -232,7 +235,7 @@ llama_model_flint::graph::graph(const llama_model & model, const llm_graph_param
     res->t_embd = cur;
 
     // lm_head
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
@@ -305,7 +308,7 @@ void llama_model_flint::graph::build_lm_graph() {
         cb(cur, "result_norm", -1);
         res->t_embd = cur;
 
-        cur = build_lora_mm(model.output, cur, model.output_s);
+        cur = build_lora_mm(model.output, cur);
         cb(cur, "result_output", -1);
         res->t_logits = cur;
 

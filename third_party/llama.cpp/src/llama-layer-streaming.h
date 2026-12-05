@@ -178,6 +178,9 @@ LLAMA_API const llama_ls_adapter * llama_ls_qwen35_adapter();
 // complete routed-expert bank for one MoE layer.
 LLAMA_API const llama_ls_adapter * llama_ls_qwen35moe_adapter();
 
+// The Qwen4 adapter (the same file; G43): the Qwen3.5/3.6 MoE package rule; serves the server's --lm-prefill only.
+LLAMA_API const llama_ls_adapter * llama_ls_qwen4exp_adapter();
+
 // The Flint MoE adapter (src/models/llama-layer-streaming-flint.cpp). Rolling package = complete
 // routed-expert bank for one MoE layer; the leading dense layers carry their dense FFN as a
 // descriptor only (they are never paged).
