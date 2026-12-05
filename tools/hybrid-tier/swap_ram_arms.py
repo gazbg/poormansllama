@@ -4,6 +4,7 @@
   python tools/hybrid-tier/swap_ram_arms.py run --exe EXE --model GGUF --out DIR --order T,P,S,S,P,T   (under tools/with-gpu-lock.ps1)
   python tools/hybrid-tier/swap_ram_arms.py table --out DIR
   python tools/hybrid-tier/swap_ram_arms.py paging --out DIR      where the disk reads of each decode request come from
+  python tools/hybrid-tier/swap_ram_arms.py split --out DIR        disk reads of each decode request in its prefill and in its decode
 
 Arms: T = today (experts read through the file mapping), P = engine-owned RAM expert pool (experts stay in RAM while
 in VRAM), S = pool with swapping (RAM holds only experts that are not in VRAM; an evicted expert is copied back),
@@ -77,6 +78,31 @@ def run(a):
     import win_paging_counters as wpc
 
     os.environ.setdefault("SERVER_GRACEFUL_STOP", "0")
+    ballast = None
+    if a.ballast_gib > 0:
+        # a smaller-RAM proxy: LOCKED memory (VirtualLock) held by a helper for the whole session, released at the end
+        stop = os.path.abspath(os.path.join(a.out, "ballast.stop"))
+        os.makedirs(a.out, exist_ok=True)
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dsv4-probe", "ram_ballast.py")
+        ballast = subprocess.Popen([sys.executable, "-I", script, "--gib", str(a.ballast_gib), "--stop-file", stop, "--lock", "--max-seconds", "14400"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        line = ballast.stdout.readline().strip()
+        print(line, flush=True)
+        if not line.startswith("ballast: holding %.0f GiB" % a.ballast_gib):
+            open(stop, "w").close()
+            ballast.wait(timeout=60)
+            print("REFUSED: the ballast did not take %.0f GiB" % a.ballast_gib)
+            return 3
+    try:
+        return run_arms(a, wpc, Server)
+    finally:
+        if ballast:
+            open(os.path.abspath(os.path.join(a.out, "ballast.stop")), "w").close()
+            print(ballast.stdout.readline().strip(), flush=True)
+            ballast.wait(timeout=60)
+
+
+def run_arms(a, wpc, Server):
     q = wpc.idle_check()
     print("machine before the first arm: reads %.0f MB/s, system cache %.1f GB, available %.1f GB" % (q["read_mb_s"], q["system_cache_gb"], q["available_gb"]), flush=True)
     if not a.allow_noisy and (q["read_mb_s"] > 50 or q["system_cache_gb"] > 8):
@@ -192,6 +218,46 @@ def paging(a):
     return 0
 
 
+def split(a):
+    """Per decode request: disk reads in the prefill window (request start + the request's prompt_ms) and in the decode window (the rest), from the ~1 Hz counter series
+    (linear interpolation between samples, so each window is +-1 s), with prefill time, decode ms/token, the engine's pool loads and hit rate."""
+    def at(series, t):
+        if t <= series[0][0]:
+            return series[0][1]
+        for (t0, v0), (t1, v1) in zip(series, series[1:]):
+            if t0 <= t <= t1:
+                return v0 + (v1 - v0) * (t - t0) / max(1e-9, t1 - t0)
+        return series[-1][1]
+    print("GB of physical-disk reads per decode request, split at the end of its prefill (+-1 s: 1 Hz counters)")
+    print("%-5s %-5s %8s %9s %8s %9s %7s %9s" % ("run", "req", "prefill", "pf-disk", "ms/tok", "dec-disk", "pool", "avail-min"))
+    for name in sorted(os.listdir(a.out)):
+        p = os.path.join(a.out, name, "result.json")
+        cp = os.path.join(a.out, name, "counters.jsonl")
+        if not os.path.exists(p) or not os.path.exists(cp):
+            continue
+        series, avail = [], []
+        for line in open(cp, encoding="utf-8"):
+            try:
+                c = json.loads(line)
+            except ValueError:
+                continue
+            series.append((c["time"], c["sys"]["io_read_bytes"]))
+            avail.append((c["time"], c["sys"]["available_bytes"]))
+        if len(series) < 2:
+            continue
+        for i, r in enumerate(json.load(open(p, encoding="utf-8"))["requests"]):
+            t0, t2 = r["counters_before"]["time"], r["counters_after"]["time"]
+            t1 = min(t2, t0 + (r.get("decode_prompt_ms") or 0.0) / 1e3)
+            pf = (at(series, t1) - at(series, t0)) / 1e9
+            dec = (at(series, t2) - at(series, t1)) / 1e9
+            la, lb = r["log_after"] or {}, r["log_before"] or {}
+            pool = la.get("pool_read_gb", 0.0) - lb.get("pool_read_gb", 0.0)
+            amin = min([v for t, v in avail if t0 - 1 <= t <= t2 + 1] or [0]) / 2**30
+            print("%-5s %-5s %7.1fs %9.2f %8.2f %9.2f %7.2f %9.1f" % (name, "warm" if r["warmup"] else i, (r.get("decode_prompt_ms") or 0.0) / 1e3, pf,
+                                                               r["predicted_ms"] / r["predicted_n"], dec, pool, amin))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -215,12 +281,15 @@ def main():
     r.add_argument("--env", action="append", default=[], help="extra NAME=VALUE for every arm")
     r.add_argument("--allow-noisy", action="store_true", help="run although the machine reads by itself or holds a large system cache")
     r.add_argument("--port", type=int, default=18080)
+    r.add_argument("--ballast-gib", type=float, default=0.0, help="hold this much LOCKED RAM for the whole session (tools/dsv4-probe/ram_ballast.py --lock): a smaller-RAM proxy")
+    s = sub.add_parser("split")
+    s.add_argument("--out", required=True)
     t = sub.add_parser("table")
     t.add_argument("--out", required=True)
     g = sub.add_parser("paging")
     g.add_argument("--out", required=True)
     a = ap.parse_args()
-    return {"run": run, "table": table, "paging": paging}[a.cmd](a)
+    return {"run": run, "table": table, "paging": paging, "split": split}[a.cmd](a)
 
 
 if __name__ == "__main__":

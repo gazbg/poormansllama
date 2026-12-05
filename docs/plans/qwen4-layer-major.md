@@ -207,3 +207,59 @@ match f16 within the spread of the f16 requests).
   kernel, f16 KV with grouped heads takes the tile / MMA kernel.
 - Answers: all four codes and Paris in every run. The q8 runs first repeat the question and then answer; the f16 runs answer directly.
 - Recommendation for this model: keep the f16 KV cache at 262k. q8 KV is only worth it if VRAM is needed for something else.
+
+### Exclusive VRAM / RAM experts (the swap) on Qwen4 (2026-12-05)
+
+Owner request: look into the VRAM / RAM exclusive-expert optimisation (`LLAMA_MOE_HYBRID_SWAP`, `docs/plans/expert-swap-plan.md`)
+so that this model needs no SSD reads. Same build and flags as above (`-c 32768`, 9.7k-token prompt, 200 greedy tokens, the
+decode request prefills, one warm-up and two measured requests per session). S = T plus `LLAMA_MOE_HYBRID_POOL_MIB=20480
+LLAMA_MOE_HYBRID_SWAP=1 LLAMA_HYBRID_TRIM_AVAIL_MIB=0`; SV = S with every copy-back and every published slot compared with the
+model file. New harness pieces: `swap_ram_arms.py split` (disk reads of a request split at the end of its prefill, from the 1 Hz
+counters) and `run --ballast-gib N` (locked RAM held for the session, a smaller-RAM proxy).
+
+Where the RAM goes (counters of `qwen4-swap-sv1`, measured): right after the server is ready, before any request, T's working set
+is 36.4 GiB, of which 0.6 GiB private: the whole model file is mapped and resident. With `--lm-prefill` the pass page-locks every
+streamed expert bank at start (`register_all_pkg_sources`, 31.9 GiB), so these pages cannot be trimmed. That is also why the
+earlier N arm (pin the experts) changed nothing and reported 0.6 ms for 34 GB: the pass had pinned them already. The 23-24 GiB
+of "private bytes" is commit charge, not RAM (resident private 0.6-0.9 GiB); it follows the VRAM in use (stock `--cpu-moe` with
+less VRAM: 10.3 GiB), a WDDM effect inferred from that correlation, not looked into.
+
+Exactness (SV, verdict `qwen4-swap-sv1`): 5,606 experts copied back and compared with the model file, 0 differ; 5,558 published
+slots compared, 0 differ. The swap moves the right bytes on this model.
+
+Speed, disk and RAM, same session (verdict `qwen4-swap-sv1`, order SV S T, no ballast):
+
+| arm | decode ms/token (measured requests) | disk GB in prefill | disk GB in decode | lowest available RAM |
+|---|---|---|---|---|
+| T today | 15.57, 15.72 | 0.01 | 0.01 | 16.0-16.1 GiB |
+| S swap | 43.72, 42.00 | 0.01 | 5.09, 4.76 | 5.7-7.0 GiB |
+| SV swap + verify (timing not meaningful) | 70.91, 71.99 | 0.13-0.17 | 11.1, 10.8 | 5.6-6.3 GiB |
+
+- S is worse than T on every axis here: 2.7x slower decode, about 5 GB of SSD reads per request where T reads none, and about
+  10 GiB LESS RAM left over. The pool does not replace the mapped experts: the pass keeps all of them page-locked and the pool
+  holds a second copy of the experts that are not on the card (11.3-11.4 GiB at the end of the session and still filling).
+- The decode reads are the pool loading experts it does not hold (disk read = pool loads to within 0.04 GB): the start-up fill
+  drops what it uploads, the pool starts empty, and every cache shrink before a pass (130 -> 109 slots per layer) frees the slots
+  without copying them back, so those experts come from the disk again (1.7-2.2 GB at the first tokens after each pass). Host
+  serve per token 11.7 ms mean (T 1.4) and the gap between tokens 49.6 ms mean (T 32.3, median 7.1 against 2.1): the host leg
+  waits for those reads. Hit rate equal (92.6%); swap put 5.7 ms per token on the copy thread (Laguna 59-65 ms).
+
+Smaller-RAM proxy (verdict `qwen4-crowd-t1`, FAIL: stopped by me): a 30 GiB locked ballast left 23.5 GiB available (a ~32 GB
+machine). T did not reach the ready state: after the start-up probe decode (18.7 s) the server logged nothing more, the machine
+read the SSD at 3.4-3.5 GB/s for minutes with 0.7-1.0 GB available, and the process could only be ended after the page-locking
+returned (session 24 minutes in all). Cause, from the timing and the code, not traced inside the driver: the pass's start-up
+page-locking of 31.9 GiB of banks cannot complete in 23.5 GiB.
+
+Conclusions:
+
+- On this machine (61.7 GiB RAM) the model needs no SSD reads as it is, and the swap as built makes it worse.
+- On a machine where RAM + VRAM is about the model size, the first blocker is not the decode tier but the prefill pass: it
+  page-locks every expert bank at start and copies every bank from the mapping per pass, so it needs RAM for all 31.9 GiB.
+- What "no SSD reads with less RAM" needs (design, not built): (1) the pass must not pin the whole bank set: register or copy per
+  bank while it is staged; (2) the pass takes the experts the VRAM cache holds card to card (`LLAMA_LM_REUSE_RESIDENT`, exists) and
+  reads only the other experts from the host, so the cached experts' host pages are never touched and can be trimmed; (3) a cache
+  shrink must move the freed experts to the RAM tier instead of dropping them; (4) the RAM tier must not cost the host leg speed
+  (the pool's per-expert acquire and its disk reads are what made S slow; on Laguna the pool alone was 2.4x slower than the file
+  cache). With (1) and (2) the file cache itself may already behave as the exclusive RAM tier (the OS trims cold pages of experts
+  that sit in VRAM); whether victims and shrunk experts then come back from the SSD is the open measurement.
+- Not tested: the pool without swap (P) on this model, longer sessions (the pool was still filling), `-c 262144` with the swap.
