@@ -2345,6 +2345,22 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
         size_t                    slice = 0;
     };
     std::vector<card_gather_t> late_gathers;
+    // T-POOL-01: calls fn(first, count) for every run of consecutive experts of `tab` that have no card copy (null pointer), in ascending order. These runs are the only bytes of a split
+    // bank that are read from copy_src, so the host staging copy and the DMA both walk them through this one helper. Returns false as soon as fn does
+    auto host_runs = [](const std::vector<const void *> & tab, auto && fn) -> bool {
+        const int64_t n_e = (int64_t) tab.size();
+        int64_t run = 0;    // first expert of the current run of host experts
+        for (int64_t e = 0; e <= n_e; ++e) {
+            if (e < n_e && tab[(size_t) e] == nullptr) {
+                continue;
+            }
+            if (e > run && !fn(run, e - run)) {
+                return false;
+            }
+            run = e + 1;
+        }
+        return true;
+    };
 
     // T-GPLR-53: the recon sample carries the generation of the copy it brackets,
     // not the slot's pre-increment one, so recon_attr joins copy_submit / copy_complete.
@@ -2361,6 +2377,14 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
             return false;
         }
         const size_t bytes = ggml_nbytes(src_t);
+        // T-POOL-01: the expert table of a member that is split below into card gathers and host runs (nullptr = the member is copied whole)
+        const std::vector<const void *> * res_tab = nullptr;
+        if (lm_resident != nullptr) {
+            const auto itr = lm_resident->find(src_t);
+            if (itr != lm_resident->end() && src_t->ne[3] == 1 && (int64_t) itr->second.size() == src_t->ne[2] && dst_t->nb[2] == src_t->nb[2]) {
+                res_tab = &itr->second;
+            }
+        }
         const void * copy_src = src_t->data;
         if (copy_src_registered) {
             // T-GPLR-37: skip the hop entirely. The source IS the model's
@@ -2381,53 +2405,59 @@ bool llama_layer_streaming::stage_members(ggml_backend_t backend,
                 return false;
             }
         } else if (staging != nullptr) {
-            memcpy(staging + staging_off, src_t->data, bytes);
+            if (res_tab != nullptr && (size_t) src_t->ne[2]*src_t->nb[2] <= bytes) {
+                // T-POOL-01: the split below reads only the host runs from staging (at copy_src + first*slice). The experts that come from the card are neither copied nor touched
+                // here, so their mapped host pages are not faulted back in and the OS can keep them trimmed; their staging bytes stay stale and are never read
+                const size_t slice = src_t->nb[2];
+                host_runs(*res_tab, [&](int64_t run, int64_t n) {
+                    memcpy(staging + staging_off + (size_t) run*slice, (const char *) src_t->data + (size_t) run*slice, (size_t) n*slice);
+                    return true;
+                });
+            } else {
+                memcpy(staging + staging_off, src_t->data, bytes);
+            }
             copy_src = staging + staging_off;
         }
-        if (lm_resident != nullptr) {
-            const auto itr = lm_resident->find(src_t);
-            if (itr != lm_resident->end() && src_t->ne[3] == 1 && (int64_t) itr->second.size() == src_t->ne[2] && dst_t->nb[2] == src_t->nb[2]) {
-                // T-POOL-01: experts that are on the card come from the card (one gather), the runs between them from the host
-                const size_t  slice = src_t->nb[2];
-                const int64_t n_e   = src_t->ne[2];
-                std::vector<void *>       card_dst;
-                std::vector<const void *> card_src;
-                int64_t run = 0;    // first expert of the current run of host experts
-                for (int64_t e = 0; e <= n_e; ++e) {
-                    const void * card = e < n_e ? itr->second[(size_t) e] : nullptr;
-                    if (e < n_e && card == nullptr) {
-                        continue;
-                    }
-                    if (e > run && !submit_run(dst_t, copy_src, (size_t) run*slice, (size_t) (e - run)*slice)) {
-                        *staged_out = staging_off;
-                        return false;
-                    }
-                    if (e > run) {
-                        bank_host += (int64_t) ((size_t) (e - run)*slice);
-                    }
-                    if (e < n_e) {
-                        card_dst.push_back((char *) dst_t->data + (size_t) e*slice);
-                        card_src.push_back(card);
-                    }
-                    run = e + 1;
+        if (res_tab != nullptr) {
+            // T-POOL-01: experts that are on the card come from the card (one gather), the runs between them from the host
+            const size_t  slice = src_t->nb[2];
+            const int64_t n_e   = src_t->ne[2];
+            const bool runs_ok = host_runs(*res_tab, [&](int64_t run, int64_t n) {
+                if (!submit_run(dst_t, copy_src, (size_t) run*slice, (size_t) n*slice)) {
+                    return false;
                 }
-                const size_t n_card = card_dst.size();
-                if (n_card > 0 && !inplace) {
-                    if (pace_on) {
-                        late_gathers.push_back({ std::move(card_dst), std::move(card_src), slice });
-                    } else {
-                        // on the same stream as the host copies, so the bank's events cover the gather
-                        ggml_backend_cuda_gather_slices(pp_copy_overlap ? backend_compute : backend, pp_copy_overlap ? 1 : 0, card_dst.data(), card_src.data(), slice, n_card);
-                    }
-                }
-                (inplace ? lm_inplace_bytes : lm_card_bytes) += (int64_t) (n_card*slice);     // T-POOL-04: in place nothing moves
-                lm_host_bytes += (int64_t) (bytes - n_card*slice);
-                bank_card  += (int64_t) (n_card*slice);
-                bank_bytes += (int64_t) bytes;
-                bank_res    = std::max(bank_res, (int) std::count_if(itr->second.begin(), itr->second.end(), [](const void * c) { return c != nullptr; }));
-                staging_off += bytes;
-                continue;
+                bank_host += (int64_t) ((size_t) n*slice);
+                return true;
+            });
+            if (!runs_ok) {
+                *staged_out = staging_off;
+                return false;
             }
+            std::vector<void *>       card_dst;
+            std::vector<const void *> card_src;
+            for (int64_t e = 0; e < n_e; ++e) {
+                const void * card = (*res_tab)[(size_t) e];
+                if (card != nullptr) {
+                    card_dst.push_back((char *) dst_t->data + (size_t) e*slice);
+                    card_src.push_back(card);
+                }
+            }
+            const size_t n_card = card_dst.size();
+            if (n_card > 0 && !inplace) {
+                if (pace_on) {
+                    late_gathers.push_back({ std::move(card_dst), std::move(card_src), slice });
+                } else {
+                    // on the same stream as the host copies, so the bank's events cover the gather
+                    ggml_backend_cuda_gather_slices(pp_copy_overlap ? backend_compute : backend, pp_copy_overlap ? 1 : 0, card_dst.data(), card_src.data(), slice, n_card);
+                }
+            }
+            (inplace ? lm_inplace_bytes : lm_card_bytes) += (int64_t) (n_card*slice);     // T-POOL-04: in place nothing moves
+            lm_host_bytes += (int64_t) (bytes - n_card*slice);
+            bank_card  += (int64_t) (n_card*slice);
+            bank_bytes += (int64_t) bytes;
+            bank_res    = std::max(bank_res, (int) n_card);
+            staging_off += bytes;
+            continue;
         }
         if (lm_resident != nullptr) {
             close_run_piece();

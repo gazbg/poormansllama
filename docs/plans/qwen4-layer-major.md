@@ -263,3 +263,44 @@ Conclusions:
   cache). With (1) and (2) the file cache itself may already behave as the exclusive RAM tier (the OS trims cold pages of experts
   that sit in VRAM); whether victims and shrunk experts then come back from the SSD is the open measurement.
 - Not tested: the pool without swap (P) on this model, longer sessions (the pool was still filling), `-c 262144` with the swap.
+
+### The swap after the code-review fixes (2026-12-06)
+
+A code review of the swap commit (`b9213c7a`) found 11 defects; all were fixed in the working tree that this session ran. The ones
+that change the swap's behaviour:
+
+- A cache resize (the shrink before a pass, the regrow, the fallback path, a failed card-to-card copy) now copies every expert that
+  leaves the card back into the pool (`swap_keep_old` / `swap_keep`: copy-back into the pinned batch, then `put`) instead of dropping
+  it; swap pairs whose copy-backs had already landed are put, not discarded; the settle wait is 30 s with the swap on (was 1 s).
+- Victims are reserved in the pool when on_token queues them, and in swap mode the copy thread's batch is released at the end of
+  on_token, so the victims are put before the first host request of the next token. A host acquire of a reserved slice waits up to
+  20 ms for its put (`LLAMA_MOE_HYBRID_SWAP_RESERVE_MS`), then reads the slice itself (G5: the host thread never waits long on the
+  copy thread, which makes CUDA calls).
+- The pool's `put` copies and its `compare` reads outside the table mutex (states absent / resident / filling / reserved).
+
+Sessions, same flags as the previous subsection (order SV S, `qwen4-swapkeep-1`, PASS, provenance 1 complete / 0 refused), and a
+same-day control: the pre-fix binary side-copied to `build/llama-cuda/bin/swapkeep-ctl/` (llama.dll `a0c31cb96b4a299e`), arm S only
+(`qwen4-swapkeep-ctl`, PASS; provenance refused by design: the old binary predates the sources, run with `-AllowUnprovenanced`, so it
+is a control, not certified evidence).
+
+| arm | decode ms/token (2 measured requests) | disk GB in decode | prefill of 9.7k tokens | lowest available RAM |
+|---|---|---|---|---|
+| S fixed (`qwen4-swapkeep-1`) | 31.17, 27.71 | 2.25, 1.42 | 5.7, 5.2 s | 2.9, 1.2 GiB |
+| S pre-fix, same day (`qwen4-swapkeep-ctl`) | 42.80, 41.05 | 5.16, 4.73 | 5.0, 4.8 s | 5.7, 4.4 GiB |
+| S pre-fix, 2026-12-05 (`qwen4-swap-sv1`) | 43.72, 42.00 | 5.09, 4.76 | 5.1, 4.9 s | 7.0, 5.7 GiB |
+| T today's engine, 2026-12-05 (`qwen4-swap-sv1`) | 15.57, 15.72 | 0.01 | 4.7 s | 16.0 GiB |
+
+- Exactness (SV): 8,804 copy-backs compared with the model file (4,941 swap victims + 3,863 resize keeps), 0 differ.
+- Engine counters, S fixed against the control: experts kept at resizes 3,162 (0 failed; 1.8 s in all over the session, 0.57 ms per
+  expert, which is the +0.3-0.6 s of prefill per request); late victims (routed again before their put) 25 -> 0; discarded pairs 0;
+  a host acquire waited for a reserved slice 7 times (14 ms in all), 0 takeovers; copy-thread put time 8.6 s -> 3.7 s; pool reads
+  from disk over the session 40.7 -> 30.9 GB.
+- The fixes make S 27-33% faster in decode and cut its decode disk reads by 56-70% (same day, same flags, 2 measured requests per
+  arm). The remaining decode reads equal the pool's loads (2.21 / 1.43 GB): the pool still fills (13.5 GiB resident of a 20 GiB cap,
+  0 evictions), so experts that were never on the card or in the pool come from the disk at their first use.
+- S is still 1.8-2.0x slower than T and leaves less RAM (1.2 GiB lowest against 16.0): the pass keeps all 31.9 GiB of banks
+  page-locked and the pool holds a second copy of the experts that are not on the card. On this machine T stays the recommendation;
+  the swap only makes sense together with design points (1) and (2) above (no whole-bank page-locking, card-to-card reuse in the
+  pass), which are not built.
+- Not measured: longer sessions (whether the decode reads reach zero once the pool is full), a smaller-RAM machine, more than 2
+  measured requests per arm (the decode times of the two arms do not overlap, but the noise floor of this pair is not known).
