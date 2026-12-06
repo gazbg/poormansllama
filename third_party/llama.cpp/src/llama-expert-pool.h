@@ -41,6 +41,9 @@ public:
         uint64_t hits = 0;            // asked slices that were resident
         uint64_t loads = 0;           // slices read from disk
         uint64_t evictions = 0;
+        uint64_t puts = 0;            // slices put in from memory (put)
+        uint64_t put_resident = 0;    // put calls that found the slice resident already
+        uint64_t drops = 0;           // slices dropped on request (drop)
         uint64_t bytes_read = 0;
         uint64_t resident_bytes = 0;  // sum of resident slices
         uint64_t committed_bytes = 0; // pages actually committed (>= resident_bytes - shared boundary pages)
@@ -69,6 +72,14 @@ public:
     // resident test (no pin): true when the three slices are in memory now
     bool resident(int layer, int expert) const;
 
+    // Exclusive tiers (LLAMA_MOE_HYBRID_SWAP): the caller moves slices in and out itself.
+    // put: make a slice resident with the given bytes (src[k] = bank k's slice_bytes), evicting others if needed; it stays unpinned. A slice that is resident already is left as it is.
+    bool put(int layer, int expert, const void * const * src, std::string & err);
+    // drop: give the slice's pages back now. False (nothing happens): not resident, or pinned.
+    bool drop(int layer, int expert);
+    // compare: read the slice from the model files and compare it with src[k]. False with `err` set when the read fails; otherwise `same` is the outcome.
+    bool compare(int layer, int expert, const void * const * src, bool & same, std::string & err);
+
     stats get_stats() const;
 
 private:
@@ -87,6 +98,8 @@ private:
     bool commit_slice(int layer, int expert);     // page references up, commit the pages that become referenced (mutex held)
     void decommit_slice(int layer, int expert);   // page references down, decommit the pages that become unreferenced (mutex held)
     bool make_room(uint64_t need, std::string & err);
+    // read the three slices of each listed expert into staging_ and hand every finished one to done(expert, bank, bytes, n) on its reader thread (mutex held)
+    template <typename F> bool read_slices(int layer, const std::vector<int> & experts, F done, std::string & err);
 
     bool opened = false;
     bool broken_ = false;          // a page commit failed half way: the page accounting is no longer trustworthy, every later acquire is refused

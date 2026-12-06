@@ -197,6 +197,9 @@ void ggml_cuda_mul_mat_q(
         }
         fusion_device.x_scale = fusion->x_scale ? fusion->x_scale->data : nullptr;
     }
+    // T-POOL-04: a bank of a layer-major pass window whose resident experts are read in place
+    fusion_device.expert_remap = ids ? ggml_cuda_expert_remap(src0) : nullptr;
+    GGML_ASSERT(!ids || !gate || ggml_cuda_expert_remap(gate) == fusion_device.expert_remap);
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 

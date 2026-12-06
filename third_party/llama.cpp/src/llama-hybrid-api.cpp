@@ -10,6 +10,7 @@ extern void (*llama_kv_lazy_pressure_cb)(llama_context * lctx, int64_t commit_by
 extern void (*llama_hybrid_decode_hook)(llama_context * ctx, int32_t n_tokens);          // llama-context.cpp
 extern void (*llama_hybrid_batch_hook)(llama_context * ctx, const llama_batch & batch);   // llama-context.cpp
 extern bool (*llama_lm_vram_hook)(llama_context * ctx, int64_t need_bytes, int begin);   // llama-lm-prefill.cpp
+extern bool (*llama_lm_window_hook)(llama_context * ctx, int64_t need_bytes, int window_slots, int begin);   // llama-lm-prefill.cpp (T-POOL-03)
 extern bool (*llama_lm_seed_hook)(ggml_backend_sched_eval_callback * cb, void ** ud);   // llama-lm-prefill.cpp
 extern thread_local bool llama_lm_prefill_pending;                                       // llama-lm-prefill.cpp
 extern void (*llama_lm_stash_begin_hook)();                                              // llama-lm-prefill.cpp
@@ -749,6 +750,51 @@ static bool hybrid_lm_vram(llama_context * ctx, int64_t need_bytes, int begin) {
     return true;
 }
 
+// T-POOL-03 (--hybrid-moe-pool): the room of a layer-major pass whose slot window lives in the expert pool: the pool gives the window and keeps a smaller decode cache above it, so
+// that need_bytes (the pass without its window) and the margin stay free
+static bool hybrid_lm_window(llama_context * ctx, int64_t need_bytes, int window_slots, int begin) {
+    if (begin == -1) {
+        return ctx == g_hybrid_ctx && llama_moe_hybrid_pool_window_ok_impl();
+    }
+    if (ctx != g_hybrid_ctx) {
+        return false;
+    }
+    hybrid_idle_touch();
+    if (g_idle_on.load(std::memory_order_relaxed) && (g_trim_pts & (begin == 1 ? 2 : 4)) != 0) {
+        g_trim_at_us.store(hybrid_idle_now_us() + g_trim_delay_us);
+    }
+    if (begin != 1) {
+        llama_moe_hybrid_window_leave_impl(begin == 2);
+        g_lm_regrow_pending = true;     // the cache grows back (and releases what the window leaves) at the first small decode
+        return true;
+    }
+    llama_moe_hybrid_ram_lock_pause_impl();
+    if (g_hp.active) {
+        hybrid_prefill_end(ctx, false);
+    }
+    const int64_t margin_b   = g_hybrid_keep_free + g_hybrid_safety;
+    const int64_t target_b   = need_bytes + margin_b;
+    const int     pass_floor = std::max(2, g_hybrid_min_slots/4);
+    const int64_t free0      = hybrid_free_bytes();
+    int slots0 = 0, slots1 = 0;
+    bool ok = llama_moe_hybrid_window_enter_impl(window_slots, target_b, pass_floor, hybrid_prefill_free_all(), &slots0, &slots1);
+    g_lm_slots_before = 0;
+    if (!ok || hybrid_free_bytes() < target_b) {
+        LLAMA_LOG_WARN("hybrid-moe: lm-prefill: no pool window of %d banks with %.0f MiB + margin %.0f MiB free: free %lld -> %lld MiB, expert cache %d -> %d slots (min %d)\n",
+                       window_slots, (double) need_bytes/1048576.0, (double) margin_b/1048576.0, (long long) (free0/1048576), (long long) (hybrid_free_bytes()/1048576), slots0, slots1, pass_floor);
+        if (ok) {
+            llama_moe_hybrid_window_leave_impl(false);
+            hybrid_prefill_regrow(ctx);
+        }
+        return false;
+    }
+    if (hybrid_diag() || getenv("LLAMA_LM_LOG") != nullptr) {
+        LLAMA_LOG_WARN("hybrid-moe: lm-prefill: pool window of %d banks taken, %.0f MiB for the pass, expert cache %d -> %d slots, free %lld -> %lld MiB\n", window_slots,
+                       (double) need_bytes/1048576.0, slots0, slots1, (long long) (free0/1048576), (long long) (hybrid_free_bytes()/1048576));
+    }
+    return true;
+}
+
 static void hybrid_kv_pressure(llama_context * lctx, int64_t commit_bytes) {
     GGML_UNUSED(lctx);   // not trusted: the registered context is the one whose graphs hold the old cache tensors
     if (g_hybrid_ctx == nullptr) {
@@ -776,6 +822,7 @@ void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_free_mib, 
     llama_moe_hybrid_set_keep_stats(true);
     llama_kv_lazy_pressure_cb = hybrid_kv_pressure;
     llama_lm_vram_hook        = hybrid_lm_vram;
+    llama_lm_window_hook      = hybrid_lm_window;
     llama_lm_seed_hook        = hybrid_lm_seed;
     {
         static const bool stash_on = getenv("LLAMA_HYBRID_STASH") != nullptr && atoi(getenv("LLAMA_HYBRID_STASH")) != 0;

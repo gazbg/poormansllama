@@ -28,7 +28,20 @@ risk tail.
 ## 2026-12-05 (llama.cpp synced to upstream b13010 for Qwen4)
 
 Record: `docs/plans/upstream-sync-plan.md` section 10 (decisions, gates, untested areas).
-Qwen4 runs with `--hybrid-moe` and `--lm-prefill`: `docs/plans/qwen4-layer-major.md`.
+Qwen4 with `--hybrid-moe --lm-prefill` (`docs/plans/qwen4-layer-major.md`): decode 64 t/s (48 at 250k fill), no disk reads.
+
+## 2026-12-04 (exclusive RAM/VRAM expert tiers: replay, probe, engine swap)
+
+`unique-expert-tiers-sim.md`: fixed GPU core from other tasks -19..-30 points; flushed swaps overlap; copy-back +9..11% decode.
+`expert-swap-plan.md`: swap built (`LLAMA_MOE_HYBRID_SWAP=1`, off), bytes exact; Laguna decodes 4.5 tok/s, RAM pool 7.6, today 18.2. Do not use.
+
+## 2026-12-04 (unified expert pool for hybrid MoE: decode cache and prefill window in one pool)
+
+Opt-in `--hybrid-moe-pool` (default off; `docs/plans/unified-expert-pool-plan.md`). Qwen 35B all-Q4_K: prefill
++5..+12% at 1k-50k, cache resize 137 ms against 362 ms, decode equal without the regrow time; with a fixed cache
+tokens equal flag-off and baseline (also Flint and Laguna). Flint: prefill -0.3..+1.5%, request wall -1..-4%.
+Soaks, 3 seeds: no declined pass. Closed by the owner without it: V4.1 (CUDA 12.3) smoke-run only, unproven;
+the decode band of T-POOL-02 fails in its strict two-sided reading. Binaries `build/pool/bin-new5`, `bin-v41`.
 
 ## 2026-11-30 (DeepSeek V4.1 decode: predicted read-ahead in the gaps of the demand reads, 8% faster)
 

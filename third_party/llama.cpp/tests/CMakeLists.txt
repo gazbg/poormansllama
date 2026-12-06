@@ -599,6 +599,13 @@ if (LLAMA_LAYER_STREAMING)
     target_link_libraries(test-moe-hybrid-dup-ids PRIVATE ggml)
     add_test(NAME test-moe-hybrid-dup-ids COMMAND $<TARGET_FILE:test-moe-hybrid-dup-ids>)
     set_property(TEST test-moe-hybrid-dup-ids PROPERTY LABELS main gpu)
+
+    # --hybrid-moe-pool: the expert-pool buffer (reserved address range, memory mapped and unmapped in handles): copies and MUL_MAT_ID across handle borders,
+    # release returns memory, the low handles survive a release and a recommit. Initializes CUDA when a device exists (SKIP otherwise): run it under tools/with-gpu-lock.ps1.
+    add_executable(test-moe-hybrid-pool test-moe-hybrid-pool.cpp)
+    target_link_libraries(test-moe-hybrid-pool PRIVATE ggml)
+    add_test(NAME test-moe-hybrid-pool COMMAND $<TARGET_FILE:test-moe-hybrid-pool>)
+    set_property(TEST test-moe-hybrid-pool PROPERTY LABELS main gpu)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

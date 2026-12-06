@@ -106,6 +106,36 @@ Measured on the final binary (G42), against the run's own baseline (BASE, the
 configuration before G42), mean request wall time: fixture A 4.84 s to 3.66 s (0.755x), with idle preparation
 3.46 s (0.714x). Small-turn fixture S 2.80 s to 2.53 s (0.902x).
 
+### 2.5 One expert pool (`--hybrid-moe-pool`, experimental, default off)
+
+Without the flag the hybrid decode keeps one VRAM buffer per layer, and a pass
+allocates its own two bank slots next to it, shrinking the cache to make room.
+With the flag both live in one pool of expert units (one unit holds one expert's
+gate, up and down weights) in a reserved device address range:
+
+- decode cache and pass window are regions of the same arrays; the decode graph,
+  the router kernels and the pass graph see the same tensor shapes as before;
+- the cache grows and shrinks by mapping and unmapping physical memory in
+  handles; nothing is reallocated;
+- an expert that is already on the card is not copied over PCIe again: it is
+  copied card to card into the window, or with `LLAMA_LM_POOL_INPLACE=1` read
+  where it is through a per-slot expert remap.
+
+Layers whose expert slices differ in type or size form separate classes of the
+pool; the pass window lives in the pool only when there is one class (and only
+for hybrid memories). Sliding-window models also copy resident experts card to
+card, with the copies kept paced like their host copies. Passes that read their
+banks from the model files (DeepSeek V4.1, Laguna) get no card copies.
+
+Measured on one qwen35moe 35B file quantized to Q4_K, RTX 5090 Laptop GPU, 128
+generated tokens: prefill 5% to 12% faster than without the flag at 1k to 50k
+prompt tokens, expert-cache shrink plus regrow 137 ms instead of about 362 ms,
+generation speed unchanged once the regrow is excluded. With a fixed cache the
+tokens and logprobs equal the run without the flag. On the sliding-window
+Flint model (no pool window) prefill changed by -0.3% to +1.5% and request wall
+by -1% to -4%. Design, safety rules and measurements:
+[unified-expert-pool-plan.md](../plans/unified-expert-pool-plan.md).
+
 ## 3. Invariants
 
 These come from AGENTS.md and must hold in every change.

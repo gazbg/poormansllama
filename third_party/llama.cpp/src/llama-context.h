@@ -25,6 +25,7 @@ struct llama_layer_streaming;
 
 // G32: the server's layer-major prefill (llama-lm-prefill.cpp)
 struct llama_lm_prefill_params;
+struct llama_lm_prefill_progress;
 struct llama_lm_state;
 struct llama_lm_state_deleter { void operator()(llama_lm_state * s) const; };
 struct llama_lm_link;
@@ -402,6 +403,7 @@ public:
     bool lm_ring_take_failure();     // T-RT-2: true once after a failed lm_ring_ensure
     void lm_main_sched_free();   // --lm-prefill-free-sched: free the context's own compute buffers for the pass
     void lm_main_sched_back();   // ... and reserve them again
+    bool lm_window_wanted() const;   // T-POOL-03: this context's pass takes its slot window from the hybrid expert pool
     int  lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all);   // 0 done, 1 nothing changed (ordinary path), < 0 failed
     bool lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode = false);               // G42: the resources for a batch of n_tokens whose widest chunk is wmax
     bool lm_stage_first();                                           // G42: copy the banks of the first streamed layers into the slot window
@@ -417,6 +419,7 @@ public:
     bool    lm_snap_take(int32_t i, std::vector<uint8_t> & out);
     int64_t lm_n_pass() const;
     bool    lm_is_armed() const;
+    void    lm_set_progress(void (*cb)(const struct llama_lm_prefill_progress *, void *), void * user_data);     // see llama_lm_prefill_set_progress
 #endif
 
     // both result buffers (since llama_batch_ext the context keeps two) and the active marker, without a synchronize().

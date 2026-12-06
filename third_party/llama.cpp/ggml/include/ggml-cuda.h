@@ -130,6 +130,16 @@ GGML_BACKEND_API bool ggml_backend_cuda_event_ready(ggml_backend_event_t event);
 // hand the auxiliary stream's queued work to the GPU now (cudaStreamQuery): under WDDM the driver
 // batches submissions and would otherwise start them only at the next synchronizing call
 GGML_BACKEND_API void ggml_backend_cuda_aux_flush(ggml_backend_t backend);
+// swap probe (opt-in): copy device regions back to host memory beside a batch of copies on the auxiliary stream. mode 1: on a flushed stream of its own, which the auxiliary stream waits for in end(); modes 4 and 5: as 1, but begin() is called early and up_begin(wait) is called before the up copies are queued; with wait it first waits on the host for the down copies and returns that wait in ms (mode 4); else on the auxiliary stream ahead of the batch
+// call begin(), (mode 4: up_begin()), queue the up copies on the auxiliary stream, call end(). prev_ms[4] (may be NULL) gets up, down, joint time and down start relative to up start of the previous batch; prev_ms[0] is -1 if unknown
+GGML_BACKEND_API void ggml_backend_cuda_swap_down_begin(ggml_backend_t backend, int mode, void * const * dsts, const void * const * srcs, const size_t * sizes, size_t count, double * prev_ms);
+GGML_BACKEND_API double ggml_backend_cuda_swap_up_begin(ggml_backend_t backend, bool wait);
+GGML_BACKEND_API void ggml_backend_cuda_swap_down_end(ggml_backend_t backend, int mode);
+// expert swap (opt-in): copy n_pairs * per_pair device regions back to pinned host memory on a stream of their own and record one event per pair, flushed. One batch at a time per device:
+// wait() blocks the calling thread until a pair of the last batch has landed, synchronize() until all have
+GGML_BACKEND_API void ggml_backend_cuda_copyback(ggml_backend_t backend, void * const * dsts, const void * const * srcs, const size_t * sizes, size_t n_pairs, size_t per_pair);
+GGML_BACKEND_API void ggml_backend_cuda_copyback_wait(ggml_backend_t backend, size_t pair);
+GGML_BACKEND_API void ggml_backend_cuda_copyback_synchronize(ggml_backend_t backend);
 // small host-to-device buffer copies (<= 256 KiB, the activation hops of CPU layers) as a kernel reading pinned memory instead of a copy-engine copy
 GGML_BACKEND_API void ggml_backend_cuda_set_hop_kernel(bool on);
 // flash attention with a quantized K/V cache: convert K and V to f16 one KV head at a time (scratch / n_head_kv). Default: LLAMA_FATTN_HEAD_TILE=1. Call before the first context is created (the reserve sizes the scratch)

@@ -964,6 +964,18 @@ struct server_slot {
                 (int) stats.n_prompt_processed, f_progress, t_prompt_total / 1e3, n_prompt_second);
     }
 
+    // --lm-prefill: a layer-major pass runs inside one decode call, so print_timings_pp() never fires while it runs; the pass reports here instead
+    void print_timings_lm(const llama_lm_prefill_progress & p) const {
+        const double tps = p.seconds > 0 ? (double) p.n_tokens * p.fraction / p.seconds : 0.0;
+        if (p.done) {
+            SLT_INF(*this, "prompt processing done (layer-major), n_tokens = %6d, t = %6.2f s / %.2f tokens per second, %d sweep(s) of the layers\n",
+                    p.n_tokens, p.seconds, tps, p.n_segments);
+        } else {
+            SLT_INF(*this, "prompt processing (layer-major), n_tokens = %6d, progress = %.2f (layer %d/%d, sweep %d/%d), t = %6.2f s / ~%.2f tokens per second\n",
+                    p.n_tokens, p.fraction, p.layer, p.n_layer, p.segment, p.n_segments, p.seconds, tps);
+        }
+    }
+
     void print_timings() const {
         const double t_prompt_total = stats.t_prompt_ms();
         const double t_gen_total    = stats.t_gen_ms();
@@ -1736,6 +1748,33 @@ private:
 #endif
             SRV_INF("hybrid-moe: expert team of %s threads\n", n.c_str());
         }
+        if (params.hybrid_moe_pool) {
+            const char * why = nullptr;
+            if (!params.hybrid_moe) {
+                why = "--hybrid-moe-pool needs --hybrid-moe";
+            } else if (params.gpu_instances > 1) {
+                why = "--hybrid-moe-pool does not work with --gpu-instances";
+            } else if (!params.hybrid_moe_gpu1.empty()) {
+                why = "--hybrid-moe-pool does not work with --hybrid-moe-gpu1 (a second expert tier)";
+            } else {
+                for (const char * name : { "LLAMA_HYBRID_STASH", "LLAMA_HYBRID_MANIFEST" }) {
+                    if (const char * v = std::getenv(name); v != nullptr && atoi(v) != 0) {
+                        why = "--hybrid-moe-pool does not work with LLAMA_HYBRID_STASH / LLAMA_HYBRID_MANIFEST";
+                    }
+                }
+            }
+            if (why != nullptr) {
+                SRV_ERR("%s\n", why);
+                return false;
+            }
+            // read by the hybrid engine when it is created (with the model below)
+#if defined(_WIN32)
+            _putenv_s("LLAMA_MOE_HYBRID_UPOOL", "1");
+#else
+            setenv("LLAMA_MOE_HYBRID_UPOOL", "1", 1);
+#endif
+            SRV_INF("%s", "hybrid-moe: the expert cache is one pool of expert units (--hybrid-moe-pool)\n");
+        }
         if (params.hybrid_moe && params.hybrid_moe_prefill_free_all) {
             // read by the hybrid engine when a layer-major pass starts (after the model is loaded)
 #if defined(_WIN32)
@@ -2298,6 +2337,7 @@ private:
             }
             SRV_INF("lm-prefill: prompt batches of >= %d tokens run layer-major (chunks of %d tokens, slab segments of %d tokens, %d slots, %s activations)\n",
                     lp.min_tokens, lp.ubatch, lp.segment, lp.n_slots, lp.act_bf16 ? "bf16" : "f32");
+            llama_lm_prefill_set_progress(ctx_tgt, lm_progress, this);
             if (llama_model_n_swa(model_tgt) > 0 && (params_base.lm_prefill_fuse || params_base.lm_prefill_canonical || params_base.lm_prefill_peer_gpu >= 0)) {
                 // a model with a sliding-window cache (flint): its pass runs batch by batch. The fused pass and the canonical chunks keep recurrent-state snapshots inside the
                 // pass, and the second-GPU split hands recurrent cells over; none of that exists for a window cache. The idle preparation keeps no snapshots and is allowed.
@@ -6097,6 +6137,20 @@ private:
         }
 
         return true;
+    }
+
+    // --lm-prefill statistics, called on this thread from inside llama_decode (llama_lm_prefill_set_progress): at most one line every 3 s while a pass runs, and one when it ends
+    int64_t t_lm_print = 0;
+    static void lm_progress(const llama_lm_prefill_progress * p, void * user_data) {
+        auto * self = static_cast<server_context_impl *>(user_data);
+        const int64_t t_now = ggml_time_us();
+        if (!p->done && (p->seconds < 3.0 || t_now - self->t_lm_print < 3*1000*1000)) {
+            return;
+        }
+        self->t_lm_print = t_now;
+        if (self->batch.slot_batched != nullptr) {
+            self->batch.slot_batched->print_timings_lm(*p);
+        }
     }
 
     // returns true = success ; false = retry with smaller batch size

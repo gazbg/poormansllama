@@ -1815,6 +1815,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_HYBRID_MOE_PREFILL_FREE_ALL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--hybrid-moe-pool"},
+        "with --hybrid-moe (a GPU with virtual memory management): the VRAM expert cache is one pool of expert units in a reserved address range; it grows and shrinks by mapping and unmapping "
+        "memory instead of reallocating the cache. With --lm-prefill the pass takes the experts on the card from the pool, and when the expert banks have one shape in all layers its slot window "
+        "is part of the pool too. Validated on Qwen3.5/3.6 MoE. Experimental",
+        [](common_params & params) {
+            params.hybrid_moe_pool = true;
+        }
+    ).set_env("LLAMA_ARG_HYBRID_MOE_POOL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--lm-prefill"},
         "layer-major prefill (private fork, CUDA, Qwen3.5/3.6 MoE and dense Qwen3.5/3.8): a prompt batch of --lm-prefill-min tokens or more runs layer by layer, every routed-expert bank is copied from the host ONCE into a VRAM slot window while "
         "all chunks of the batch go through the layer (the ordinary path copies all banks once per ubatch). Works with --hybrid-moe (hybrid decode) and without it (stock decode of the placement given by -ncmoe/-cmoe/the fit step: the layers whose experts are on the host stream, the others compute in place). "

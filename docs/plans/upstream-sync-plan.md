@@ -320,3 +320,9 @@ Owner request (`/goal`): add Qwen4 35B support by merging the latest official ll
 | server `--hybrid-moe --lm-prefill`, Ornith | generated text equal to the control on 4 requests; warm cold-prompt prefill 1,076-1,077 (control) against 1,090-1,095 t/s, decode 155-181 on both |
 
 **Not tested:** DeepSeek V4.1, Laguna, Flint, dense Qwen3.8, vision / mtmd (the vision-on-demand port), `--gpu-instances` (compiled only), `--lm-prefill` without `--hybrid-moe`, MTP with the hybrid server, the Linux build, the GTX 1070. No memcheck run in this sync.
+
+### 10.1 Merge into the card-pool branch (2026-12-05)
+
+Merging `origin/main` (this sync) into the hybrid expert pool branch. Conflicts: `ggml-cuda/mmid.cuh`, `ggml-cuda/mmq.cuh` (b13010 changed the `mul_mat_q` arguments; the pool's expert remap is passed to all three launches, the new `force_tiling` one included) and `docs/currentstate.md`.
+
+Not textual: b13010 adds a few-column kernel for `MUL_MAT_ID` (`mmq-few.cu`) that does not read through the pool's expert remap. `ggml_cuda_should_use_mmq_few` now returns false for a bank with a remap, so MMVQ or MMQ runs it. Without this an in-place pool window (`LLAMA_LM_POOL_INPLACE=1`) would read wrong experts with no error for small batches. Not yet checked on the GPU.

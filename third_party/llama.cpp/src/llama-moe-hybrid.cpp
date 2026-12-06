@@ -71,6 +71,31 @@ int ggml_backend_cuda_dbg_aux_idx(void);
 __declspec(dllimport)
 #endif
 void ggml_backend_cuda_moe_hybrid_set_xdump(void * dev_ptr, int n_tok);
+// unified expert pool (--hybrid-moe-pool), defined in ggml-cuda.cu
+#ifdef _WIN32
+__declspec(dllimport)
+#endif
+ggml_backend_buffer_t ggml_backend_cuda_pool_buffer_new(ggml_backend_buffer_type_t buft, size_t size, size_t handle);
+#ifdef _WIN32
+__declspec(dllimport)
+#endif
+bool ggml_backend_cuda_pool_buffer_commit(ggml_backend_buffer_t buffer, size_t off, size_t bytes);
+#ifdef _WIN32
+__declspec(dllimport)
+#endif
+int64_t ggml_backend_cuda_pool_buffer_release(ggml_backend_buffer_t buffer, size_t off, size_t bytes);
+#ifdef _WIN32
+__declspec(dllimport)
+#endif
+bool ggml_backend_cuda_pool_buffer_clear(ggml_backend_buffer_t buffer, size_t off, size_t bytes);
+#ifdef _WIN32
+__declspec(dllimport)
+#endif
+size_t ggml_backend_cuda_pool_buffer_committed(ggml_backend_buffer_t buffer);
+#ifdef _WIN32
+__declspec(dllimport)
+#endif
+bool ggml_backend_cuda_pool_mmid_ok(ggml_backend_buffer_type_t buft, enum ggml_type type, int width);
 }
 
 #ifdef _WIN32
@@ -271,6 +296,8 @@ struct moe_hybrid_g1_req {
 
 std::atomic<bool> g_moe_hybrid_keep_stats{false};   // see llama_moe_hybrid_set_keep_stats()
 
+static thread_local bool g_moe_hybrid_instance_thread = false;   // this thread serves one of several instances (--gpu-instances), see llama_moe_hybrid_set_instance_thread()
+
 struct moe_hybrid_engine {
     const llama_model * model = nullptr;
     ggml_backend_t      cuda  = nullptr;
@@ -286,6 +313,7 @@ struct moe_hybrid_engine {
     // read by OTHER threads (the server's free-memory watcher) while resize() runs: they must never touch cache_buf, which resize() frees and re-creates
     std::atomic<int64_t> info_cache_bytes{0};
     std::atomic<int>     info_n_slot{0};      // 0 while the cache is being rebuilt
+    std::atomic<bool>    cache_hold{false};   // T-POOL-01: a layer-major pass copies experts from the cache; no resize while set
 
     int    budget     = 48;
     double lambda     = 0.97;
@@ -353,15 +381,155 @@ struct moe_hybrid_engine {
     std::vector<ggml_backend_buffer_t> cache_bufs;
     ggml_context *             state_ctx = nullptr;
     ggml_backend_buffer_t      state_buf = nullptr;
+    // --hybrid-moe-pool (env LLAMA_MOE_HYBRID_UPOOL=1), docs/plans/unified-expert-pool-plan.md: one expert pool instead of one cache buffer per layer. A UNIT is one expert's up, gate and down slice,
+    // held in three device arrays (up, gate, down) in reserved address ranges. Layers whose expert slices have the same types and sizes share a CLASS of arrays (one class for most models; T-POOL-04:
+    // quants with another type in some layers have two or three). The cache tensors of a layer are its class's arrays [ne0, ne1, cap]; unit cap - 1 of a class is its zero unit, which absorbs the
+    // misses (mapped and cleared once). Physical memory is mapped from the bottom in handles and given back on a shrink. The policy keeps its per-layer slot numbers; unit_of translates them.
+    struct up_class_t {
+        size_t                ub[3]  = {};   // bytes of one expert's up, gate and down slice
+        int                   cap    = 0;    // units per array, the zero unit included
+        int                   units  = 0;    // units usable (mapped in every array): everything below the top of the decode cache
+        ggml_backend_buffer_t buf[3] = {};
+        ggml_tensor *         t[3]   = {};
+        std::vector<int>      layers;        // engine layers of the class, ascending
+    };
+    bool                       up_on         = false;
+    size_t                     up_handle     = 0;
+    std::vector<up_class_t>    upc;
+    std::vector<int>           upc_of;                  // [n_layer] the class of a layer
+    int                        up_region_lo  = 0;       // first unit of the decode cache (a prefill window sits below it; with one class only)
+    ggml_context *             up_ctx        = nullptr;
+    std::vector<int32_t>       unit_of;                 // [sum of slots_l] the unit (in its layer's class) of slot s of layer l, at slot_off[l] + s
+    std::vector<int32_t>       map_units;               // map translated to units: the graph input
+    static constexpr size_t    UP_GUARD      = 2u << 20;   // mapped memory kept past every used region: a read that runs past a unit never meets an unmapped address
+
     int64_t cache_total_bytes() const {
         int64_t n = state_buf ? (int64_t) ggml_backend_buffer_get_size(state_buf) : 0;
         for (ggml_backend_buffer_t b : cache_bufs) {
             n += b ? (int64_t) ggml_backend_buffer_get_size(b) : 0;
         }
+        for (const up_class_t & c : upc) {
+            for (ggml_backend_buffer_t b : c.buf) {
+                n += b ? (int64_t) ggml_backend_cuda_pool_buffer_committed(b) : 0;   // mapped memory, never the reserved range
+            }
+        }
         return n;
     }
-    bool cache_ready() const { return !cache_bufs.empty() && cache_bufs[0] != nullptr; }
+    bool cache_ready() const { return up_on ? !upc.empty() && upc[0].buf[0] != nullptr : !cache_bufs.empty() && cache_bufs[0] != nullptr; }
     std::vector<ggml_tensor *> c_up, c_gate, c_down;
+
+    const up_class_t & up_cls(int l) const { return upc[(size_t) upc_of[(size_t) l]]; }
+    char * slot_ptr(int l, int k, int s) const {        // device address of slot s of layer l in array k (0 up, 1 gate, 2 down)
+        if (up_on) {
+            const up_class_t & c = up_cls(l);
+            return (char *) c.t[k]->data + (size_t) unit_of[slot_off[(size_t) l] + (size_t) s]*c.ub[k];
+        }
+        const ggml_tensor * t = k == 0 ? c_up[(size_t) l] : k == 1 ? c_gate[(size_t) l] : c_down[(size_t) l];
+        return (char *) t->data + (size_t) s*t->nb[2];
+    }
+    size_t up_reserved(const up_class_t & c, int k) const { return ggml_backend_buffer_get_size(c.buf[k]); }
+    size_t up_zero_begin(const up_class_t & c, int k) const { return (size_t) (c.cap - 1)*c.ub[k]/up_handle*up_handle; }   // the zero region [this, reserved) stays mapped
+    size_t up_end(const up_class_t & c, int k, int units) const {   // mapped prefix of array k that covers `units` units and the guard, in whole handles
+        if (units <= 0) {
+            return 0;
+        }
+        const size_t n = (size_t) units*c.ub[k] + UP_GUARD;
+        return std::min((n + up_handle - 1)/up_handle*up_handle, up_zero_begin(c, k));
+    }
+    std::vector<int> up_units_for(const std::vector<int> & per_layer, int lo) const {   // units of every class that a cache of these slots per layer occupies, from unit lo
+        std::vector<int> u(upc.size(), lo);
+        for (int l = 0; l < n_layer; ++l) {
+            u[(size_t) upc_of[(size_t) l]] += per_layer[(size_t) l];
+        }
+        return u;
+    }
+    bool up_fits(const std::vector<int> & units) const { // every class stays below its zero unit
+        for (size_t ci = 0; ci < upc.size(); ++ci) {
+            if (units[ci] > upc[ci].cap - 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    int64_t up_bytes_for(const std::vector<int> & units) const {   // mapped bytes of the pool (and the state buffer) with these units per class usable
+        int64_t n = state_buf ? (int64_t) ggml_backend_buffer_get_size(state_buf) : 0;
+        for (size_t ci = 0; ci < upc.size(); ++ci) {
+            for (int k = 0; k < 3; ++k) {
+                n += (int64_t) (up_end(upc[ci], k, units[ci]) + (up_reserved(upc[ci], k) - up_zero_begin(upc[ci], k)));
+            }
+        }
+        return n;
+    }
+    std::vector<int> up_units_at(int slots, int lo) const {   // the same for a cache of `slots` slots per layer (on average, with a split)
+        std::vector<int> per_layer;
+        split_for(slots, per_layer, false);
+        return up_units_for(per_layer, lo);
+    }
+    bool up_commit(const std::vector<int> & units) {
+        for (size_t ci = 0; ci < upc.size(); ++ci) {
+            for (int k = 0; k < 3; ++k) {
+                if (!ggml_backend_cuda_pool_buffer_commit(upc[ci].buf[k], 0, up_end(upc[ci], k, units[ci]))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    int64_t up_release_above(const std::vector<int> & units) {      // unmap everything above the units and their guard (the zero regions stay)
+        int64_t n = 0;
+        for (size_t ci = 0; ci < upc.size(); ++ci) {
+            for (int k = 0; k < 3; ++k) {
+                const size_t from = up_end(upc[ci], k, units[ci]), zb = up_zero_begin(upc[ci], k);
+                if (from >= zb) {
+                    continue;
+                }
+                const int64_t r = ggml_backend_cuda_pool_buffer_release(upc[ci].buf[k], from, zb - from);
+                if (r < 0) {
+                    GGML_ABORT("moe_hybrid: expert pool: releasing %.1f MiB failed", (zb - from)/1048576.0);
+                }
+                n += r;
+            }
+        }
+        return n;
+    }
+    void up_init();
+    const std::vector<int32_t> & graph_map() {          // what the publish kernel reads: slot numbers, or units with the pool
+        if (!up_on) {
+            return map;
+        }
+        map_units.resize(map.size());
+        for (int l = 0; l < n_layer; ++l) {
+            const size_t base = (size_t) l*n_expert;
+            for (int e = 0; e < n_expert; ++e) {
+                const int s = map[base + e];
+                map_units[base + e] = s >= 0 ? unit_of[slot_off[(size_t) l] + (size_t) s] : -1;
+            }
+        }
+        return map_units;
+    }
+    // T-POOL-03: a layer-major pass owns the units [0, up_window x n_expert) as its slot window; the decode cache then starts at up_region_lo = up_window x n_expert (one class only)
+    int  up_window = 0;
+    // T-POOL-04: per window slot of the last pass, the engine layer whose whole bank its units still hold (-1: none): the next resize takes those experts from there instead of the host
+    std::vector<int> up_left;
+    bool up_slack() const {   // mapped units nothing uses (a window left behind): the next resize gives them back
+        if (!up_on) {
+            return false;
+        }
+        const std::vector<int> need = up_units_for(slots_l, up_region_lo);
+        for (size_t ci = 0; ci < upc.size(); ++ci) {
+            if (upc[ci].units > need[ci]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    bool window_enter(int window_slots, int64_t need_free_bytes, int min_slots, bool to_min);
+    void window_leave();
+    bool resize_settle();
+    bool resize_prepare();
+    bool resize_upool(int new_slots, bool async, int old_n_slot, bool keep_only, std::chrono::steady_clock::time_point t0);
+    void resize_submit_async(std::vector<moe_hybrid_promo> && async_pend);
+    void resize_verify();
     ggml_tensor *              state = nullptr; // I32[16]: [0] = publish sequence
 
     // pinned, device-mapped mailboxes (one per token of a step: a verify step of width W uses mbs[0 .. W)) + routing trace [token][n_layer][MAX_USED]
@@ -487,6 +655,101 @@ struct moe_hybrid_engine {
     std::vector<void *>           dma_dst;
     std::vector<const void *>     dma_src;
     std::vector<size_t>           dma_size;
+    // expert swap (LLAMA_MOE_HYBRID_SWAP=1, needs the expert pool): the pool holds only experts that are not on the card. on_token copies the slot of every victim back into a pinned
+    // spare batch before the token's graph; the copy thread puts the victim into the pool when its copy has landed and then uploads the candidate; the pool drops a published candidate
+    struct swap_pair { int l, victim, cand; };
+    bool                          swap_on     = false;
+    bool                          swap_verify = false;     // LLAMA_MOE_HYBRID_SWAP_VERIFY=1 (test): every expert copied back is compared with the model file
+    std::vector<swap_pair>        sw_pairs;                // the queued batch, in the order of its upload regions (3 per pair)
+    std::vector<const void *>     sw_src;                  // 3 per pair: the victim's slot
+    std::vector<void *>           sw_dst;                  // 3 per pair: its place in the spare batch
+    std::vector<size_t>           sw_size;
+    ggml_backend_buffer_t         sw_buf      = nullptr;   // the pinned spare batch
+    int64_t                       sw_batches = 0, sw_back = 0, sw_discarded = 0, sw_dropped = 0, sw_drop_refused = 0, sw_checked = 0, sw_differ = 0;
+    double                        sw_wait_us = 0.0, sw_put_us = 0.0, sw_read_us = 0.0;
+    int64_t                       pub_checked = 0, pub_differ = 0;   // LLAMA_MOE_HYBRID_PUBLISH_VERIFY: slots compared, banks that differ
+
+    void swap_back_issue() {
+        char * at = (char *) ggml_backend_buffer_get_base(sw_buf);
+        size_t used = 0;
+        sw_dst.clear();
+        for (const size_t sz : sw_size) {
+            sw_dst.push_back(at + used);
+            used += GGML_PAD(sz, 4096);
+        }
+        GGML_ASSERT(used <= ggml_backend_buffer_get_size(sw_buf));
+        ggml_backend_cuda_copyback(cuda, sw_dst.data(), sw_src.data(), sw_size.data(), sw_pairs.size(), 3);
+        sw_batches++;
+    }
+    // copy thread (or on_token for a batch that no host request released): each upload is queued when the copy-back of its own slot has landed. No CUDA call is made with the pool's mutex held
+    void submit_swap() {
+        for (size_t i = 0; i < sw_pairs.size(); ++i) {
+            const swap_pair & p = sw_pairs[i];
+            const auto t0 = moe_clock::now();
+            ggml_backend_cuda_copyback_wait(cuda, i);
+            sw_wait_us += moe_hybrid_us(t0);
+            const void * back[3] = { sw_dst[3*i], sw_dst[3*i + 1], sw_dst[3*i + 2] };
+            std::string perr;
+            if (swap_verify) {
+                bool same = false;
+                if (!pool->compare(p.l, p.victim, back, same, perr)) {
+                    GGML_ABORT("moe_hybrid: swap verify: %s", perr.c_str());
+                }
+                sw_checked++;
+                if (!same) {
+                    sw_differ++;
+                    LLAMA_LOG_ERROR("moe_hybrid: swap verify: expert %d of layer %d copied back from the card differs from the model file\n", p.victim, p.l);
+                }
+            }
+            const auto t1 = moe_clock::now();
+            if (!pool->put(p.l, p.victim, back, perr)) {
+                GGML_ABORT("moe_hybrid: swap: %s", perr.c_str());
+            }
+            sw_put_us += moe_hybrid_us(t1);
+            const auto t2 = moe_clock::now();
+            pool_pin(p.l, p.cand);   // reads the candidate from the model file when it is not in the pool
+            sw_read_us += moe_hybrid_us(t2);
+            for (size_t k = 3*i; k < 3*i + 3; ++k) {
+                ggml_backend_cuda_memcpy_1d_aux(cuda, dma_dst[k], dma_src[k], dma_size[k]);
+            }
+            ggml_backend_cuda_aux_flush(cuda);
+        }
+        sw_back += (int64_t) sw_pairs.size();
+        sw_pairs.clear();
+        dma_dst.clear();
+        dma_src.clear();
+        dma_size.clear();
+    }
+    // what is on the card leaves the pool (after the start-up fill or a resize; promotions drop theirs when published)
+    void swap_drop_resident() {
+        if (!swap_on) {
+            return;
+        }
+        for (int l = 0; l < n_layer; ++l) {
+            for (int e = 0; e < n_expert; ++e) {
+                if (map[(size_t) l*n_expert + e] >= 0 && pool->drop(l, e)) {
+                    sw_dropped++;
+                }
+            }
+        }
+    }
+
+    // swap probe (LLAMA_MOE_HYBRID_SWAP_DOWN=1|2|4|5, see ggml_backend_cuda_swap_down_begin; 3 = time the up copies only): each promotion also copies the slot it overwrites into a pinned host ring. The data is not used
+    // LLAMA_MOE_HYBRID_SWAP_DOWN_SEP=1: read the down copies from a separate device buffer instead
+    ggml_backend_buffer_t         dn_sep     = nullptr;
+    size_t                        dn_sep_off = 0;
+    int                           swap_down = 0;
+    bool                          dn_early  = false; // mode 4: the down copies of the queued batch are already issued (set by on_token before dma_state is released)
+    std::vector<const void *>     dn_src;
+    std::vector<void *>           dn_dst;
+    std::vector<size_t>           dn_size;
+    ggml_backend_buffer_t         dn_buf     = nullptr;
+    size_t                        dn_off     = 0;
+    int64_t                       dn_batches = 0;
+    int64_t                       dn_timed   = 0;
+    int64_t                       dn_bytes   = 0;
+    double                        dn_ms[4]   = {};   // up, down, joint time and down start after up start, summed over the timed batches
+    double                        dn_wait    = 0.0;  // mode 4: host time waited for the down copies before the up copies were queued (ms, summed)
     std::atomic<bool>             bulk_dma{false}; // H104: the batch the copy thread is submitting is a regrow's: on_token does not wait for it
     std::atomic<int>              dma_state{0}; // 0 idle, 1 copies queued by on_token, 2 being submitted
     ggml_backend_event_t          ev = nullptr;
@@ -719,14 +982,17 @@ struct moe_hybrid_engine {
 
     void queue_expert(int l, int e, int s) {
         pool_pin(l, e);
+        queue_upload(l, e, s);
+    }
+    // the three upload regions of expert e into slot s; its host bytes must be resident when they are submitted
+    void queue_upload(int l, int e, int s) {
         const ggml_tensor * src[3] = { h_up[l], h_gate[l], h_down[l] };
-        const ggml_tensor * dst[3] = { c_up[l], c_gate[l], c_down[l] };
         for (int k = 0; k < 3; ++k) {
             const char * sp = stash_src(l, e, k);
             if (sp != nullptr) {
                 stash.n_used.fetch_add(1, std::memory_order_relaxed);
             }
-            dma_dst.push_back((char *) dst[k]->data + (size_t) s*dst[k]->nb[2]);
+            dma_dst.push_back(slot_ptr(l, k, s));
             dma_src.push_back(sp != nullptr ? sp : (const char *) src[k]->data + (size_t) e*src[k]->nb[2]);
             dma_size.push_back(src[k]->nb[2]);
         }
@@ -769,9 +1035,55 @@ struct moe_hybrid_engine {
         submit_dma1();
     }
 
+    // swap probe: queue the down copies of the slots listed in dn_src (modes 1-3 at submission time, mode 4 from on_token, before the graph is launched)
+    void swap_issue() {
+        char * ring = (char *) ggml_backend_buffer_get_base(dn_buf);
+        dn_dst.clear();
+        for (const size_t sz : dn_size) {
+            if (dn_off + GGML_PAD(sz, 4096) > ggml_backend_buffer_get_size(dn_buf)) {
+                dn_off = 0;
+            }
+            dn_dst.push_back(ring + dn_off);
+            dn_off   += GGML_PAD(sz, 4096);
+            dn_bytes += (int64_t) sz;
+        }
+        if (dn_sep != nullptr) {
+            const char * base = (const char *) ggml_backend_buffer_get_base(dn_sep);
+            for (size_t i = 0; i < dn_src.size(); ++i) {
+                if (dn_sep_off + GGML_PAD(dn_size[i], 4096) > ggml_backend_buffer_get_size(dn_sep)) {
+                    dn_sep_off = 0;
+                }
+                dn_src[i]   = base + dn_sep_off;
+                dn_sep_off += GGML_PAD(dn_size[i], 4096);
+            }
+        }
+        if (swap_down == 3) {
+            dn_bytes = 0;
+        }
+        double ms[4];
+        ggml_backend_cuda_swap_down_begin(cuda, swap_down, dn_dst.data(), dn_src.data(), dn_size.data(), swap_down == 3 ? 0 : dn_dst.size(), ms);
+        dn_batches++;
+        if (ms[0] >= 0.0) {
+            dn_timed++;
+            for (int k = 0; k < 4; ++k) {
+                dn_ms[k] += ms[k];
+            }
+        }
+    }
+
     void submit_dma0() {
         if (dma_dst.empty()) {
             return;
+        }
+        if (!sw_pairs.empty()) {
+            submit_swap();
+            return;
+        }
+        const bool probe = dn_early || !dn_src.empty();
+        if (dn_early) {
+            dn_wait += ggml_backend_cuda_swap_up_begin(cuda, swap_down == 4);
+        } else if (probe) {
+            swap_issue();
         }
         if (!batch_ok || !ggml_backend_cuda_copy_batch_aux(cuda, dma_dst.data(), dma_src.data(), dma_size.data(), dma_dst.size())) {
             if (batch_ok) {
@@ -781,6 +1093,12 @@ struct moe_hybrid_engine {
             for (size_t i = 0; i < dma_dst.size(); ++i) {
                 ggml_backend_cuda_memcpy_1d_aux(cuda, dma_dst[i], dma_src[i], dma_size[i]);
             }
+        }
+        if (probe) {
+            ggml_backend_cuda_swap_down_end(cuda, swap_down);
+            dn_src.clear();
+            dn_size.clear();
+            dn_early = false;
         }
         dma_dst.clear();
         dma_src.clear();
@@ -793,6 +1111,7 @@ struct moe_hybrid_engine {
     void        dma_loop();
     void        watchdog();
     void        compute_split();
+    void        split_for(int slots, std::vector<int> & out, bool log) const;
     void        compute_pairs(std::vector<moe_hybrid_pair> & out) const;
     void        scan_loop();
     void        start_scan();
@@ -1059,6 +1378,17 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
             LLAMA_LOG_INFO("%s: moe_hybrid: expert pool of %d MiB (%d readers): the host banks are read from the model files on demand, nothing from the mapping\n",
                            __func__, pool_mib, pc.n_readers);
         }
+        swap_on = moe_hybrid_env_int("LLAMA_MOE_HYBRID_SWAP", 0) != 0;
+        if (swap_on) {
+            if (!pool) {
+                GGML_ABORT("moe_hybrid: LLAMA_MOE_HYBRID_SWAP needs the expert pool (LLAMA_MOE_HYBRID_POOL_MIB)");
+            }
+            if (moe_hybrid_env_int("LLAMA_MOE_HYBRID_DMA_THREAD", 1) == 0 || moe_hybrid_env_int("LLAMA_MOE_HYBRID_SWAP_DOWN", 0) != 0 ||
+                moe_hybrid_env_int("LLAMA_MOE_HYBRID_RESIZE_VERIFY", 0) != 0) {
+                GGML_ABORT("moe_hybrid: LLAMA_MOE_HYBRID_SWAP does not work with LLAMA_MOE_HYBRID_DMA_THREAD=0, LLAMA_MOE_HYBRID_SWAP_DOWN or LLAMA_MOE_HYBRID_RESIZE_VERIFY");
+            }
+            swap_verify = moe_hybrid_env_int("LLAMA_MOE_HYBRID_SWAP_VERIFY", 0) != 0;
+        }
     }
 
     if (lean_mode > 0) {
@@ -1300,6 +1630,7 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
     }
 
     // VRAM cache
+    up_on = moe_hybrid_env_int("LLAMA_MOE_HYBRID_UPOOL", 0) != 0;
     compute_split();
     {
         c_up.resize(n_layer);
@@ -1307,7 +1638,10 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
         c_down.resize(n_layer);
         cache_ctxs.assign(n_layer, nullptr);
         cache_bufs.assign(n_layer, nullptr);
-        for (int il = 0; il < n_layer; ++il) {
+        if (up_on) {
+            up_init();
+        }
+        for (int il = 0; il < n_layer && !up_on; ++il) {
             ggml_tensor * t[3];
             if (!alloc_cache_layer(il, cache_ctxs[(size_t) il], cache_bufs[(size_t) il], t)) {
                 GGML_ABORT("moe_hybrid: VRAM cache allocation failed (%d slots per layer)", n_slot);
@@ -1389,6 +1723,11 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
             // T-DV-11: one layer's slices pinned at a time (all layers at once would pin n_slot x n_layer slices, ~22 GiB at 47 slots)
             ggml_backend_cuda_aux_synchronize(cuda);
             pool_release_pins();
+            if (swap_on) {
+                for (int s = 0; s < slots_l[(size_t) il]; ++s) {
+                    sw_dropped += pool->drop(il, order[s]) ? 1 : 0;
+                }
+            }
         }
     }
     ggml_backend_cuda_aux_synchronize(cuda);
@@ -1400,6 +1739,27 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
         GGML_ABORT("moe_hybrid: event creation failed");
     }
     g1_init(freq);
+
+    if (swap_on) {
+        if (up_on || g1_slots > 0) {
+            GGML_ABORT("moe_hybrid: LLAMA_MOE_HYBRID_SWAP does not work with the unified card pool or a second GPU tier");
+        }
+        size_t per_pair = 0;
+        for (const std::vector<ggml_tensor *> * hv : { &h_up, &h_gate, &h_down }) {
+            size_t most = 0;
+            for (const ggml_tensor * t : *hv) {
+                most = std::max(most, (size_t) GGML_PAD(t->nb[2], 4096));
+            }
+            per_pair += most;
+        }
+        const size_t pairs_max = (size_t) std::max(1, budget)*GGML_MOE_HYBRID_MAX_WIDTH;
+        sw_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), pairs_max*per_pair);
+        if (sw_buf == nullptr) {
+            GGML_ABORT("moe_hybrid: swap: no pinned spare batch of %zu bytes", pairs_max*per_pair);
+        }
+        LLAMA_LOG_WARN("%s: moe_hybrid: expert swap: the pool holds only experts that are not on the card; spare batch of %zu experts (%.1f MiB pinned)%s\n", __func__,
+                       pairs_max, pairs_max*per_pair/1048576.0, swap_verify ? ", every copy-back is compared with the model file" : "");
+    }
 
     if (xd_ntok > 0) {
         const size_t xd_bytes = (size_t) xd_ntok*n_layer*n_embd*sizeof(float);
@@ -1429,6 +1789,23 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
         fflush(log);
     }
 
+    swap_down = moe_hybrid_env_int("LLAMA_MOE_HYBRID_SWAP_DOWN", 0);
+    if (swap_down != 0) {
+        if (swap_down < 0 || swap_down > 5) {
+            GGML_ABORT("moe_hybrid: LLAMA_MOE_HYBRID_SWAP_DOWN must be 0 to 5");
+        }
+        if (moe_hybrid_env_int("LLAMA_MOE_HYBRID_SWAP_DOWN_SEP", 0) != 0) {
+            dn_sep = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(cuda), (size_t) 128 << 20);
+            if (dn_sep == nullptr) {
+                GGML_ABORT("moe_hybrid: swap probe: no device source buffer of 128 MiB");
+            }
+        }
+        dn_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), (size_t) 512 << 20);
+        if (dn_buf == nullptr) {
+            GGML_ABORT("moe_hybrid: swap probe: no pinned host ring of 512 MiB");
+        }
+        LLAMA_LOG_WARN("%s: moe_hybrid: swap probe mode %d: every promotion also copies the slot it overwrites to the host\n", __func__, swap_down);
+    }
     dma_thread_on = moe_hybrid_env_int("LLAMA_MOE_HYBRID_DMA_THREAD", 1) != 0; // default ON since G5 (see docs/plans/tg-beat-stock-8gb-262k.md)
     if (dma_thread_on) {
         dma_th = std::thread([this]() { dma_loop(); });
@@ -1669,7 +2046,7 @@ bool moe_hybrid_engine::stash_begin(int target_slots, int64_t cap_bytes) {
     stash_release();
     stash.reset();
     stash_free_ok.store(false);
-    if (target_slots <= 0 || cap_bytes <= 0 || cuda == nullptr) {
+    if (target_slots <= 0 || cap_bytes <= 0 || cuda == nullptr || swap_on) {
         return false;
     }
     static const bool regrow_async_env = moe_hybrid_env_int("LLAMA_MOE_HYBRID_REGROW_ASYNC", 0) != 0;
@@ -1823,30 +2200,20 @@ void moe_hybrid_engine::stash_release() {
 }
 
 bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
-    if (new_slots == n_slot) {
+    const bool slack = up_slack();     // T-POOL-03: units that a window left mapped
+    if (new_slots == n_slot && !slack) {
         return true;
     }
     if (new_slots < 1 || new_slots > n_expert || freq_.empty() || !cache_ready()) {
         return false;
     }
-    // G31n: promotion copies of the last decoded token may still be queued (state 1): they target the cache that is about to be freed, drop them; wait (<= 100 ms) for a submission in progress (2, 3)
-    {
-        const auto tw = moe_clock::now();
-        for (int st = dma_state.load(std::memory_order_acquire); st != 0; st = dma_state.load(std::memory_order_acquire)) {
-            int queued = 1;
-            if (st == 1 && dma_state.compare_exchange_strong(queued, 2, std::memory_order_acquire)) {
-                dma_dst.clear();
-                dma_src.clear();
-                dma_size.clear();
-                submit_dma1();   // tier 1 does not change with the main cache: its queued copies still go out
-                dma_state.store(0, std::memory_order_release);
-                break;
-            }
-            if (moe_hybrid_us(tw) > (bulk_dma.load(std::memory_order_acquire) ? 1000000.0 : 100000.0)) {   // a regrow's batch takes ~140 ms to submit
-                return false;
-            }
-            MOE_HYBRID_PAUSE();
-        }
+    if (cache_hold.load()) {
+        LLAMA_LOG_WARN("%s: moe_hybrid: cache resize %d -> %d slots per layer refused: a layer-major pass copies experts from the cache\n", __func__, n_slot, new_slots);
+        return false;
+    }
+    if (up_on && !up_fits(up_units_at(new_slots, up_region_lo))) {
+        LLAMA_LOG_WARN("%s: moe_hybrid: cache resize to %d slots per layer refused: it does not fit the address range of the expert pool\n", __func__, new_slots);
+        return false;
     }
     const auto t0 = moe_clock::now();
     // H104: (S) a shrink keeps the best of the experts that are on the device and uploads nothing; (G) the uploads of a regrow after a layer-major pass are queued as one batch and published
@@ -1856,14 +2223,14 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
     static const bool regrow_async_on  = moe_hybrid_env_int("LLAMA_MOE_HYBRID_REGROW_ASYNC", 0) != 0;
     const bool        async            = async_fill && regrow_async_on && new_slots > old_n_slot;
     std::vector<moe_hybrid_promo> async_pend;
-    info_n_slot.store(0);
-    ggml_backend_cuda_aux_synchronize(cuda);
-    join_scan();
-    scan_have = false;
-    scan_out.clear();
-    scan_have1 = false;
-    scan_out1.clear();
-    pairs1.clear();
+    if (!resize_prepare()) {
+        return false;
+    }
+    if (up_on) {
+        // compacting after a window (same size or smaller) keeps what is on the device
+        const bool keep_only = slack ? new_slots <= old_n_slot : shrink_keep_only && new_slots < old_n_slot;
+        return resize_upool(new_slots, async, old_n_slot, keep_only, t0);
+    }
 
     // The old cache stays on the device until its content has moved: a slot that the new policy keeps and that was published (its upload had finished) is copied device to device, the others
     // are uploaded from the host. Layer by layer, so the peak VRAM is the old cache plus one layer; LLAMA_MOE_HYBRID_RESIZE_KEEP=0 re-uploads everything, as before G43.
@@ -1894,6 +2261,9 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
     dma_dst.clear();
     dma_src.clear();
     dma_size.clear();
+    dn_src.clear();
+    dn_size.clear();
+    dn_early = false;
     int64_t n_d2d = 0, n_h2d = 0;
     al_us_ctx = al_us_buf = al_us_clr = 0.0;
     double  us_alloc = 0.0, us_d2d = 0.0, us_free = 0.0;   // diagnostics: where the layer loop spends its time
@@ -2001,6 +2371,7 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
     ggml_backend_cuda_aux_synchronize(cuda);
     if (!async) {
         pool_release_pins();
+        swap_drop_resident();
     }
     if (stash.on) {
         stash.regrown = true;
@@ -2011,24 +2382,7 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
     }
     const double us_loop = moe_hybrid_us(t0), us_sync = moe_hybrid_us(t_loop_end);
     if (async) {
-        pending = std::move(async_pend);   // on_token publishes them when the event has completed
-        static const bool inline_submit = moe_hybrid_env_int("LLAMA_MOE_HYBRID_RESIZE_VERIFY", 0) != 0 || moe_hybrid_env_int("LLAMA_MOE_HYBRID_REGROW_INLINE", 0) != 0;
-        if (inline_submit) {
-            submit_dma();
-            ggml_backend_cuda_event_record_aux(cuda, ev);
-            ggml_backend_cuda_aux_flush(cuda);
-        } else {
-            // the batch (a few thousand regions: ~140 ms of submission) goes to the copy thread now; state 1 would leave it to the first host request of the next token, and a token without one
-            // makes on_token submit it inline on the decoding thread (measured: 137-225 ms). on_token settles the state before it looks at the event.
-            if (dma_thread_on) {
-                bulk_dma.store(true, std::memory_order_release);
-                dma_state.store(3, std::memory_order_release);
-                { std::lock_guard<std::mutex> lk(dma_mtx); }   // order the notify after the waiter's predicate check
-                dma_cv.notify_one();
-            } else {
-                dma_state.store(1, std::memory_order_release);
-            }
-        }
+        resize_submit_async(std::move(async_pend));
     }
     info_cache_bytes.store(cache_total_bytes());
     refresh_pfmap();
@@ -2038,29 +2392,471 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
                        n_slot, n_layer, cache_total_bytes()/1048576.0, moe_hybrid_us(t0)/1e3, (long long) n_d2d, (long long) n_h2d, async ? ", queued: published when copied" : "",
                        us_loop/1e3, us_alloc/1e3, al_us_ctx/1e3, al_us_buf/1e3, al_us_clr/1e3, us_d2d/1e3, us_free/1e3, us_sync/1e3);
 
-    // LLAMA_MOE_HYBRID_RESIZE_VERIFY=1 (test): read every slot back and compare it with the host bank it stands for
-    if (moe_hybrid_env_int("LLAMA_MOE_HYBRID_RESIZE_VERIFY", 0) != 0) {
-        ggml_backend_cuda_aux_synchronize(cuda);   // queued uploads (H104) have landed
-        int64_t checked = 0, bad = 0;
-        std::vector<char> buf;
-        for (int il = 0; il < n_layer; ++il) {
-            const ggml_tensor * dst[3] = { c_up[il], c_gate[il], c_down[il] };
-            const ggml_tensor * src[3] = { h_up[il], h_gate[il], h_down[il] };
-            for (int s = 0; s < slots_l[(size_t) il]; ++s) {
-                const int e = slot_expert[slot_off[(size_t) il] + s];
-                if (e < 0) {
-                    continue;
-                }
-                for (int k = 0; k < 3; ++k) {
-                    buf.resize(src[k]->nb[2]);
-                    ggml_backend_tensor_get(dst[k], buf.data(), (size_t) s*dst[k]->nb[2], src[k]->nb[2]);
-                    bad += memcmp(buf.data(), (const char *) src[k]->data + (size_t) e*src[k]->nb[2], src[k]->nb[2]) != 0;
-                }
-                checked++;
+    resize_verify();
+    return true;
+}
+
+// G31n: promotion copies of the last decoded token may still be queued (state 1): they target slots that the resize is about to reuse or free, drop them; wait (<= 100 ms) for a submission in progress (2, 3)
+bool moe_hybrid_engine::resize_settle() {
+    const auto tw = moe_clock::now();
+    for (int st = dma_state.load(std::memory_order_acquire); st != 0; st = dma_state.load(std::memory_order_acquire)) {
+        int queued = 1;
+        if (st == 1 && dma_state.compare_exchange_strong(queued, 2, std::memory_order_acquire)) {
+            if (!sw_pairs.empty()) {
+                // swap: the copy-backs still read the slots; the pairs are given up (a later use of a victim reads the model file)
+                ggml_backend_cuda_copyback_synchronize(cuda);
+                sw_discarded += (int64_t) sw_pairs.size();
+                sw_pairs.clear();
+            }
+            dma_dst.clear();
+            dma_src.clear();
+            dma_size.clear();
+            dn_src.clear();
+            dn_size.clear();
+            dn_early = false;
+            submit_dma1();   // tier 1 does not change with the main cache: its queued copies still go out
+            dma_state.store(0, std::memory_order_release);
+            break;
+        }
+        if (moe_hybrid_us(tw) > (swap_on || bulk_dma.load(std::memory_order_acquire) ? 1000000.0 : 100000.0)) {   // a regrow's batch takes ~140 ms to submit; a swap batch may read the SSD
+            return false;
+        }
+        MOE_HYBRID_PAUSE();
+    }
+    return true;
+}
+
+// the engine is brought to rest before the cache changes: queued promotions are dropped, submitted copies have landed, the helper thread is joined. False: a copy submission did not finish
+bool moe_hybrid_engine::resize_prepare() {
+    if (!resize_settle()) {
+        return false;
+    }
+    info_n_slot.store(0);
+    ggml_backend_cuda_aux_synchronize(cuda);
+    join_scan();
+    scan_have = false;
+    scan_out.clear();
+    scan_have1 = false;
+    scan_out1.clear();
+    pairs1.clear();
+    return true;
+}
+
+// T-POOL-03, docs/plans/unified-expert-pool-plan.md 2.4: frees the units below window_slots x n_expert for the slot window of a layer-major pass. The decode cache moves above them and keeps
+// as many slots per layer (never more than it has) as leaves need_free_bytes of device memory free; the experts on the device stay there. False (nothing changed): not even min_slots does
+bool moe_hybrid_engine::window_enter(int window_slots, int64_t need_free_bytes, int min_slots, bool to_min) {
+    if (!up_on || upc.size() != 1 || cache_hold.load() || window_slots < 1 || window_slots > 8) {
+        return false;
+    }
+    const int W = window_slots*n_expert;
+    size_t free_b = 0, total_b = 0;
+    ggml_backend_dev_memory(ggml_backend_get_device(cuda), &free_b, &total_b);
+    const int64_t avail = (int64_t) free_b + cache_total_bytes() - need_free_bytes;
+    const auto fits = [&](int s) {
+        const std::vector<int> u = up_units_at(s, W);
+        return up_fits(u) && up_bytes_for(u) <= avail;
+    };
+    const int floor_slots = std::max(1, std::min(min_slots, n_slot));
+    int s = to_min ? floor_slots : n_slot;
+    while (s > floor_slots && !fits(s)) {
+        s--;
+    }
+    if (!fits(s)) {
+        return false;
+    }
+    const auto t0 = moe_clock::now();
+    const int old_n_slot = n_slot;
+    if (!resize_prepare()) {
+        return false;
+    }
+    up_window    = window_slots;
+    up_region_lo = W;
+    up_left.clear();     // the pass writes the window
+    return resize_upool(s, false, old_n_slot, true, t0);
+}
+
+// the window becomes part of the decode cache again; its units stay mapped until the next resize (the regrow at the first small decode, or a KV commit that needs memory) uses or releases them
+void moe_hybrid_engine::window_leave() {
+    up_window    = 0;
+    up_region_lo = 0;
+}
+
+// H104: the uploads of a regrow are submitted as one batch; on_token publishes them when its event has completed
+void moe_hybrid_engine::resize_submit_async(std::vector<moe_hybrid_promo> && async_pend) {
+    pending = std::move(async_pend);
+    static const bool inline_submit = moe_hybrid_env_int("LLAMA_MOE_HYBRID_RESIZE_VERIFY", 0) != 0 || moe_hybrid_env_int("LLAMA_MOE_HYBRID_REGROW_INLINE", 0) != 0;
+    if (inline_submit) {
+        submit_dma();
+        ggml_backend_cuda_event_record_aux(cuda, ev);
+        ggml_backend_cuda_aux_flush(cuda);
+    } else {
+        // the batch (a few thousand regions: ~140 ms of submission) goes to the copy thread now; state 1 would leave it to the first host request of the next token, and a token without one
+        // makes on_token submit it inline on the decoding thread (measured: 137-225 ms). on_token settles the state before it looks at the event.
+        if (dma_thread_on) {
+            bulk_dma.store(true, std::memory_order_release);
+            dma_state.store(3, std::memory_order_release);
+            { std::lock_guard<std::mutex> lk(dma_mtx); }   // order the notify after the waiter's predicate check
+            dma_cv.notify_one();
+        } else {
+            dma_state.store(1, std::memory_order_release);
+        }
+    }
+}
+
+// LLAMA_MOE_HYBRID_RESIZE_VERIFY=1 (test): read every slot back and compare it with the host bank it stands for
+void moe_hybrid_engine::resize_verify() {
+    if (moe_hybrid_env_int("LLAMA_MOE_HYBRID_RESIZE_VERIFY", 0) == 0) {
+        return;
+    }
+    ggml_backend_cuda_aux_synchronize(cuda);   // queued uploads (H104) have landed
+    int64_t checked = 0, bad = 0;
+    std::vector<char> buf;
+    for (int il = 0; il < n_layer; ++il) {
+        const ggml_tensor * dst[3] = { c_up[il], c_gate[il], c_down[il] };
+        const ggml_tensor * src[3] = { h_up[il], h_gate[il], h_down[il] };
+        for (int s = 0; s < slots_l[(size_t) il]; ++s) {
+            const int e = slot_expert[slot_off[(size_t) il] + s];
+            if (e < 0) {
+                continue;
+            }
+            for (int k = 0; k < 3; ++k) {
+                buf.resize(src[k]->nb[2]);
+                ggml_backend_tensor_get(dst[k], buf.data(), (size_t) (slot_ptr(il, k, s) - (char *) dst[k]->data), src[k]->nb[2]);
+                bad += memcmp(buf.data(), (const char *) src[k]->data + (size_t) e*src[k]->nb[2], src[k]->nb[2]) != 0;
+            }
+            checked++;
+        }
+    }
+    LLAMA_LOG_WARN("%s: moe_hybrid: resize verify: %lld slots read back, %lld banks differ from the host\n", __func__, (long long) checked, (long long) bad);
+}
+
+// --hybrid-moe-pool: the pool, its zero units and the cache of the first slot count (the experts are copied in by init())
+void moe_hybrid_engine::up_init() {
+    if (g_moe_hybrid_instance_thread) {
+        GGML_ABORT("moe_hybrid: --hybrid-moe-pool does not work with --gpu-instances");
+    }
+    if (const char * v = getenv("LLAMA_MOE_HYBRID_G1_SLOTS"); v != nullptr && *v != '\0' && strcmp(v, "0") != 0) {
+        GGML_ABORT("moe_hybrid: --hybrid-moe-pool does not work with a second expert tier (LLAMA_MOE_HYBRID_G1_SLOTS)");
+    }
+    for (const char * name : { "LLAMA_HYBRID_STASH", "LLAMA_HYBRID_MANIFEST" }) {
+        if (const char * v = getenv(name); v != nullptr && atoi(v) != 0) {
+            GGML_ABORT("moe_hybrid: --hybrid-moe-pool does not work with %s", name);
+        }
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(cuda);
+    // classes: the layers whose expert slices have the same types and sizes share one set of arrays
+    upc.clear();
+    upc_of.assign((size_t) n_layer, -1);
+    std::vector<std::vector<const ggml_tensor *>> key;
+    for (int il = 0; il < n_layer; ++il) {
+        const std::vector<const ggml_tensor *> t = { h_up[(size_t) il], h_gate[(size_t) il], h_down[(size_t) il] };
+        for (int k = 0; k < 3; ++k) {
+            if (t[(size_t) k]->ne[2] != n_expert) {
+                GGML_ABORT("moe_hybrid: --hybrid-moe-pool: %s has %lld experts, the model %d", t[(size_t) k]->name, (long long) t[(size_t) k]->ne[2], n_expert);
             }
         }
-        LLAMA_LOG_WARN("%s: moe_hybrid: resize verify: %lld slots read back, %lld banks differ from the host\n", __func__, (long long) checked, (long long) bad);
+        size_t ci = 0;
+        for (; ci < key.size(); ++ci) {
+            bool same = true;
+            for (int k = 0; k < 3; ++k) {
+                const ggml_tensor * a = key[ci][(size_t) k];
+                const ggml_tensor * b = t[(size_t) k];
+                same = same && a->type == b->type && a->ne[0] == b->ne[0] && a->ne[1] == b->ne[1] && a->nb[2] == b->nb[2];
+            }
+            if (same) {
+                break;
+            }
+        }
+        if (ci == key.size()) {
+            key.push_back(t);
+            upc.emplace_back();
+            for (int k = 0; k < 3; ++k) {
+                if (!ggml_backend_cuda_pool_mmid_ok(buft, t[(size_t) k]->type, GGML_MOE_HYBRID_MAX_WIDTH)) {
+                    GGML_ABORT("moe_hybrid: --hybrid-moe-pool: this device would run %s expert matmuls of %d tokens on a kernel whose cost grows with the pool size", ggml_type_name(t[(size_t) k]->type),
+                               GGML_MOE_HYBRID_MAX_WIDTH);
+                }
+                upc.back().ub[k] = t[(size_t) k]->nb[2];
+            }
+        }
+        upc_of[(size_t) il] = (int) ci;
+        upc[ci].layers.push_back(il);
     }
+    up_handle = (size_t) std::max(2, moe_hybrid_env_int("LLAMA_MOE_HYBRID_UPOOL_HANDLE_MIB", 16))*1048576;     // 16: T-POOL-00 probe, 27 ms per GiB released and mapped again; a zero region costs one handle per array
+    size_t free_b = 0, total_b = 0;
+    ggml_backend_dev_memory(ggml_backend_get_device(cuda), &free_b, &total_b);
+    // the reserved address ranges cost nothing: every expert of the class (as far as the device could ever hold) and its zero unit; with one class also a prefill window of up to 8 banks below
+    for (up_class_t & c : upc) {
+        const size_t  unit      = c.ub[0] + c.ub[1] + c.ub[2];
+        const int64_t max_cache = std::min<int64_t>((int64_t) c.layers.size()*n_expert, (int64_t) (total_b/unit) + 1);
+        c.cap = (int) (max_cache + (upc.size() == 1 ? 8*(int64_t) n_expert : 0) + 1);
+        // a few more units of (free) address range, so that the zero unit and its guard lie in one handle in all three arrays: the zero region then maps one handle per array, not two
+        for (int g = 0; g < 4*n_expert; ++g) {
+            bool one = true;
+            for (int k = 0; k < 3; ++k) {
+                one = one && (size_t) (c.cap + g - 1)*c.ub[k]/up_handle == ((size_t) (c.cap + g)*c.ub[k] + UP_GUARD - 1)/up_handle;
+            }
+            if (one) {
+                c.cap += g;
+                break;
+            }
+        }
+    }
+    ggml_init_params ip = { ggml_tensor_overhead()*3*upc.size(), nullptr, true };
+    up_ctx = ggml_init(ip);
+    if (up_ctx == nullptr) {
+        GGML_ABORT("moe_hybrid: cache context allocation failed");
+    }
+    static const char * names[3] = { "up", "gate", "down" };
+    double  reserved = 0.0;
+    int64_t n_cap    = 0;
+    for (size_t ci = 0; ci < upc.size(); ++ci) {
+        up_class_t & c = upc[ci];
+        for (int k = 0; k < 3; ++k) {
+            const ggml_tensor * t0 = key[ci][(size_t) k];
+            c.t[k] = ggml_new_tensor_3d(up_ctx, t0->type, t0->ne[0], t0->ne[1], c.cap);
+            GGML_ASSERT(c.t[k]->nb[1] == t0->nb[1] && c.t[k]->nb[2] == c.ub[k]);
+            if (upc.size() == 1) {
+                ggml_format_name(c.t[k], "moe_hybrid.pool.%s", names[k]);
+            } else {
+                ggml_format_name(c.t[k], "moe_hybrid.pool%d.%s", (int) ci, names[k]);
+            }
+            const size_t res = ((size_t) c.cap*c.ub[k] + UP_GUARD + up_handle - 1)/up_handle*up_handle;
+            c.buf[k] = ggml_backend_cuda_pool_buffer_new(buft, res, up_handle);
+            if (c.buf[k] == nullptr) {
+                GGML_ABORT("moe_hybrid: --hybrid-moe-pool: cannot reserve the expert pool (%.1f MiB, handles of %zu MiB)", res/1048576.0, up_handle/1048576);
+            }
+            ggml_backend_buffer_set_usage(c.buf[k], GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            if (ggml_backend_tensor_alloc(c.buf[k], c.t[k], ggml_backend_buffer_get_base(c.buf[k])) != GGML_STATUS_SUCCESS) {
+                GGML_ABORT("moe_hybrid: --hybrid-moe-pool: cannot place the pool tensor");
+            }
+            reserved += (double) up_reserved(c, k);
+        }
+        // the zero region: mapped and cleared once, never released
+        for (int k = 0; k < 3; ++k) {
+            const size_t zb = up_zero_begin(c, k), n = up_reserved(c, k) - zb;
+            if (!ggml_backend_cuda_pool_buffer_commit(c.buf[k], zb, n) || !ggml_backend_cuda_pool_buffer_clear(c.buf[k], zb, n)) {
+                GGML_ABORT("moe_hybrid: --hybrid-moe-pool: cannot map the zero unit");
+            }
+        }
+        n_cap += c.cap;
+        if (upc.size() > 1) {
+            LLAMA_LOG_WARN("%s: moe_hybrid: expert pool class %zu: %zu layers, %d units of %.3f MiB (%s/%s/%s)\n", __func__, ci, c.layers.size(), c.cap, (c.ub[0] + c.ub[1] + c.ub[2])/1048576.0,
+                           ggml_type_name(c.t[0]->type), ggml_type_name(c.t[1]->type), ggml_type_name(c.t[2]->type));
+        }
+    }
+    up_region_lo = 0;
+    const std::vector<int> need = up_units_for(slots_l, 0);
+    for (size_t ci = 0; ci < upc.size(); ++ci) {
+        upc[ci].units = need[ci];
+    }
+    if (!up_fits(need) || !up_commit(need)) {
+        GGML_ABORT("moe_hybrid: VRAM cache allocation failed (%d slots per layer)", n_slot);
+    }
+    unit_of.assign(slot_off[(size_t) n_layer], -1);
+    std::vector<int> next(upc.size(), 0);
+    for (int il = 0; il < n_layer; ++il) {
+        const size_t ci = (size_t) upc_of[(size_t) il];
+        for (int s = 0; s < slots_l[(size_t) il]; ++s) {
+            unit_of[slot_off[(size_t) il] + (size_t) s] = next[ci]++;
+        }
+        c_up[il]   = upc[ci].t[0];
+        c_gate[il] = upc[ci].t[1];
+        c_down[il] = upc[ci].t[2];
+    }
+    LLAMA_LOG_WARN("%s: moe_hybrid: unified expert pool: %zu class%s, %lld units (%.1f MiB of address space reserved, handles of %zu MiB); %d slots x %d layers in use (%.1f MiB)\n", __func__,
+                   upc.size(), upc.size() == 1 ? "" : "es", (long long) n_cap, reserved/1048576.0, up_handle/1048576, n_slot, n_layer, cache_total_bytes()/1048576.0);
+}
+
+// the resize of the pool (resize() has settled the queued copies and synchronized the auxiliary stream): the policy chooses the experts exactly as for the per-layer cache; a kept expert stays in its
+// unit when that unit is still part of the cache and moves device to device otherwise, the others are uploaded; the units above the new top are unmapped
+bool moe_hybrid_engine::resize_upool(int new_slots, bool async, int old_n_slot, bool keep_only, std::chrono::steady_clock::time_point t0) {
+    static const bool keep_on_device = moe_hybrid_env_int("LLAMA_MOE_HYBRID_RESIZE_KEEP", 1) != 0;
+    ggml_backend_synchronize(cuda);   // no graph is in flight: units may be rewritten and unmapped
+    const double us_settle = moe_hybrid_us(t0);
+    const std::vector<int32_t> old_map   = map;
+    const std::vector<int>     old_slots = slots_l;
+    const std::vector<size_t>  old_off   = slot_off;
+    const std::vector<int32_t> old_unit  = unit_of;
+    std::vector<int>           old_units(upc.size());
+    for (size_t ci = 0; ci < upc.size(); ++ci) {
+        old_units[ci] = upc[ci].units;
+    }
+    n_slot = new_slots;
+    compute_split();
+    const bool   keep_stats = g_moe_hybrid_keep_stats.load();
+    const size_t ne = (size_t) n_layer*n_expert;
+    map.assign(ne, -1);
+    slot_of.assign(ne, -1);
+    slot_expert.assign(slot_off[(size_t) n_layer], -1);
+    if (!keep_stats) {
+        last_sel.assign(recency ? ne : 0, 0);
+        ema.assign(ne, 0.0);
+    }
+    pending.clear();
+    pairs.clear();
+    dma_dst.clear();
+    dma_src.clear();
+    dma_size.clear();
+    dn_src.clear();
+    dn_size.clear();
+    dn_early = false;
+
+    const int              total = (int) slot_off[(size_t) n_layer];
+    const int              lo    = up_region_lo;                      // nonzero only with one class (a prefill window)
+    const std::vector<int> hi    = up_units_for(slots_l, lo);         // per class
+    GGML_ASSERT(up_fits(hi));
+    unit_of.assign((size_t) total, -1);
+    // T-POOL-04: banks that the last pass left whole in its window slots
+    std::vector<int> left_slot((size_t) n_layer, -1);
+    for (size_t ws = 0; keep_on_device && upc.size() == 1 && ws < up_left.size(); ++ws) {
+        if (up_left[ws] >= 0 && up_left[ws] < n_layer && ((int64_t) ws + 1)*n_expert <= (int64_t) upc[0].cap - 1) {
+            left_slot[(size_t) up_left[ws]] = (int) ws;
+        }
+    }
+    int64_t n_claimed = 0;
+    struct pick_t { int l, e, s, old_u; };
+    std::vector<pick_t>  picks;
+    std::vector<std::vector<uint8_t>> taken(upc.size());
+    for (size_t ci = 0; ci < upc.size(); ++ci) {
+        taken[ci].assign((size_t) upc[ci].cap, 0);
+    }
+    picks.reserve((size_t) total);
+    std::vector<int> order(n_expert);
+    for (int il = 0; il < n_layer; ++il) {
+        const size_t cl = (size_t) upc_of[(size_t) il];
+        std::iota(order.begin(), order.end(), 0);
+        if (keep_stats) {
+            const double * em = ema.data() + (size_t) il*n_expert;
+            const double * tt = tie.data() + (size_t) il*n_expert;
+            std::stable_sort(order.begin(), order.end(), [em, tt](int a, int b) { return em[a] + tt[a] > em[b] + tt[b]; });
+        } else {
+            const int64_t * fl = freq_.data() + (size_t) il*n_expert;
+            std::stable_sort(order.begin(), order.end(), [fl](int a, int b) { return fl[a] > fl[b]; });
+        }
+        if (keep_only && keep_on_device) {
+            std::vector<int> res, rest;
+            for (int k = 0; k < n_expert; ++k) {
+                const int e  = order[k];
+                const int os = old_map[(size_t) il*n_expert + e];
+                ((os >= 0 && os < old_slots[(size_t) il]) ? res : rest).push_back(e);
+            }
+            res.insert(res.end(), rest.begin(), rest.end());
+            order.swap(res);
+        }
+        for (int s = 0; s < slots_l[(size_t) il]; ++s) {
+            const int e  = order[s];
+            const int os = keep_on_device ? old_map[(size_t) il*n_expert + e] : -1;
+            int       ou = os >= 0 && os < old_slots[(size_t) il] ? old_unit[old_off[(size_t) il] + (size_t) os] : -1;
+            if (ou < 0 && left_slot[(size_t) il] >= 0) {
+                ou = left_slot[(size_t) il]*n_expert + e;     // the pass's window still holds it
+                n_claimed++;
+            }
+            slot_of[(size_t) il*n_expert + e] = s;
+            slot_expert[slot_off[(size_t) il] + s] = e;
+            if (ou >= lo && ou < hi[cl]) {
+                GGML_ASSERT(!taken[cl][(size_t) ou]);
+                unit_of[slot_off[(size_t) il] + s] = ou;
+                taken[cl][(size_t) ou] = 1;
+            }
+            picks.push_back({ il, e, s, ou });
+        }
+    }
+    up_left.clear();     // the units may be rewritten from here on
+    std::vector<int> next(upc.size(), lo);
+    for (const pick_t & p : picks) {
+        int32_t & u = unit_of[slot_off[(size_t) p.l] + (size_t) p.s];
+        if (u < 0) {
+            const size_t cl = (size_t) upc_of[(size_t) p.l];
+            while (taken[cl][(size_t) next[cl]]) {
+                next[cl]++;
+            }
+            GGML_ASSERT(next[cl] < hi[cl]);
+            u = next[cl];
+            taken[cl][(size_t) next[cl]] = 1;
+        }
+    }
+
+    const auto t_c0 = moe_clock::now();
+    bool    grows = false, shrinks = false;
+    int64_t n_old = 0, n_new = 0;
+    for (size_t ci = 0; ci < upc.size(); ++ci) {
+        grows        = grows || hi[ci] > old_units[ci];
+        shrinks      = shrinks || hi[ci] < old_units[ci];
+        n_old       += old_units[ci];
+        n_new       += hi[ci];
+        upc[ci].units = hi[ci];
+    }
+    if (grows && !up_commit(hi)) {
+        GGML_ABORT("moe_hybrid: expert pool: mapping %lld units failed (out of device memory)", (long long) n_new);
+    }
+    const double us_commit = moe_hybrid_us(t_c0);
+
+    // moves (per class: sources lie outside [lo, hi), destinations inside it, so the two never overlap) and uploads
+    std::vector<void *>       cp_dst;
+    std::vector<const void *> cp_src;
+    std::vector<size_t>       cp_size;
+    std::vector<const pick_t *>  moved;
+    std::vector<moe_hybrid_promo> async_pend;
+    int64_t n_kept = 0, n_h2d = 0;
+    for (const pick_t & p : picks) {
+        const int  nu = unit_of[slot_off[(size_t) p.l] + (size_t) p.s];
+        const bool on_device = p.old_u >= 0;
+        if (!on_device && async) {
+            async_pend.push_back({ p.l, p.e, p.s });
+        } else {
+            map[(size_t) p.l*n_expert + p.e] = p.s;
+        }
+        if (!on_device) {
+            queue_expert(p.l, p.e, p.s);
+            n_h2d++;
+        } else if (p.old_u != nu) {
+            const up_class_t & c = up_cls(p.l);
+            for (int k = 0; k < 3; ++k) {
+                cp_dst.push_back((char *) c.t[k]->data + (size_t) nu*c.ub[k]);
+                cp_src.push_back((const char *) c.t[k]->data + (size_t) p.old_u*c.ub[k]);
+                cp_size.push_back(c.ub[k]);
+            }
+            moved.push_back(&p);
+        } else {
+            n_kept++;
+        }
+    }
+    const auto t_m0 = moe_clock::now();
+    int64_t n_moved = (int64_t) moved.size();
+    if (!cp_dst.empty() && !ggml_backend_cuda_copy_d2d_aux(cuda, cp_dst.data(), cp_src.data(), cp_size.data(), cp_dst.size())) {
+        for (const pick_t * p : moved) {
+            if (async) {
+                map[(size_t) p->l*n_expert + p->e] = -1;     // published only when its upload has landed
+                async_pend.push_back({ p->l, p->e, p->s });
+            }
+            queue_expert(p->l, p->e, p->s);
+        }
+        n_h2d += n_moved;
+        n_moved = 0;
+    }
+    if (!async) {
+        submit_dma();
+    }
+    ggml_backend_cuda_aux_synchronize(cuda);   // the moves out of the units above the new top (and the uploads, unless queued for later) have finished
+    if (!async) {
+        pool_release_pins();
+    }
+    const double us_move = moe_hybrid_us(t_m0);
+    const auto t_r0 = moe_clock::now();
+    const int64_t released = shrinks ? up_release_above(hi) : 0;
+    const double us_release = moe_hybrid_us(t_r0);
+    if (async) {
+        resize_submit_async(std::move(async_pend));
+    }
+    info_cache_bytes.store(cache_total_bytes());
+    refresh_pfmap();
+    info_n_slot.store(n_slot);
+    static const bool resize_diag = getenv("LLAMA_LM_LOG") != nullptr;
+    llama_log_internal(resize_diag ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_INFO, "%s: moe_hybrid: cache resized to %d slots x %d layers from unit %d (pool units %lld -> %lld, %.1f MiB VRAM, %.1f MiB unmapped) in %.1f ms "
+                       "(%lld kept in place, %lld moved on the device, %lld uploaded from the host%s, %lld of those kept or moved taken from the window banks; settle %.1f, map %.1f, move %.1f, unmap %.1f ms)\n", __func__,
+                       n_slot, n_layer, up_region_lo, (long long) n_old, (long long) n_new, cache_total_bytes()/1048576.0, released/1048576.0, moe_hybrid_us(t0)/1e3, (long long) n_kept, (long long) n_moved, (long long) n_h2d,
+                       async ? ", queued: published when copied" : "", (long long) n_claimed, us_settle/1e3, us_commit/1e3, us_move/1e3, us_release/1e3);
+    resize_verify();
     return true;
 }
 
@@ -3216,8 +4012,8 @@ void moe_hybrid_engine::watchdog() {
 // positive, then the `budget` largest gains over all layers. Reads ema / tie / slot_of, writes only `out`.
 // slots per layer for the current n_slot (see the members): the file's weights^alpha shared out over n_slot*n_layer slots, each layer within [split_min, split_max] and at most n_expert;
 // the same procedure as split_from_weights() of tools/analyze-policy-replay.py, which scored it by exact replay of this policy
-void moe_hybrid_engine::compute_split() {
-    slots_l.assign((size_t) n_layer, n_slot);
+void moe_hybrid_engine::split_for(int slots, std::vector<int> & out, bool log) const {
+    out.assign((size_t) n_layer, slots);
     if (!split_path.empty()) {
         std::vector<double> w;
         if (FILE * f = fopen(split_path.c_str(), "r")) {
@@ -3227,12 +4023,14 @@ void moe_hybrid_engine::compute_split() {
             }
             fclose(f);
         }
-        const int64_t total = (int64_t) n_slot*n_layer;
+        const int64_t total = (int64_t) slots*n_layer;
         const int     lo    = std::max(1, std::min(split_min, n_expert));
         const int     hi    = std::max(lo, std::min(split_max, n_expert));
         if ((int) w.size() != n_layer || total < (int64_t) lo*n_layer || total > (int64_t) hi*n_layer) {
-            LLAMA_LOG_WARN("%s: moe_hybrid: LLAMA_MOE_HYBRID_SPLIT=%s unusable (%zu weights for %d layers, or %d slots per layer outside [%d, %d]); uniform split\n", __func__,
-                           split_path.c_str(), w.size(), n_layer, n_slot, lo, hi);
+            if (log) {
+                LLAMA_LOG_WARN("%s: moe_hybrid: LLAMA_MOE_HYBRID_SPLIT=%s unusable (%zu weights for %d layers, or %d slots per layer outside [%d, %d]); uniform split\n", __func__,
+                           split_path.c_str(), w.size(), n_layer, slots, lo, hi);
+            }
         } else {
             std::vector<double> wa((size_t) n_layer);
             for (int l = 0; l < n_layer; ++l) {
@@ -3275,25 +4073,31 @@ void moe_hybrid_engine::compute_split() {
             std::vector<double> frac((size_t) n_layer);
             for (int l = 0; l < n_layer; ++l) {
                 const double s = (double) lo + alloc[(size_t) l];
-                slots_l[(size_t) l] = (int) std::floor(s);
+                out[(size_t) l] = (int) std::floor(s);
                 frac[(size_t) l] = s - std::floor(s);
-                sum_i += slots_l[(size_t) l];
+                sum_i += out[(size_t) l];
             }
             std::vector<int> ord((size_t) n_layer);
             std::iota(ord.begin(), ord.end(), 0);
             std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return frac[(size_t) a] > frac[(size_t) b]; });
             for (int64_t i = 0, rem = total - sum_i; i < rem; ++i) {
-                slots_l[(size_t) ord[(size_t) (i % n_layer)]] += 1;
+                out[(size_t) ord[(size_t) (i % n_layer)]] += 1;
             }
             int mn = 1 << 30, mx = 0;
             for (int l = 0; l < n_layer; ++l) {
-                slots_l[(size_t) l] = std::min(slots_l[(size_t) l], n_expert);
-                mn = std::min(mn, slots_l[(size_t) l]);
-                mx = std::max(mx, slots_l[(size_t) l]);
+                out[(size_t) l] = std::min(out[(size_t) l], n_expert);
+                mn = std::min(mn, out[(size_t) l]);
+                mx = std::max(mx, out[(size_t) l]);
             }
-            LLAMA_LOG_INFO("%s: moe_hybrid: non-uniform slot split from %s (alpha %.2f): %d .. %d slots per layer, %d on average\n", __func__, split_path.c_str(), split_alpha, mn, mx, n_slot);
+            if (log) {
+                LLAMA_LOG_INFO("%s: moe_hybrid: non-uniform slot split from %s (alpha %.2f): %d .. %d slots per layer, %d on average\n", __func__, split_path.c_str(), split_alpha, mn, mx, slots);
+            }
         }
     }
+}
+
+void moe_hybrid_engine::compute_split() {
+    split_for(n_slot, slots_l, true);
     slot_off.assign((size_t) n_layer + 1, 0);
     for (int l = 0; l < n_layer; ++l) {
         slot_off[(size_t) l + 1] = slot_off[(size_t) l] + (size_t) slots_l[(size_t) l];
@@ -3731,10 +4535,12 @@ void moe_hybrid_engine::on_token(int n_new) {
                     const ggml_tensor * src[3] = { h_up[p.l], h_gate[p.l], h_down[p.l] };
                     for (int k = 0; k < 3; ++k) {
                         buf.resize(src[k]->nb[2]);
-                        ggml_backend_tensor_get(dst[k], buf.data(), (size_t) p.s*dst[k]->nb[2], src[k]->nb[2]);
+                        ggml_backend_tensor_get(dst[k], buf.data(), (size_t) (slot_ptr(p.l, k, p.s) - (char *) dst[k]->data), src[k]->nb[2]);
                         bad += memcmp(buf.data(), (const char *) src[k]->data + (size_t) p.e*src[k]->nb[2], src[k]->nb[2]) != 0;
                     }
                 }
+                pub_checked += (int64_t) pending.size();
+                pub_differ  += bad;
                 if (pending.size() > 64 || bad != 0) {
                     LLAMA_LOG_WARN("%s: moe_hybrid: publish verify: %lld slots published, %lld banks differ from the host\n", __func__, (long long) pending.size(), (long long) bad);
                 }
@@ -3742,8 +4548,17 @@ void moe_hybrid_engine::on_token(int n_new) {
             for (const moe_hybrid_promo & p : pending) {
                 map[(size_t) p.l*n_expert + p.e] = p.s;
             }
-            pending.clear();
             pool_release_pins();
+            if (swap_on) {
+                for (const moe_hybrid_promo & p : pending) {
+                    if (pool->drop(p.l, p.e)) {
+                        sw_dropped++;
+                    } else if (pool->resident(p.l, p.e)) {
+                        sw_drop_refused++;   // still pinned by a host request: it ages out of the pool
+                    }
+                }
+            }
+            pending.clear();
             if (stash.on && stash.regrown) {
                 stash.on = false;           // every upload that read the stash has completed (the event is ready): the main thread may free it
                 stash_free_ok.store(true, std::memory_order_release);
@@ -3781,6 +4596,8 @@ void moe_hybrid_engine::on_token(int n_new) {
             scan_have = false;
         }
         tE = moe_clock::now();
+        sw_src.clear();
+        sw_size.clear();
         for (const moe_hybrid_pair & c : pairs) {
             const size_t iv = (size_t) c.l*n_expert + c.victim;
             const size_t ic = (size_t) c.l*n_expert + c.cand;
@@ -3791,7 +4608,33 @@ void moe_hybrid_engine::on_token(int n_new) {
             slot_of[ic] = s;
             slot_expert[slot_off[(size_t) c.l] + s] = c.cand;
             pending.push_back({ c.l, c.cand, s });
-            queue_expert(c.l, c.cand, s);
+            if (swap_on) {
+                queue_upload(c.l, c.cand, s);   // the copy thread pins the candidate before it submits these
+                sw_pairs.push_back({ c.l, c.victim, c.cand });
+                const ggml_tensor * h[3] = { h_up[c.l], h_gate[c.l], h_down[c.l] };
+                for (int k = 0; k < 3; ++k) {
+                    sw_src.push_back(slot_ptr(c.l, k, s));
+                    sw_size.push_back(h[k]->nb[2]);
+                }
+            } else {
+                queue_expert(c.l, c.cand, s);
+            }
+            if (swap_down != 0) {
+                const ggml_tensor * h[3] = { h_up[c.l], h_gate[c.l], h_down[c.l] };
+                for (int k = 0; k < 3; ++k) {
+                    dn_src.push_back(slot_ptr(c.l, k, s));
+                    dn_size.push_back(h[k]->nb[2]);
+                }
+            }
+        }
+        if (swap_on && !sw_pairs.empty()) {
+            swap_back_issue();              // before the token's graph: nothing reads the victims' slots any more
+        }
+        if ((swap_down == 4 || swap_down == 5) && !dn_src.empty()) {
+            swap_issue();
+            dn_src.clear();
+            dn_size.clear();
+            dn_early = true;
         }
         if (!pairs.empty()) {
             dma_state.store(1, std::memory_order_release);
@@ -3882,10 +4725,30 @@ void moe_hybrid_engine::on_token(int n_new) {
         on_token_sum += us;
         on_token_max  = std::max(on_token_max, us);
         if (log) {
+            char swp[320] = "";
+            if (swap_down != 0) {     // sums so far
+                snprintf(swp, sizeof(swp), ",\"dn_batches\":%lld,\"dn_timed\":%lld,\"dn_bytes\":%lld,\"dn_up_ms\":%.3f,\"dn_down_ms\":%.3f,\"dn_joint_ms\":%.3f,\"dn_off_ms\":%.3f,\"dn_wait_ms\":%.3f",
+                         (long long) dn_batches, (long long) dn_timed, (long long) dn_bytes, dn_ms[0], dn_ms[1], dn_ms[2], dn_ms[3], dn_wait);
+            }
+            char pst[640] = "";
+            if (pool) {               // sums so far
+                const auto ps = pool->get_stats();
+                int n = snprintf(pst, sizeof(pst), ",\"pool_hits\":%llu,\"pool_loads\":%llu,\"pool_read_gb\":%.3f,\"pool_res_gb\":%.3f,\"pool_evict\":%llu,\"pool_wait_ms\":%.1f",
+                                 (unsigned long long) ps.hits, (unsigned long long) ps.loads, (double) ps.bytes_read/1e9, (double) ps.resident_bytes/1e9, (unsigned long long) ps.evictions, pool_wait_us/1e3);
+                if (swap_on && n > 0 && n < (int) sizeof(pst)) {
+                    snprintf(pst + n, sizeof(pst) - n, ",\"sw_back\":%lld,\"sw_late\":%llu,\"sw_drop\":%lld,\"sw_drop_refused\":%lld,\"sw_discarded\":%lld,\"sw_checked\":%lld,\"sw_differ\":%lld,\"sw_wait_ms\":%.1f,\"sw_put_ms\":%.1f,\"sw_read_ms\":%.1f",
+                             (long long) sw_back, (unsigned long long) ps.put_resident, (long long) sw_dropped, (long long) sw_drop_refused, (long long) sw_discarded, (long long) sw_checked, (long long) sw_differ,
+                             sw_wait_us/1e3, sw_put_us/1e3, sw_read_us/1e3);
+                }
+            }
+            if (pub_checked != 0) {
+                const size_t n = strlen(pst);
+                snprintf(pst + n, sizeof(pst) - n, ",\"pub_checked\":%lld,\"pub_differ\":%lld", (long long) pub_checked, (long long) pub_differ);
+            }
             fprintf(log, "{\"t\":%lld,\"hits\":%d,\"lookups\":%d,\"prom\":%d,\"wait\":%d,\"us\":%.1f,"
-                         "\"span\":%.1f,\"attn\":%.1f,\"ovl\":%.1f,\"stall\":%.1f,\"hserve\":%.1f,\"rt\":%.1f,\"ydl\":%.1f,\"ml\":%d,\"gap\":%.1f}\n",
+                         "\"span\":%.1f,\"attn\":%.1f,\"ovl\":%.1f,\"stall\":%.1f,\"hserve\":%.1f,\"rt\":%.1f,\"ydl\":%.1f,\"ml\":%d,\"gap\":%.1f%s%s}\n",
                     (long long) n_tokens - 1, hits, lookups, n_prom, (int) waited, us,
-                    span, attn, ovl, stall, hserve, rt, ydl, ml, gap);
+                    span, attn, ovl, stall, hserve, rt, ydl, ml, gap, swp, pst);
             fflush(log);     // a harness reads the file between requests, and a killed server must not lose the last buffer (the first logs lost the tail)
         }
     }
@@ -3931,9 +4794,32 @@ void moe_hybrid_engine::shutdown() {
     dma_dst.clear();
     dma_src.clear();
     dma_size.clear();
+    dn_src.clear();
+    dn_size.clear();
+    dn_early = false;
     dma_state.store(0);
     if (cuda) {
         ggml_backend_cuda_aux_synchronize(cuda);
+    }
+    if (sw_buf != nullptr) {
+        ggml_backend_cuda_copyback_synchronize(cuda);
+        sw_pairs.clear();
+        LLAMA_LOG_WARN("%s: moe_hybrid: expert swap: %lld batches, %lld experts copied back (%lld compared with the model file, %lld differ), %lld dropped from the pool when published "
+                       "(%lld refused), %lld pairs given up by a resize; copy thread: %.1f ms waiting for copy-backs, %.1f ms putting, %.1f ms pinning candidates\n", __func__,
+                       (long long) sw_batches, (long long) sw_back, (long long) sw_checked, (long long) sw_differ, (long long) sw_dropped, (long long) sw_drop_refused,
+                       (long long) sw_discarded, sw_wait_us/1e3, sw_put_us/1e3, sw_read_us/1e3);
+        ggml_backend_buffer_free(sw_buf);
+        sw_buf = nullptr;
+    }
+    if (dn_buf != nullptr) {
+        LLAMA_LOG_WARN("%s: moe_hybrid: swap probe mode %d: %lld batches, %.2f GiB copied down; per batch over %lld timed: up %.3f ms, down %.3f ms, both %.3f ms\n", __func__, swap_down,
+                       (long long) dn_batches, (double) dn_bytes/1073741824.0, (long long) dn_timed, dn_timed ? dn_ms[0]/dn_timed : 0.0, dn_timed ? dn_ms[1]/dn_timed : 0.0, dn_timed ? dn_ms[2]/dn_timed : 0.0);
+        ggml_backend_buffer_free(dn_buf);
+        dn_buf = nullptr;
+    }
+    if (dn_sep != nullptr) {
+        ggml_backend_buffer_free(dn_sep);
+        dn_sep = nullptr;
     }
     if (g1_slots > 0) {
         const int64_t gn = g1_thr_n.load();
@@ -4085,6 +4971,22 @@ void moe_hybrid_engine::shutdown() {
     }
     cache_bufs.clear();
     cache_ctxs.clear();
+    if (up_on && cuda) {
+        ggml_backend_synchronize(cuda);   // unlike cudaFree, unmapping the pool does not wait for the device
+    }
+    for (up_class_t & c : upc) {
+        for (int k = 0; k < 3; ++k) {
+            if (c.buf[k]) {
+                ggml_backend_buffer_free(c.buf[k]);
+                c.buf[k] = nullptr;
+            }
+        }
+    }
+    upc.clear();
+    if (up_ctx) {
+        ggml_free(up_ctx);
+        up_ctx = nullptr;
+    }
     if (state_buf) {
         ggml_backend_buffer_free(state_buf);
         state_buf = nullptr;
@@ -4126,7 +5028,6 @@ static std::map<ggml_backend_t, std::unique_ptr<moe_hybrid_engine>> g_moe_hybrid
 // One engine per CUDA backend, so one per inference instance (--gpu-instances: one thread, one context and one device each). The thread that built an engine's graphs
 // (moe_hybrid_get) is the one that serves it in the _impl calls below; a thread that never built one falls back to the only engine of the process.
 static thread_local ggml_backend_t g_moe_hybrid_tl_cuda = nullptr;
-static thread_local bool           g_moe_hybrid_instance_thread = false;
 
 static moe_hybrid_engine * moe_hybrid_pick() {
     std::lock_guard<std::mutex> lk(g_moe_hybrid_mtx);
@@ -4175,7 +5076,7 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         eng->on_token((int) ubatch->n_tokens);
-        ggml_backend_tensor_set(map, eng->map.data(), 0, ggml_nbytes(map));
+        ggml_backend_tensor_set(map, eng->graph_map().data(), 0, ggml_nbytes(map));
     }
 
     // a graph is built for one width; any other width is a different graph (its own publish / wait ops and mailbox rows)
@@ -4200,6 +5101,124 @@ bool llama_moe_hybrid_layer_map_impl(std::vector<int> & eng_of_abs_out) {
         return false;
     }
     eng_of_abs_out = eng->eng_of_abs;
+    return true;
+}
+
+void llama_moe_hybrid_hold_cache_impl(bool on) {
+    moe_hybrid_engine * eng = moe_hybrid_pick();
+    if (eng != nullptr) {
+        eng->cache_hold.store(on);
+    }
+}
+
+bool llama_moe_hybrid_pool_active_impl() {
+    moe_hybrid_engine * eng = moe_hybrid_pick();
+    return eng != nullptr && eng->up_on && eng->cache_ready() && eng->cuda != nullptr;
+}
+
+bool llama_moe_hybrid_pool_window_ok_impl() {
+    moe_hybrid_engine * eng = moe_hybrid_pick();
+    return eng != nullptr && eng->up_on && eng->cache_ready() && eng->cuda != nullptr && eng->upc.size() == 1;
+}
+
+bool llama_moe_hybrid_window_enter_impl(int window_slots, int64_t need_free_bytes, int min_slots, bool to_min, int * slots_before, int * slots_after) {
+    moe_hybrid_engine * eng = moe_hybrid_pick();
+    if (eng == nullptr || !eng->cache_ready() || eng->cuda == nullptr) {
+        return false;
+    }
+    if (slots_before != nullptr) {
+        *slots_before = eng->n_slot;
+    }
+    const bool ok = eng->window_enter(window_slots, need_free_bytes, min_slots, to_min);
+    if (slots_after != nullptr) {
+        *slots_after = eng->n_slot;
+    }
+    return ok;
+}
+
+void llama_moe_hybrid_window_keep_impl(const ggml_tensor * const * slot_up_bank, int n) {
+    moe_hybrid_engine * eng = moe_hybrid_pick();
+    if (eng == nullptr || !eng->up_on || n > eng->up_window) {
+        return;
+    }
+    eng->up_left.assign((size_t) std::max(n, 0), -1);
+    for (int ws = 0; ws < n; ++ws) {
+        for (int il = 0; il < eng->n_layer; ++il) {
+            if (slot_up_bank[ws] != nullptr && eng->h_up[(size_t) il] == slot_up_bank[ws]) {
+                eng->up_left[(size_t) ws] = il;
+                break;
+            }
+        }
+    }
+}
+
+void llama_moe_hybrid_window_leave_impl(bool compact_now) {
+    moe_hybrid_engine * eng = moe_hybrid_pick();
+    if (eng == nullptr || !eng->up_on) {
+        return;
+    }
+    eng->window_leave();
+    if (compact_now && eng->up_slack() && !llama_moe_hybrid_resize_impl(eng->n_slot)) {
+        LLAMA_LOG_WARN("%s: moe_hybrid: the window units could not be given back yet\n", __func__);
+    }
+}
+
+bool llama_moe_hybrid_window_bind_impl(const ggml_tensor * host_bank, int window_slot, ggml_backend_buffer_t * buf, void ** addr) {
+    moe_hybrid_engine * eng = moe_hybrid_pick();
+    if (eng == nullptr || !eng->up_on || eng->upc.size() != 1 || window_slot < 0 || window_slot >= eng->up_window) {
+        return false;
+    }
+    const auto & c = eng->upc[0];
+    for (int il = 0; il < eng->n_layer; ++il) {
+        const ggml_tensor * h[3] = { eng->h_up[(size_t) il], eng->h_gate[(size_t) il], eng->h_down[(size_t) il] };
+        for (int k = 0; k < 3; ++k) {
+            if (h[k] != host_bank) {
+                continue;
+            }
+            if (host_bank->ne[2] != eng->n_expert || host_bank->nb[2] != c.ub[k]) {
+                return false;
+            }
+            *buf  = c.buf[k];
+            *addr = (char *) c.t[k]->data + (size_t) window_slot*eng->n_expert*c.ub[k];
+            return true;
+        }
+    }
+    return false;
+}
+
+bool llama_moe_hybrid_resident_impl(std::unordered_map<const ggml_tensor *, std::vector<const void *>> & out, int64_t * n_experts_out) {
+    out.clear();
+    if (n_experts_out != nullptr) {
+        *n_experts_out = 0;
+    }
+    moe_hybrid_engine * eng = moe_hybrid_pick();
+    if (eng == nullptr || !eng->cache_ready() || eng->cuda == nullptr) {
+        return false;
+    }
+    // every submitted copy into the cache has landed after this; a copy that is still only queued targets a slot that is not published (its victim was unmapped first)
+    ggml_backend_cuda_aux_synchronize(eng->cuda);
+    int64_t n = 0;
+    for (int il = 0; il < eng->n_layer; ++il) {
+        const ggml_tensor * src[3] = { eng->h_up[il], eng->h_gate[il], eng->h_down[il] };
+        const ggml_tensor * dst[3] = { eng->c_up[il], eng->c_gate[il], eng->c_down[il] };
+        for (int k = 0; k < 3; ++k) {
+            if (dst[k]->type != src[k]->type || dst[k]->nb[2] != src[k]->nb[2] || src[k]->ne[2] != eng->n_expert) {
+                continue;
+            }
+            std::vector<const void *> & v = out[src[k]];
+            v.assign((size_t) eng->n_expert, nullptr);
+            for (int e = 0; e < eng->n_expert; ++e) {
+                const int s = eng->map[(size_t) il*eng->n_expert + e];
+                if (s >= 0 && s < eng->slots_l[(size_t) il]) {
+                    v[(size_t) e] = eng->slot_ptr(il, k, s);
+                    n += k == 0;
+                }
+            }
+        }
+    }
+    if (n_experts_out != nullptr) {
+        *n_experts_out = n;
+    }
     return true;
 }
 
@@ -4397,14 +5416,24 @@ bool llama_moe_hybrid_make_room_impl(int64_t need_free_bytes, int64_t slack_byte
         return true;
     }
     const int64_t cache_bytes = eng->cache_total_bytes();
-    const int64_t row_bytes   = cache_bytes / (eng->n_slot + 1);
-    if (row_bytes <= 0) {
-        return false;
+    const int64_t deficit     = need_free_bytes - (int64_t) free_b + slack_bytes;
+    int new_slots = 0;
+    if (eng->up_on) {
+        // the pool gives memory back in whole handles: the largest slot count whose mapped size frees the deficit
+        const int floor_slots = std::max(1, min_slots);
+        new_slots = eng->n_slot;
+        while (new_slots > floor_slots && eng->up_bytes_for(eng->up_units_at(new_slots, eng->up_region_lo)) > cache_bytes - deficit) {
+            new_slots--;
+        }
+    } else {
+        const int64_t row_bytes = cache_bytes / (eng->n_slot + 1);
+        if (row_bytes <= 0) {
+            return false;
+        }
+        const int64_t drop_rows = (deficit + row_bytes - 1) / row_bytes;
+        new_slots = (int) std::max<int64_t>(std::max(1, min_slots), (int64_t) eng->n_slot - drop_rows);
     }
-    const int64_t deficit   = need_free_bytes - (int64_t) free_b + slack_bytes;
-    const int64_t drop_rows = (deficit + row_bytes - 1) / row_bytes;
-    const int     new_slots = (int) std::max<int64_t>(std::max(1, min_slots), (int64_t) eng->n_slot - drop_rows);
-    if (new_slots >= eng->n_slot) {
+    if (new_slots >= eng->n_slot && !eng->up_slack()) {
         return true;   // already at the floor: the caller tries the commit anyway
     }
     ggml_backend_synchronize(eng->cuda);   // a graph of the ubatch before this one may still read the cache
@@ -4432,13 +5461,25 @@ bool llama_moe_hybrid_auto_resize_impl(int64_t keep_free_bytes, int64_t safety_b
     size_t free_b = 0, total_b = 0;
     ggml_backend_dev_memory(dev, &free_b, &total_b);
     const int64_t cache_bytes = eng->cache_total_bytes();
-    const int64_t row_bytes   = cache_bytes / (eng->n_slot + 1);
-    if (row_bytes <= 0) {
-        return false;
-    }
     const int64_t room = (int64_t) free_b + cache_bytes - keep_free_bytes - safety_bytes;
-    int64_t slots = room / row_bytes - 1;
-    slots = std::min<int64_t>(slots, std::min<int64_t>(max_slots, eng->n_expert));
+    int64_t slots = 0;
+    if (eng->up_on) {
+        slots = std::min<int64_t>(max_slots, eng->n_expert);
+        while (slots > std::max(1, min_slots)) {
+            const std::vector<int> u = eng->up_units_at((int) slots, eng->up_region_lo);
+            if (eng->up_fits(u) && eng->up_bytes_for(u) <= room) {
+                break;
+            }
+            slots--;
+        }
+    } else {
+        const int64_t row_bytes = cache_bytes / (eng->n_slot + 1);
+        if (row_bytes <= 0) {
+            return false;
+        }
+        slots = room / row_bytes - 1;
+        slots = std::min<int64_t>(slots, std::min<int64_t>(max_slots, eng->n_expert));
+    }
     slots = std::max<int64_t>(slots, std::max(1, min_slots));
     if (slots_before != nullptr) {
         *slots_before = eng->n_slot;
@@ -4449,7 +5490,7 @@ bool llama_moe_hybrid_auto_resize_impl(int64_t keep_free_bytes, int64_t safety_b
     if (slots_after != nullptr) {
         *slots_after = (int) slots;
     }
-    if ((int) slots == eng->n_slot) {
+    if ((int) slots == eng->n_slot && !eng->up_slack()) {
         return true;
     }
     return llama_moe_hybrid_resize_impl((int) slots);
@@ -4619,8 +5660,9 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
     ggml_build_forward_expand(g.gf, weights);
 
     // cache slots for the selected experts (miss -> zero slot) and the host requests for the misses, one mailbox per token
+    // the zero slot a miss points at: the layer's own last slot, or (pool) the top unit, whose index never changes with the cache size
     ggml_tensor * p = ggml_moe_hybrid_publish(ctx0, selected, weights, cur, inp->map, eng->state, ie,
-                                              (int32_t) n_expert, eng->slots_l[(size_t) ie], eng->mb_dev, (int32_t) eng->mb_stride, eng->trace_dev, eng->trace_stride);
+                                              (int32_t) n_expert, eng->up_on ? eng->up_cls(ie).cap - 1 : eng->slots_l[(size_t) ie], eng->mb_dev, (int32_t) eng->mb_stride, eng->trace_dev, eng->trace_stride);
     g.cb(p, "ffn_moe_hybrid_pub", il);
     ggml_build_forward_expand(g.gf, p);
 

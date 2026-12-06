@@ -685,6 +685,7 @@ struct common_params {
     int32_t     hybrid_moe_ram_lock_mib   = -1;   // system memory (MiB) in which the most used experts that are not in video memory stay page-locked, 0 = off; -1 = not given (LLAMA_MOE_HYBRID_RAM_LOCK_MIB, default off)
     int32_t     hybrid_moe_threads        = 0;    // host expert team size (--hybrid-moe-threads): 0 = auto, the physical cores minus one
     bool        hybrid_moe_prefill_free_all = false; // --hybrid-moe-prefill-free-all: a layer-major pass frees the expert cache to its floor before it starts
+    bool        hybrid_moe_pool = false; // --hybrid-moe-pool: the expert cache is one pool of expert units in a reserved address range, mapped and unmapped as it grows and shrinks
     bool        n_threads_set    = false; // -t / LLAMA_ARG_THREADS was given (with --hybrid-moe, -t defaults to 1 otherwise)
     bool        n_ubatch_set     = false; // -ub / LLAMA_ARG_UBATCH was given
     bool        n_batch_set      = false; // -b / LLAMA_ARG_BATCH was given

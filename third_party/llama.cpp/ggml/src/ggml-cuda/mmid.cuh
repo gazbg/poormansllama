@@ -9,6 +9,12 @@ struct ggml_cuda_mm_id_tile_spec {
 };
 static_assert(sizeof(ggml_cuda_mm_id_tile_spec) == 16, "bad ggml_cuda_mm_id_tile_spec size");
 
+struct ggml_tensor;
+
+// T-POOL-04: the expert remap of a quantized expert bank that a layer-major pass bound to a window of the hybrid expert pool: the quantized MUL_MAT_ID kernels (mmvq, mmq) read expert e at
+// expert offset remap[e] from the bank's data (its window unit, or the cache unit that holds it already). nullptr: no remap for this tensor.
+const int32_t * ggml_cuda_expert_remap(const ggml_tensor * bank);
+
 void ggml_cuda_launch_mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,

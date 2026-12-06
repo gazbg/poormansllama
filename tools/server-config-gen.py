@@ -14,9 +14,10 @@ ap.add_argument("--np", default="1", help="--parallel value")
 ap.add_argument("--wrap", action="append", default=[], help="a command prefix (e.g. the compute-sanitizer and its options), one --wrap per word")
 ap.add_argument("--ub", default="512", help="-ub value; 0 omits the flag (the server default, or the --hybrid-moe preset's)")
 ap.add_argument("--batch", default="8192", help="-b value; 0 omits the flag (the server default, or the --lm-prefill preset's)")
+ap.add_argument("--model", default="C:/Models/ALL/other/qwen-3.6/Qwen3.6-35B-A3B-MTP-UD-Q4_K_S.gguf", help="the GGUF file the server loads")
 a = ap.parse_args()
 root = os.getcwd().replace("\\", "/")
-model = "C:/Models/ALL/other/qwen-3.6/Qwen3.6-35B-A3B-MTP-UD-Q4_K_S.gguf"
+model = a.model
 args = ["--model", model, "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", "-c", a.ctx] + ([] if a.batch == "0" else ["-b", a.batch]) + ["-np", a.np] + ([] if a.ub == "0" else ["-ub", a.ub])
 if not a.no_override:
     args += ["-ot", r"blk\..*\.ffn_(gate|up|down|gate_up)_exps\.weight=CPU", "-fit", "off"]

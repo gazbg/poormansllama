@@ -288,6 +288,82 @@ extern "C" GGML_CUDA_EXPORT void ggml_backend_cuda_moe_hybrid_g1_out(ggml_backen
     CUDA_CHECK(cudaGetLastError());
 }
 
+// T-POOL-01: a layer-major pass takes the experts that the expert cache already holds from the card. One launch copies up to GGML_CUDA_GATHER_MAX slices of len bytes each,
+// one block per slice, so that a bank with many resident experts does not turn into hundreds of small copy commands. Exported without touching ggml-cuda.h (see above);
+// the declaration lives in src/llama-layer-streaming.cpp.
+#define GGML_CUDA_GATHER_MAX 128
+
+struct ggml_cuda_gather_args {
+    uint8_t *       dst[GGML_CUDA_GATHER_MAX];
+    const uint8_t * src[GGML_CUDA_GATHER_MAX];
+};
+
+static __global__ void ggml_cuda_gather_slices(const ggml_cuda_gather_args args, const size_t len) {
+    uint8_t *       d = args.dst[blockIdx.x];
+    const uint8_t * s = args.src[blockIdx.x];
+    const uintptr_t mix = (uintptr_t) d | (uintptr_t) s | (uintptr_t) len;
+    if ((mix & 15) == 0) {
+        for (size_t i = threadIdx.x; i < len/16; i += blockDim.x) {
+            ((uint4 *) d)[i] = ((const uint4 *) s)[i];
+        }
+    } else if ((mix & 3) == 0) {
+        for (size_t i = threadIdx.x; i < len/4; i += blockDim.x) {
+            ((uint32_t *) d)[i] = ((const uint32_t *) s)[i];
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < len; i += blockDim.x) {
+            d[i] = s[i];
+        }
+    }
+}
+
+extern "C" GGML_CUDA_EXPORT void ggml_backend_cuda_gather_slices(ggml_backend_t backend, int stream_no, void * const * dsts, const void * const * srcs, size_t len, size_t count) {
+    GGML_ASSERT(ggml_backend_is_cuda(backend) && len > 0);
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    cudaStream_t stream = ctx->stream(ctx->device, stream_no);
+    for (size_t i0 = 0; i0 < count; i0 += GGML_CUDA_GATHER_MAX) {
+        const size_t n = count - i0 < GGML_CUDA_GATHER_MAX ? count - i0 : GGML_CUDA_GATHER_MAX;
+        ggml_cuda_gather_args args = {};
+        for (size_t i = 0; i < n; ++i) {
+            args.dst[i] = (uint8_t *) dsts[i0 + i];
+            args.src[i] = (const uint8_t *) srcs[i0 + i];
+        }
+        ggml_cuda_gather_slices<<<(unsigned) n, 256, 0, stream>>>(args, len);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+// T-POOL-04: writes the expert remap of one window slot (mmid.cuh) on a staging stream, so that the new values are ordered like the slot's copies. The values travel as kernel
+// arguments: no host buffer has to outlive the launch. The declaration lives in src/llama-layer-streaming.cpp.
+#define GGML_CUDA_REMAP_CHUNK 256
+
+struct ggml_cuda_remap_chunk {
+    int32_t v[GGML_CUDA_REMAP_CHUNK];
+};
+
+static __global__ void ggml_cuda_write_remap(const ggml_cuda_remap_chunk c, int32_t * dst, const int n) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        dst[i] = c.v[i];
+    }
+}
+
+extern "C" GGML_CUDA_EXPORT void ggml_backend_cuda_write_expert_remap(ggml_backend_t backend, int stream_no, int32_t * dst, const int32_t * values, int n) {
+    GGML_ASSERT(ggml_backend_is_cuda(backend) && dst != nullptr && n > 0);
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    cudaStream_t stream = ctx->stream(ctx->device, stream_no);
+    for (int i0 = 0; i0 < n; i0 += GGML_CUDA_REMAP_CHUNK) {
+        const int m = n - i0 < GGML_CUDA_REMAP_CHUNK ? n - i0 : GGML_CUDA_REMAP_CHUNK;
+        ggml_cuda_remap_chunk c = {};
+        for (int i = 0; i < m; ++i) {
+            c.v[i] = values[i0 + i];
+        }
+        ggml_cuda_write_remap<<<1, 256, 0, stream>>>(c, dst + i0, m);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
 static char * moe_hybrid_mailbox(const ggml_tensor * pub) {
     uint64_t p;
     memcpy(&p, (const int32_t *) pub->op_params + 4, sizeof(p));

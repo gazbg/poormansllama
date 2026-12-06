@@ -223,6 +223,54 @@ int main() {
         CHECK(faults(p2.base(0, 0) + 2 * SLICE), "a rolled-back slice must fault");
     }
 
+    // exclusive tiers: put makes a slice resident from memory (evicting if needed), drop gives it back, compare checks bytes against the file
+    {
+        llama_expert_pool p3;
+        llama_expert_pool::config c3 = cfg;
+        c3.capacity_bytes = per_expert * 3;
+        std::string e3;
+        CHECK(p3.open({ path }, N_LAYER, N_EXPERT, banks, c3, e3), "open put pool: %s", e3.c_str());
+        auto bytes_of = [&](int layer, int e, std::vector<std::vector<char>> & v, const void * (&src)[3]) {
+            v.assign(3, std::vector<char>((size_t) SLICE));
+            for (int k = 0; k < 3; ++k) {
+                const uint64_t off = banks[(size_t) layer][(size_t) k].offset + (uint64_t) e * SLICE;
+                for (uint64_t i = 0; i < SLICE; ++i) v[(size_t) k][(size_t) i] = (char) byte_at(off + i);
+                src[k] = v[(size_t) k].data();
+            }
+        };
+        std::vector<std::vector<char>> va, vb;
+        const void * sa[3];
+        const void * sb[3];
+        bytes_of(1, 4, va, sa);
+        CHECK(p3.put(1, 4, sa, e3), "put: %s", e3.c_str());
+        CHECK(p3.resident(1, 4) && slice_ok(p3, banks, 1, 4), "a put slice is not resident and byte-exact");
+        CHECK(p3.put(1, 4, sa, e3) && p3.get_stats().put_resident == 1 && p3.get_stats().puts == 1, "a second put must leave the slice");
+        bool same = false;
+        CHECK(p3.compare(1, 4, sa, same, e3) && same, "compare of the right bytes: %s", e3.c_str());
+        bytes_of(1, 5, vb, sb);
+        CHECK(p3.compare(1, 4, sb, same, e3) && !same, "compare of wrong bytes must differ");
+        // the neighbour shares a boundary page: dropping 5 leaves 4 intact
+        CHECK(p3.put(1, 5, sb, e3) && p3.drop(1, 5), "put and drop the neighbour: %s", e3.c_str());
+        CHECK(!p3.resident(1, 5) && slice_ok(p3, banks, 1, 4), "drop of the neighbour damaged the slice that stays");
+        CHECK(faults(p3.base(1, 0) + 5 * SLICE + 50000), "a dropped slice must fault");
+        CHECK(!p3.drop(1, 5), "a second drop must report false");
+        const int32_t pin[] = { 4 };
+        CHECK(p3.acquire(1, pin, 1, e3), "pin: %s", e3.c_str());
+        CHECK(!p3.drop(1, 4) && p3.resident(1, 4), "a pinned slice must not be dropped");
+        p3.release(1, pin, 1);
+        CHECK(p3.drop(1, 4), "drop after release");
+        CHECK(p3.get_stats().resident_bytes == 0 && p3.get_stats().committed_bytes == 0 && p3.get_stats().drops == 2, "stats after the drops: resident %llu committed %llu",
+              (unsigned long long) p3.get_stats().resident_bytes, (unsigned long long) p3.get_stats().committed_bytes);
+        // a put into a full pool evicts the least recently used slice
+        for (int e = 0; e < 4; ++e) {
+            std::vector<std::vector<char>> v;
+            const void * s[3];
+            bytes_of(0, e, v, s);
+            CHECK(p3.put(0, e, s, e3), "fill put %d: %s", e, e3.c_str());
+        }
+        CHECK(!p3.resident(0, 0) && p3.resident(0, 3) && p3.get_stats().evictions == 1, "put must evict the least recently used slice");
+    }
+
     // invalid requests
     {
         const int32_t bad[] = { 12 };

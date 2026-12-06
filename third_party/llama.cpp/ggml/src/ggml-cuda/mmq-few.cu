@@ -2,6 +2,7 @@
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "mmvq.cuh"
+#include "mmid.cuh"
 #include "quantize.cuh"
 #include "vecdotq.cuh"
 
@@ -1651,6 +1652,10 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 }
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
+    // an expert bank with a remap (mmid.cuh) needs the kernels that read through it: MMVQ and MMQ
+    if (ids && ggml_cuda_expert_remap(src0) != nullptr) {
+        return false;
+    }
     // MUL_MAT_ID with repeated ids (the hybrid MoE cache's zero slot): quantize_mmq_few_id_q8_1 keeps one entry per (expert, token)
     if (ids && ((const int32_t *) dst->op_params)[GGML_MOE_HYBRID_ID_FLAG_IDX] == GGML_MOE_HYBRID_ID_FLAG_DUP) {
         return false;
