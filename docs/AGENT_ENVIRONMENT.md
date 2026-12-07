@@ -1388,6 +1388,9 @@ The owner normally runs `llama-server` with a q8_0 KV cache (`-ctk q8_0 -ctv q8_
 Use these in commands and test arms unless a task says otherwise. They are not the code defaults (f16 KV, `-fitt` 1024), so state
 the values next to any number measured with others.
 
+Use case (owner, 2026-12-07): an AI server for agentic coding, with many turns on a growing conversation and no one-off long
+prompts. Keep context checkpoints on, and judge settings by request time over a multi-turn session, not by cold-prompt tok/s.
+
 ## Canonical Build Commands
 
 All commands run from the workspace root in Git Bash.
