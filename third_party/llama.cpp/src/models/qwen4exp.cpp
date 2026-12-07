@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -752,7 +753,11 @@ public:
             };
             put(pool_cells,    captured->pool_cells.data(),    captured->pool_cells.size()*sizeof(int32_t));
             put(pool_idxs,     captured->pool_idxs.data(),     captured->pool_idxs.size()*sizeof(int32_t));
-            put(pool_mask,     captured->pool_mask.data(),     captured->pool_mask.size()*sizeof(ggml_fp16_t));
+            if (pool_mask->type == GGML_TYPE_I32) {
+                put(pool_mask, captured->pool_range.data(),    captured->pool_range.size()*sizeof(int32_t));
+            } else {
+                put(pool_mask, captured->pool_mask.data(),     captured->pool_mask.size()*sizeof(ggml_fp16_t));
+            }
             put(tail_idxs,     captured->tail_idxs.data(),     captured->tail_idxs.size()*sizeof(int32_t));
             put(new_pool_idxs, captured->new_pool_idxs.data(), captured->new_pool_idxs.size()*sizeof(int32_t));
             put(new_pool_rep,  captured->new_pool_rep.data(),  captured->new_pool_rep.size()*sizeof(int64_t));
@@ -818,7 +823,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    // a pass piece takes the visible pool range of every token: the mask of one chunk grows with the context to hundreds of MB, and every attention layer would upload it again
+    const bool by_range = lm != nullptr && !lm->kpool->pool_range.empty();
+    inp->pool_mask  = by_range ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) : ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
@@ -1701,7 +1708,10 @@ bool llm_graph_qwen4exp_capture_kpool(const llama_memory_context_i * mctx, const
 
     ggml_tensor * pool_cells    = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_pool);
     ggml_tensor * pool_idxs     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, kpool, n_pool);
-    ggml_tensor * pool_mask     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, n_pool, n_tokens);
+    // LLAMA_LM_KPOOL_RANGE=0: capture the dense mask, as the ordinary path builds it
+    const char * env_range = getenv("LLAMA_LM_KPOOL_RANGE");
+    const bool by_range = env_range == nullptr || atoi(env_range) != 0;
+    ggml_tensor * pool_mask     = by_range ? ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 2, n_tokens) : ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, n_pool, n_tokens);
     ggml_tensor * tail_idxs     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_tensor * new_pool_idxs = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, kpool, n_new);
     ggml_tensor * new_pool_rep  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_new);
@@ -1720,7 +1730,13 @@ bool llm_graph_qwen4exp_capture_kpool(const llama_memory_context_i * mctx, const
     };
     take(pool_cells,    out.pool_cells);
     take(pool_idxs,     out.pool_idxs);
-    take(pool_mask,     out.pool_mask);
+    out.pool_mask.clear();
+    out.pool_range.clear();
+    if (by_range) {
+        take(pool_mask, out.pool_range);
+    } else {
+        take(pool_mask, out.pool_mask);
+    }
     take(tail_idxs,     out.tail_idxs);
     take(new_pool_idxs, out.new_pool_idxs);
     take(new_pool_rep,  out.new_pool_rep);
