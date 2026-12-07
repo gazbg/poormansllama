@@ -75,6 +75,9 @@ public:
     // G42: >= 0 makes state_write record this position for the cell (a snapshot taken inside a layer-major pass is written as the state of an earlier position)
     llama_pos state_pos_override = -1;
 
+    // >= 0 makes state_write record this pending token count for the cell (rs_replay, the same snapshots)
+    int64_t state_pend_override = -1;
+
     // number of recurrent-state snapshots per seq for rollback; tensors are widened to (1 + n_rs_seq) groups
     uint32_t n_rs_seq = 0;
 
@@ -209,6 +212,7 @@ public:
     bool     get_rs_replay() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
+    void     lm_freeze_rs_rep() const; // layer-major pass: it applies all chunks first, so each context keeps its own counts
 
 private:
     const llama_memory_status status;
@@ -225,4 +229,6 @@ private:
     //
 
     const bool is_full = false;
+
+    mutable std::vector<uint32_t> lm_rs_rep; // set by lm_freeze_rs_rep(), empty: read the cells
 };

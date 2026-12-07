@@ -13,7 +13,7 @@
 // model must be on the device for every layer, whatever the placement of its weights (-ngl 99 with the host layers placed by tensor overrides).
 //
 // What it does NOT do (the batch then takes the ordinary decode path): several sequences in one batch, embeddings / backend samplers / MTP, logits for other than the last token, a KV cache whose
-// cells are not laid out cell == position (the implicit causal mask of the flash attention kernel needs that). A context with rollback snapshots (n_rs_seq > 0, MTP) is run in the plain mode.
+// cells are not laid out cell == position (the implicit causal mask of the flash attention kernel needs that). A context with rollback snapshots (n_rs_seq > 0, MTP) is run in the plain mode, an rs_replay one keeps its rollback and runs the replay graphs.
 
 #include "llama-hybrid.h"
 
@@ -1607,6 +1607,11 @@ __declspec(dllimport)
 bool ggml_backend_cuda_peer_copy(void * dst, int dst_dev, const void * src, int src_dev, size_t nbytes);
 }
 
+// the tensors of recurrent layer il with one row per cell: r, s and, with rs_replay, the pending gdn inputs (null otherwise)
+static std::array<ggml_tensor *, 5> lm_rs_rows(const llama_memory_recurrent_context * rc, int il) {
+    return { rc->get_r_l(il), rc->get_s_l(il), rc->get_spk_l(il), rc->get_spv_l(il), rc->get_spgb_l(il) };
+}
+
 // copy n_rows rows (row = nb[1] bytes, a KV cell or a recurrent cell) of one tensor into another, through host memory
 static void lm_copy_rows(ggml_tensor * src, int64_t src_row, ggml_tensor * dst, int64_t dst_row, int64_t n_rows, std::vector<uint8_t> & stage) {
     const size_t rb = src->nb[1];
@@ -1758,6 +1763,11 @@ bool llama_context::lm_set_peer(llama_context * follower, int32_t min_tokens) {
     if (follower == nullptr || follower == this || lm_state == nullptr || follower->lm_state == nullptr || lm_follower) {
         return false;
     }
+    // the recurrent rows go from one card to the other as they are: with rs_replay both contexts need the same layout
+    if (follower->cparams.rs_replay != cparams.rs_replay || (cparams.rs_replay && follower->cparams.n_rs_seq != cparams.n_rs_seq)) {
+        LLAMA_LOG_ERROR("%s: lm-prefill: the two contexts have different recurrent state layouts (n_rs_seq %u and %u)\n", __func__, cparams.n_rs_seq, follower->cparams.n_rs_seq);
+        return false;
+    }
     auto & S = *lm_state;
     follower->lm_follower = true;
     // H102: the follower's banks are the leader's bytes, already page-locked (portable) by the hybrid engine: read them there instead of page-locking the follower's own mapping bank by bank
@@ -1898,6 +1908,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
 
     // A context with rollback snapshots (MTP, n_rs_seq > 0) keeps the state in (1 + n_rs_seq) planes and builds the snapshot-writing graph. The pass writes plane 0 with the plain graph
     // and splits its chunks without the keep-tail rule, so the graphs and the memory see n_rs_seq == 0 until the pass is over (the plan checked that the seq stands in plane 0).
+    // rs_replay (delta-net archs) has one plane, but another row layout and no plain graph with rollback: the pass keeps n_rs_seq, runs the replay graphs and takes the pending rows with the state.
     const lm_mem_t lmem = lm_mem_of(memory.get());
 
     // T-DV-08: the context resolved V4.1's fused HC ops against the stock placement. With every layer in host memory (crowded mode) the reserve put them on the CPU and turned
@@ -1916,6 +1927,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         fused_guard.post = cparams.fused_dsv4_hc_post;
         cparams.fused_dsv4_hc_pre = cparams.fused_dsv4_hc_comb = cparams.fused_dsv4_hc_post = true;
     }
+    const bool     rs_replay = cparams.rs_replay && lmem.recr != nullptr;
     uint32_t       rs_dummy = 0;      // a memory without a recurrent cache (flint) has no snapshot count to make plain
     struct rs_plain_t {
         uint32_t * cp;
@@ -1924,7 +1936,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         uint32_t   mem0;
         rs_plain_t(uint32_t * cp, uint32_t * mem) : cp(cp), mem(mem), cp0(*cp), mem0(*mem) { *cp = 0; *mem = 0; }
         ~rs_plain_t() { *cp = cp0; *mem = mem0; }
-    } rs_plain { &cparams.n_rs_seq, lmem.recr != nullptr ? &lmem.recr->n_rs_seq : &rs_dummy };
+    } rs_plain { rs_replay ? &rs_dummy : &cparams.n_rs_seq, !rs_replay && lmem.recr != nullptr ? &lmem.recr->n_rs_seq : &rs_dummy };
 
     // the outputs the ordinary decode would reserve (and reset), before anything is changed
     if (output_reserve(n_outputs_all) < n_outputs_all || (n_outputs_all > 0 && logits.data == nullptr)) {
@@ -2105,6 +2117,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
     // G42: the recurrent state at the plan's cuts: rows copied to the host when the chunk that ends at a cut has gone through a recurrent layer
     struct snap_rows_t {
         std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> rows;
+        uint32_t rs_pend = 0;   // rs_replay: the pending tokens at the cut
     };
     std::vector<snap_rows_t> snap_rows(pl.snap_chunk.size());
     std::vector<int>         snap_of_chunk((size_t) n_chunks, -1);
@@ -2394,9 +2407,11 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         auto * mh = static_cast<llama_memory_hybrid *>(memory.get());
         if (hparams.is_recr(il)) {
             const auto * fr = static_cast<const llama_memory_hybrid_context *>(chunks[(size_t) kc].mctx.get())->get_recr();
-            for (int k = 0; k < 2; ++k) {
-                ggml_tensor * src = k == 0 ? link->lead_rc->get_r_l(il) : link->lead_rc->get_s_l(il);
-                ggml_tensor * dst = k == 0 ? fr->get_r_l(il) : fr->get_s_l(il);
+            const auto from = lm_rs_rows(link->lead_rc, il);
+            const auto to   = lm_rs_rows(fr, il);
+            for (size_t k = 0; k < from.size(); ++k) {
+                ggml_tensor * src = from[k];
+                ggml_tensor * dst = to[k];
                 if (src != nullptr && dst != nullptr) {
                     lm_copy_rows(src, (int64_t) link->lead_rc->get_head(), dst, (int64_t) fr->get_head(), 1, peer_stage);
                 }
@@ -2425,9 +2440,11 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             if (!hparams.is_recr(il) || (ilv_run && owner_leader(il))) {
                 continue;
             }
-            for (int k = 0; k < 2; ++k) {
-                ggml_tensor * src = k == 0 ? fr->get_r_l(il) : fr->get_s_l(il);
-                ggml_tensor * dst = k == 0 ? link->lead_rc->get_r_l(il) : link->lead_rc->get_s_l(il);
+            const auto from = lm_rs_rows(fr, il);
+            const auto to   = lm_rs_rows(link->lead_rc, il);
+            for (size_t k = 0; k < from.size(); ++k) {
+                ggml_tensor * src = from[k];
+                ggml_tensor * dst = to[k];
                 if (src != nullptr && dst != nullptr) {
                     lm_copy_rows(src, (int64_t) fr->get_head(), dst, (int64_t) link->lead_rc->get_head(), 1, peer_stage);
                 }
@@ -2667,7 +2684,12 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             }
             const int64_t su_a0 = ggml_time_us();
             force_guard.kv->lm_force(pl.c0 + pl.n_old + chunk_t0[c]);
+            // the chunk is one ubatch: no keep-tail split here. apply() needs the real n_rs_seq again for the pending count (rs_replay)
+            const uint32_t n_rs_mem = rs_replay ? std::exchange(lmem.recr->n_rs_seq, 0) : 0;
             auto vmctx = memory->init_batch(vballoc, n_c, output_all);
+            if (rs_replay) {
+                lmem.recr->n_rs_seq = n_rs_mem;
+            }
             if (!vmctx || vmctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
                 return fail("the memory could not take a chunk", 1);
             }
@@ -2676,6 +2698,13 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                 return fail("the memory could not apply a chunk", -3);
             }
             su_apply += (double) (ggml_time_us() - su_a0);
+            if (rs_replay) {
+                const auto * rc = static_cast<const llama_memory_hybrid_context *>(vmctx.get())->get_recr();
+                rc->lm_freeze_rs_rep();
+                if (snap_of_chunk[(size_t) c] >= 0) {
+                    snap_rows[(size_t) snap_of_chunk[(size_t) c]].rs_pend = lmem.recr->cells[rc->get_head()].rs_pend;
+                }
+            }
 
             if (lmem.swa != nullptr) {
                 // the window mask of this chunk, from the cell metadata as it stands right now (this chunk is applied and no later one is: exactly the state the ordinary path's graph for this ubatch sees),
@@ -2781,7 +2810,10 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                             continue;
                         }
                         // qwen4exp: a PLE layer has a second convolution history (p), in the same cells
-                        for (ggml_tensor * t : { rc->get_r_l(il), rc->get_s_l(il), model.arch == LLM_ARCH_QWEN4EXP && hparams.is_ple(il) ? rc->get_p_l(il) : nullptr }) {
+                        const auto rows = lm_rs_rows(rc, il);
+                        std::vector<ggml_tensor *> state(rows.begin(), rows.end());
+                        state.push_back(model.arch == LLM_ARCH_QWEN4EXP && hparams.is_ple(il) ? rc->get_p_l(il) : nullptr);
+                        for (ggml_tensor * t : state) {
                             if (t == nullptr) {
                                 continue;
                             }
@@ -3096,7 +3128,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                         const uint32_t hd = rcs->get_head();
                         auto & sr = snap_rows[(size_t) snap_of_chunk[(size_t) c]];
                         int kind = 0;
-                        for (ggml_tensor * t : { rcs->get_r_l(il), rcs->get_s_l(il) }) {
+                        for (ggml_tensor * t : lm_rs_rows(rcs, il)) {
                             const int this_kind = kind++;
                             if (t == nullptr) {
                                 continue;
@@ -3325,7 +3357,9 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             // H107/H108: the rows the follower took at the cuts (its recurrent layers in the interleave, every layer of its chunks in the split), onto this memory's tensors of the same layers
             for (size_t k = 0; k < snap_rows.size() && k < link->fol_snap.size(); ++k) {
                 for (auto & fr : link->fol_snap[k]) {
-                    ggml_tensor * t = fr.kind == 0 ? mr->r_l[(size_t) fr.il] : mr->s_l[(size_t) fr.il];
+                    const size_t  il_s = (size_t) fr.il;
+                    ggml_tensor * of_kind[] = { mr->r_l[il_s], mr->s_l[il_s], mr->spk_l[il_s], mr->spv_l[il_s], mr->spgb_l[il_s] };   // the order of lm_rs_rows
+                    ggml_tensor * t = of_kind[fr.kind];
                     if (t == nullptr || fr.bytes.size() != (size_t) t->nb[1]) {
                         snap_ok = false;
                         break;
@@ -3348,6 +3382,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
             io.write(&k_lm_io_magic, sizeof(k_lm_io_magic));
             io.write(&pl.seq, sizeof(pl.seq));
             mr->state_pos_override = pl.pos0 + pl.snap_cuts[k] - 1;
+            mr->state_pend_override = rs_replay ? (int64_t) snap_rows[k].rs_pend : -1;
             try {
                 mr->state_write(io, pl.seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             } catch (const std::exception & e) {
@@ -3355,6 +3390,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                 snap_ok = false;
             }
             mr->state_pos_override = -1;
+            mr->state_pend_override = -1;
             if (snap_ok) {
                 if (lm_log_on()) {
                     static const bool hash_on = getenv("LLAMA_LM_HASH") != nullptr;     // a byte loop over 63 MiB: ~100 ms, never in a timing run
@@ -3524,7 +3560,7 @@ bool llama_context::lm_prearm(llama_seq_id seq, int64_t n_tokens) {
         return false;     // a pass is running
     }
     // H106: rollback snapshots (MTP, n_rs_seq > 0) are no reason to refuse: the pass runs the plain graphs on plane 0 (its plan declines a sequence that stands elsewhere), and a recurrent blob
-    // holds the one plane the sequence stands in, so the blobs it keeps are the ones the live state would give
+    // holds the one plane the sequence stands in, so the blobs it keeps are the ones the live state would give. An rs_replay blob also holds the pending rows and their count at the cut.
     if (cparams.embeddings || cparams.embeddings_nextn || !sampling.samplers.empty() || !cparams.causal_attn || !cparams.flash_attn ||
         cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || layer_streaming != nullptr) {
         return false;

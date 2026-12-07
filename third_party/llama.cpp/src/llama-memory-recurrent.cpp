@@ -972,7 +972,8 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
             }
 
             if (rs_replay) {
-                io.write(&cell.rs_pend, sizeof(cell.rs_pend));
+                const uint32_t rs_pend = state_pend_override >= 0 ? (uint32_t) state_pend_override : cell.rs_pend;
+                io.write(&rs_pend, sizeof(rs_pend));
             }
         }
     }
@@ -1515,7 +1516,18 @@ bool llama_memory_recurrent_context::get_rs_snapshots() const {
 }
 
 uint32_t llama_memory_recurrent_context::get_rs_rep(int i) const {
+    if ((size_t) i < lm_rs_rep.size()) {
+        return lm_rs_rep[i];
+    }
     return is_full ? 0 : mem->cells[i + mem->head].rs_rep;
+}
+
+void llama_memory_recurrent_context::lm_freeze_rs_rep() const {
+    std::vector<uint32_t> rep(get_n_rs());
+    for (uint32_t i = 0; i < rep.size(); ++i) {
+        rep[i] = mem->cells[mem->head + i].rs_rep;
+    }
+    lm_rs_rep = std::move(rep);
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {
