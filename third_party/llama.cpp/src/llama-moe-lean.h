@@ -66,7 +66,7 @@ inline uint64_t tsc_now(unsigned * cpu) {
 #endif
 }
 
-constexpr int MAX_M  = 8; // experts per request (n_expert_used)
+constexpr int MAX_M  = 12; // experts per request (n_expert_used); was 8 until Laguna (10 per token, plan 12.33): above MAX_M an expert's pair index r*MAX_M + e aliased the next row slot, so experts 8 and 9 read the wrong activation row. u_pair is a uint8_t: MAX_R*MAX_M must stay below 256
 constexpr int MAX_PF = 4; // experts prefetched per request
 constexpr int MAX_R  = 4; // token rows per job
 constexpr int MAX_U  = MAX_R*MAX_M;
@@ -93,6 +93,7 @@ inline bank bank_of(const ggml_tensor * t) {
 
 struct layer_banks {
     bank up, gate, down;
+    float swiglu_limit = 0.0f;   // > 0: the clamped SwiGLU of the model (DeepSeek V4.1: 10.0), applied as the stock graph's GGML_GLU_OP_SWIGLU_CLAMP does; 0 = the plain SwiGLU
 };
 
 struct row {
@@ -286,6 +287,13 @@ public:
             cur_.rows[0] = { j.m, j.ids, j.w, j.x, j.y };
         }
         cur_.nr  = std::min(cur_.nr, MAX_R);
+        for (int r = 0; r < cur_.nr; ++r) {
+            if (cur_.rows[r].m < 0 || cur_.rows[r].m > MAX_M) {
+                // an expert beyond MAX_M would alias the next row's pair slot (r*MAX_M + e) and give a silently wrong sum (plan 12.33)
+                std::fprintf(stderr, "moe_lean: a request of %d experts exceeds MAX_M %d\n", cur_.rows[r].m, MAX_M);
+                std::abort();
+            }
+        }
         cur_.n_u = 0;
         for (int r = 0; r < cur_.nr; ++r) {
             for (int e = 0; e < cur_.rows[r].m; ++e) {
@@ -615,7 +623,11 @@ private:
         for (int r = 0; r < j.nr; ++r) {
             for (int e = 0; e < j.rows[r].m; ++e) {
                 const size_t p = (size_t) (r*MAX_M + e);
-                ggml_cpu_swiglu_f32((int) n_ff, tc.act.data() + p*n_ff, gate_.data() + p*n_ff, up_.data() + p*n_ff);
+                if (lb.swiglu_limit > 0.0f) {
+                    ggml_cpu_swiglu_clamp_f32((int) n_ff, tc.act.data() + p*n_ff, gate_.data() + p*n_ff, up_.data() + p*n_ff, lb.swiglu_limit);
+                } else {
+                    ggml_cpu_swiglu_f32((int) n_ff, tc.act.data() + p*n_ff, gate_.data() + p*n_ff, up_.data() + p*n_ff);
+                }
                 q_a(tc.act.data() + p*n_ff, tc.actq.p + p*arow, n_ff);
             }
         }

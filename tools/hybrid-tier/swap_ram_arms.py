@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Decode arms for the RAM-tier swap on a model larger than RAM: one llama-server session per arm.
+
+  python tools/hybrid-tier/swap_ram_arms.py run --exe EXE --model GGUF --out DIR --order T,P,S,S,P,T   (under tools/with-gpu-lock.ps1)
+  python tools/hybrid-tier/swap_ram_arms.py table --out DIR
+  python tools/hybrid-tier/swap_ram_arms.py paging --out DIR      where the disk reads of each decode request come from
+
+Arms: T = today (experts read through the file mapping), P = engine-owned RAM expert pool (experts stay in RAM while
+in VRAM), S = pool with swapping (RAM holds only experts that are not in VRAM; an evicted expert is copied back),
+SV = S with every copied-back expert and every published slot compared with the model file (exactness, no timing),
+C = stock decode with the experts on the CPU (--cpu-moe -fit off), no hybrid engine,
+N = T with the whole expert set page-locked (LLAMA_MOE_HYBRID_PIN_MIB=--pin-mib),
+Q = T with a q8_0 KV cache, K = C with a q8_0 KV cache.
+Each session: one warm-up request, then the measured ones. Per request the prompt is evaluated first (n_predict 0) and
+the decode request reuses it, so its disk reads are those of decoding. Disk bytes are the machine's physical-disk read
+counter. stdlib only.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+PROMPTS = [
+    "Write a detailed explanation of how a four-stroke engine works, covering the camshaft and the crankshaft.",
+    "Write a thread-safe LRU cache in C++17 with time-based expiry and explain every design choice.",
+    "Tell a long story about a lighthouse keeper who finds a letter dated fifty years in the future.",
+    "Prove that the sum of the first n squares is n(n+1)(2n+1)/6 and show every step of the induction.",
+]
+
+
+def disk_read_bytes():
+    cmd = "(Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter \"Name='_Total'\").DiskReadBytesPersec"
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=60).stdout.strip()
+    return int(out)
+
+
+def config(a, arm, d):
+    args = ["-m", a.model, "-c", str(a.ctx), "-np", "1", "-fa", "on", "--swa-full", "--ctx-checkpoints", "0", "--cache-ram", "0"]
+    args += ["--cpu-moe", "-ngl", "99", "-fit", "off"] if arm in ("C", "K") else ["--hybrid-moe", "-fitt", str(a.fitt)]
+    if arm in ("Q", "K"):
+        args += ["-ctk", "q8_0", "-ctv", "q8_0"]
+    args += [x for e in a.extra for x in e.split()]
+    env = {"LLAMA_MOE_HYBRID_LOG": os.path.join(d, "hybrid.jsonl")}
+    if arm == "N":
+        env["LLAMA_MOE_HYBRID_PIN_MIB"] = str(a.pin_mib)
+    if arm not in ("T", "C", "N", "Q", "K"):
+        env["LLAMA_MOE_HYBRID_POOL_MIB"] = str(a.pool_mib)
+        env["LLAMA_HYBRID_TRIM_AVAIL_MIB"] = "0"       # a trim would page the pool out
+    if arm in ("S", "SV"):
+        env["LLAMA_MOE_HYBRID_SWAP"] = "1"
+    if arm == "SV":
+        env["LLAMA_MOE_HYBRID_SWAP_VERIFY"] = "1"
+        env["LLAMA_MOE_HYBRID_PUBLISH_VERIFY"] = "1"
+    env.update(dict(kv.split("=", 1) for kv in a.env))
+    return {"exe": os.path.abspath(a.exe), "args": args, "env": env}
+
+
+def last_log(d):
+    last = None
+    p = os.path.join(d, "hybrid.jsonl")
+    if os.path.exists(p):
+        for line in open(p, encoding="utf-8", errors="replace"):
+            if line.startswith('{"t":'):
+                try:
+                    last = json.loads(line)
+                except ValueError:
+                    pass
+    return last
+
+
+def run(a):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from server_mt import Server
+    import win_paging_counters as wpc
+
+    os.environ.setdefault("SERVER_GRACEFUL_STOP", "0")
+    q = wpc.idle_check()
+    print("machine before the first arm: reads %.0f MB/s, system cache %.1f GB, available %.1f GB" % (q["read_mb_s"], q["system_cache_gb"], q["available_gb"]), flush=True)
+    if not a.allow_noisy and (q["read_mb_s"] > 50 or q["system_cache_gb"] > 8):
+        print("REFUSED: something else is reading or holds the file cache; arms would not be comparable (--allow-noisy overrides)")
+        return 3
+    seen = {}
+    for arm in a.order.split(","):
+        seen[arm] = seen.get(arm, 0) + 1
+        d = os.path.abspath(os.path.join(a.out, "%s%d" % (arm, seen[arm])))
+        os.makedirs(d, exist_ok=True)
+        for f in ("hybrid.jsonl", "result.json", "server.log"):
+            if os.path.exists(os.path.join(d, f)):
+                os.remove(os.path.join(d, f))
+        srv = Server(config(a, arm, d), d, a.port)
+        res = {"arm": arm, "requests": []}
+        sampler = None
+        try:
+            t0 = time.time()
+            srv.start(ready_timeout=1800)
+            res["start_s"] = time.time() - t0
+            sampler = wpc.Sampler(srv.proc.pid, os.path.join(d, "counters.jsonl"))
+            sampler.start()
+            prefix = ""
+            if a.prefix_file:
+                prefix = open(a.prefix_file, encoding="utf-8", errors="replace").read()
+                prefix = (prefix[: a.prefix_chars] if a.prefix_chars else prefix) + "\n\n"
+            prompts = PROMPTS[: a.requests + 1]
+            if a.prompt_file:
+                prompts = [open(a.prompt_file, encoding="utf-8", errors="replace").read()] * (a.requests + 1)
+            for i, text in enumerate(prompts):
+                text = text if a.prompt_file else prefix + text
+                body = {"prompt": text, "n_predict": 0, "cache_prompt": True, "temperature": 0.0}
+                prompt_ms, prompt_n, cache_n = 0.0, None, None
+                if not a.no_prompt_request:
+                    st, js = srv.api("/completion", body)
+                    if st != 200:
+                        raise RuntimeError("prompt request %d: status %s %s" % (i, st, js))
+                    prompt_ms = js.get("timings", {}).get("prompt_ms", 0.0)
+                    prompt_n, cache_n = js.get("timings", {}).get("prompt_n"), js.get("timings", {}).get("cache_n")
+                before, log0 = disk_read_bytes(), last_log(d)
+                c0 = wpc.snapshot(srv.proc.pid)
+                body["n_predict"] = a.tokens
+                body["ignore_eos"] = True
+                st, js = srv.api("/completion", body)
+                if st != 200:
+                    raise RuntimeError("decode request %d: status %s %s" % (i, st, js))
+                c1 = wpc.snapshot(srv.proc.pid)
+                after, log1 = disk_read_bytes(), last_log(d)
+                tm = js.get("timings", {})
+                r = {"warmup": i == 0 and not a.no_warmup, "prompt_ms": prompt_ms, "prompt_n": prompt_n, "cache_n": cache_n, "predicted_n": tm.get("predicted_n"), "predicted_ms": tm.get("predicted_ms"),
+                     "decode_prompt_n": tm.get("prompt_n"), "decode_prompt_ms": tm.get("prompt_ms"), "decode_cache_n": tm.get("cache_n"), "disk_gb": (after - before) / 1e9, "log_before": log0, "log_after": log1, "counters_before": c0, "counters_after": c1,
+                     "text": js.get("content", "")}
+                res["requests"].append(r)
+                print("%-3s req %d%s: prompt %s new + %s cached in %.1f s, decode request reprocessed %s, %s tokens in %.1f s = %.2f tok/s, disk read %.2f GB" % (
+                    arm, i, " (warm-up)" if r["warmup"] else "", prompt_n, cache_n, prompt_ms / 1e3, r["decode_prompt_n"], r["predicted_n"], r["predicted_ms"] / 1e3,
+                    1e3 * r["predicted_n"] / r["predicted_ms"], r["disk_gb"]), flush=True)
+                json.dump(res, open(os.path.join(d, "result.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+        finally:
+            if sampler:
+                sampler.stop()
+            srv.stop()
+    return 0
+
+
+def table(a):
+    arms = {}
+    for name in sorted(os.listdir(a.out)):
+        p = os.path.join(a.out, name, "result.json")
+        if os.path.exists(p):
+            res = json.load(open(p, encoding="utf-8"))
+            arms.setdefault(res["arm"], []).append((name, res))
+    med = lambda v: sorted(v)[len(v) // 2] if len(v) % 2 else sum(sorted(v)[len(v) // 2 - 1: len(v) // 2 + 1]) / 2
+    print("%-4s %9s %12s %16s" % ("arm", "requests", "ms/token", "disk MB/token"))
+    for arm, runs in arms.items():
+        reqs = [r for _, res in runs for r in res["requests"] if not r["warmup"]]
+        if not reqs:
+            continue
+        ms = med([r["predicted_ms"] / r["predicted_n"] for r in reqs])
+        mb = med([1e3 * r["disk_gb"] / r["predicted_n"] for r in reqs])
+        print("%-4s %9d %12.2f %16.2f" % (arm, len(reqs), ms, mb))
+        for name, res in runs:
+            print("     %-4s %s" % (name, "  ".join("%.1f ms %.1f MB" % (r["predicted_ms"] / r["predicted_n"], 1e3 * r["disk_gb"] / r["predicted_n"])
+                                                    for r in res["requests"] if not r["warmup"])))
+    names = {n: res for runs in arms.values() for n, res in runs}
+    ref = next((res for n, res in names.items() if res["arm"] == "P"), None)
+    if ref:
+        for n, res in names.items():
+            same = [x["text"] == y["text"] for x, y in zip(ref["requests"], res["requests"])]
+            print("text of %-4s equals the first P session in %d of %d requests" % (n, sum(same), len(same)))
+    return 0
+
+
+def paging(a):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import win_paging_counters as wpc
+    print("GB per decode request. disk = physical-disk reads; pool = loads of the engine's RAM pool; file = server file reads; "
+          "fault = pages read to resolve hard faults (machine); pf-out = pages written to the paging file")
+    print("%-4s %-5s %7s %6s %6s %6s %6s %7s %7s %9s %9s %11s" % (
+        "run", "req", "ms/tok", "disk", "pool", "file", "fault", "pf-out", "map-out", "srv-hflt", "pf-used", "priv/ws-priv"))
+    for name in sorted(os.listdir(a.out)):
+        p = os.path.join(a.out, name, "result.json")
+        if not os.path.exists(p):
+            continue
+        for i, r in enumerate(json.load(open(p, encoding="utf-8"))["requests"]):
+            c0, c1 = r["counters_before"], r["counters_after"]
+            pages = lambda k: wpc.delta(c0, c1, "sys", k) * wpc.PAGE / 1e9
+            pool = ((r["log_after"] or {}).get("pool_read_gb", 0.0) - (r["log_before"] or {}).get("pool_read_gb", 0.0))
+            print("%-4s %-5s %7.1f %6.1f %6.1f %6.1f %6.1f %7.2f %7.2f %9d %9.2f %5.1f/%5.1f" % (
+                name, "warm" if r["warmup"] else i, r["predicted_ms"] / r["predicted_n"], r["disk_gb"], pool,
+                wpc.delta(c0, c1, "proc", "file_read_bytes") / 1e9, pages("page_read_pages"), pages("pagefile_write_pages"), pages("mapped_write_pages"),
+                wpc.delta(c0, c1, "proc", "hard_faults"), c1["sys"]["pagefile_used_bytes"] / 1e9,
+                c1["proc"]["private_bytes"] / 1e9, c1["proc"]["ws_private_bytes"] / 1e9))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--exe", required=True)
+    r.add_argument("--model", required=True)
+    r.add_argument("--out", required=True)
+    r.add_argument("--order", default="T,P,S,S,P,T")
+    r.add_argument("--tokens", type=int, default=200)
+    r.add_argument("--requests", type=int, default=3)
+    r.add_argument("--pool-mib", type=int, default=36864)
+    r.add_argument("--fitt", type=int, default=1024)
+    r.add_argument("--pin-mib", type=int, default=33792)
+    r.add_argument("--ctx", type=int, default=8192)
+    r.add_argument("--extra", action="append", default=[], help="extra server arguments for every arm (one string, split at spaces)")
+    r.add_argument("--prefix-file", help="text put before every prompt")
+    r.add_argument("--prefix-chars", type=int, default=0, help="only the first N characters of the prefix file")
+    r.add_argument("--prompt-file", help="the whole prompt of every request (instead of prefix + built-in prompts)")
+    r.add_argument("--no-prompt-request", action="store_true", help="no separate prompt request: the decode request prefills")
+    r.add_argument("--no-warmup", action="store_true", help="the first request is measured too")
+    r.add_argument("--env", action="append", default=[], help="extra NAME=VALUE for every arm")
+    r.add_argument("--allow-noisy", action="store_true", help="run although the machine reads by itself or holds a large system cache")
+    r.add_argument("--port", type=int, default=18080)
+    t = sub.add_parser("table")
+    t.add_argument("--out", required=True)
+    g = sub.add_parser("paging")
+    g.add_argument("--out", required=True)
+    a = ap.parse_args()
+    return {"run": run, "table": table, "paging": paging}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

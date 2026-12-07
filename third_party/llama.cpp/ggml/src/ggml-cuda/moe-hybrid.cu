@@ -2,6 +2,17 @@
 #include "moe-hybrid.cuh"
 #include "ggml-backend-impl.h"
 
+#include <cstddef>
+
+// the published row of one token is 16 int32: the cache slots of the selected experts at [0, n_used) and, behind them, the miss count and the request sequence. They sat at [8] and [9] while
+// at most 8 experts were routed; Laguna routes 10 (plan 12.33), so they moved to the end of the row (the host side only views the first n_used elements, ggml_moe_hybrid_publish makes the row 16 wide).
+#define MOE_HYBRID_PUB_NMISS 14
+#define MOE_HYBRID_PUB_SEQ   15
+static_assert(GGML_MOE_HYBRID_MAX_USED <= 13, "pad2 of the mailbox has 28 - 2 * MAX_USED entries");
+static_assert(offsetof(ggml_moe_hybrid_mailbox, w) == 80 + 4*GGML_MOE_HYBRID_MAX_USED, "ids then w follow the 80-byte header");
+static_assert(GGML_MOE_HYBRID_MAX_USED <= MOE_HYBRID_PUB_NMISS, "the cache slots of the experts must stay below the miss count in the published row");
+static_assert(offsetof(ggml_moe_hybrid_mailbox, x) == 192, "the mailbox layout is shared with the host engine: x at offset 192 whatever GGML_MOE_HYBRID_MAX_USED is (pad2 absorbs it)");
+
 // T-Q36-AER experimental hybrid MoE decode. publish maps the router's selected
 // experts to VRAM cache slots and posts the misses to a host mailbox; wait_add
 // spins until the host engine has written the missed experts' weighted sum and
@@ -147,8 +158,8 @@ static __global__ void moe_hybrid_publish_f32(
             __threadfence_system();
             mb->req_seq = seq;
         }
-        dst[8] = nmiss;
-        dst[9] = seq;
+        dst[MOE_HYBRID_PUB_NMISS] = nmiss;
+        dst[MOE_HYBRID_PUB_SEQ]   = seq;
         mb->prof[il][0] = moe_hybrid_globaltimer();
     }
 }
@@ -175,7 +186,7 @@ static __global__ void moe_hybrid_wait_add_f32(
     cur += (size_t) t*cur_stride;
     dst += (size_t) t*cur_stride;
 
-    const int nmiss = pub[8];
+    const int nmiss = pub[MOE_HYBRID_PUB_NMISS];
 
     if (nmiss == 0) {
         if (tid == 0) {
@@ -191,7 +202,7 @@ static __global__ void moe_hybrid_wait_add_f32(
     }
 
     if (tid == 0) {
-        const int32_t  seq = pub[9];
+        const int32_t  seq = pub[MOE_HYBRID_PUB_SEQ];
         const uint64_t t0  = moe_hybrid_globaltimer();
         int ok = 1;
         while (mb->res_seq != seq) {
@@ -275,6 +286,82 @@ extern "C" GGML_CUDA_EXPORT void ggml_backend_cuda_moe_hybrid_g1_out(ggml_backen
     ggml_cuda_set_device(ctx->device);
     moe_hybrid_g1_out_k<<<1, 256, 0, ctx->stream()>>>(y_src, y_dst, res_seq, n_embd, seq);
     CUDA_CHECK(cudaGetLastError());
+}
+
+// T-POOL-01: a layer-major pass takes the experts that the expert cache already holds from the card. One launch copies up to GGML_CUDA_GATHER_MAX slices of len bytes each,
+// one block per slice, so that a bank with many resident experts does not turn into hundreds of small copy commands. Exported without touching ggml-cuda.h (see above);
+// the declaration lives in src/llama-layer-streaming.cpp.
+#define GGML_CUDA_GATHER_MAX 128
+
+struct ggml_cuda_gather_args {
+    uint8_t *       dst[GGML_CUDA_GATHER_MAX];
+    const uint8_t * src[GGML_CUDA_GATHER_MAX];
+};
+
+static __global__ void ggml_cuda_gather_slices(const ggml_cuda_gather_args args, const size_t len) {
+    uint8_t *       d = args.dst[blockIdx.x];
+    const uint8_t * s = args.src[blockIdx.x];
+    const uintptr_t mix = (uintptr_t) d | (uintptr_t) s | (uintptr_t) len;
+    if ((mix & 15) == 0) {
+        for (size_t i = threadIdx.x; i < len/16; i += blockDim.x) {
+            ((uint4 *) d)[i] = ((const uint4 *) s)[i];
+        }
+    } else if ((mix & 3) == 0) {
+        for (size_t i = threadIdx.x; i < len/4; i += blockDim.x) {
+            ((uint32_t *) d)[i] = ((const uint32_t *) s)[i];
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < len; i += blockDim.x) {
+            d[i] = s[i];
+        }
+    }
+}
+
+extern "C" GGML_CUDA_EXPORT void ggml_backend_cuda_gather_slices(ggml_backend_t backend, int stream_no, void * const * dsts, const void * const * srcs, size_t len, size_t count) {
+    GGML_ASSERT(ggml_backend_is_cuda(backend) && len > 0);
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    cudaStream_t stream = ctx->stream(ctx->device, stream_no);
+    for (size_t i0 = 0; i0 < count; i0 += GGML_CUDA_GATHER_MAX) {
+        const size_t n = count - i0 < GGML_CUDA_GATHER_MAX ? count - i0 : GGML_CUDA_GATHER_MAX;
+        ggml_cuda_gather_args args = {};
+        for (size_t i = 0; i < n; ++i) {
+            args.dst[i] = (uint8_t *) dsts[i0 + i];
+            args.src[i] = (const uint8_t *) srcs[i0 + i];
+        }
+        ggml_cuda_gather_slices<<<(unsigned) n, 256, 0, stream>>>(args, len);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+// T-POOL-04: writes the expert remap of one window slot (mmid.cuh) on a staging stream, so that the new values are ordered like the slot's copies. The values travel as kernel
+// arguments: no host buffer has to outlive the launch. The declaration lives in src/llama-layer-streaming.cpp.
+#define GGML_CUDA_REMAP_CHUNK 256
+
+struct ggml_cuda_remap_chunk {
+    int32_t v[GGML_CUDA_REMAP_CHUNK];
+};
+
+static __global__ void ggml_cuda_write_remap(const ggml_cuda_remap_chunk c, int32_t * dst, const int n) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        dst[i] = c.v[i];
+    }
+}
+
+extern "C" GGML_CUDA_EXPORT void ggml_backend_cuda_write_expert_remap(ggml_backend_t backend, int stream_no, int32_t * dst, const int32_t * values, int n) {
+    GGML_ASSERT(ggml_backend_is_cuda(backend) && dst != nullptr && n > 0);
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    cudaStream_t stream = ctx->stream(ctx->device, stream_no);
+    for (int i0 = 0; i0 < n; i0 += GGML_CUDA_REMAP_CHUNK) {
+        const int m = n - i0 < GGML_CUDA_REMAP_CHUNK ? n - i0 : GGML_CUDA_REMAP_CHUNK;
+        ggml_cuda_remap_chunk c = {};
+        for (int i = 0; i < m; ++i) {
+            c.v[i] = values[i0 + i];
+        }
+        ggml_cuda_write_remap<<<1, 256, 0, stream>>>(c, dst + i0, m);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 static char * moe_hybrid_mailbox(const ggml_tensor * pub) {

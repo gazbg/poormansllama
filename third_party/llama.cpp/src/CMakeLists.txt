@@ -69,7 +69,8 @@ target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
-target_link_libraries(llama PUBLIC ggml)
+find_package(Threads REQUIRED)
+target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -96,5 +97,11 @@ if (LLAMA_LAYER_STREAMING)
     target_sources(llama PRIVATE llama-layer-streaming-host-mem.cpp)
     # T-Q36-AER: opt-in hybrid MoE decode (VRAM expert cache + host miss engine)
     target_sources(llama PRIVATE llama-moe-hybrid.cpp)
+    # T-DV-04: the expert reader (unbuffered, overlapped-free thread pool; no mmap fault path) for models whose experts do not fit in RAM
+    target_sources(llama PRIVATE llama-expert-source.cpp)
+    # T-DV-11: the RAM tier of expert slices built on it (reserved address range per bank, slices committed as they are read)
+    target_sources(llama PRIVATE llama-expert-pool.cpp)
+    # opt-in page lock of the most used experts that are not in the video-memory cache (--hybrid-moe-ram-lock-mib)
+    target_sources(llama PRIVATE llama-expert-lock.cpp)
     target_compile_definitions(llama PRIVATE LLAMA_LAYER_STREAMING)
 endif()

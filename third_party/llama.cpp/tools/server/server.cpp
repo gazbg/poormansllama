@@ -11,13 +11,20 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "llama-hybrid.h"
 #include "log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <clocale>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <exception>
+#include <mutex>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
+#include <unordered_map>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -26,15 +33,26 @@
 static std::function<void(int)> shutdown_handler;
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
 
-static inline void signal_handler(int signal) {
+#if !defined (_WIN32)
+// shutdown_handler locks mutexes, so it cannot run inside a signal handler
+// the signal handler wakes up server_signal_handlers, which calls shutdown_handler
+// never freed, so a late signal cannot use a destroyed waiter
+static server_fd_waiter * signal_waiter = nullptr;
+static std::atomic<int> signal_received{0};
+#endif
+
+static void signal_handler(int signal) {
     if (is_terminating.test_and_set()) {
         // in case it hangs, we can force terminate the server by hitting Ctrl+C twice
         // this is for better developer experience, we can remove when the server is stable enough
-        fprintf(stderr, "Received second interrupt, terminating immediately.\n");
-        exit(1);
+        server_signal_exit("Received second interrupt, terminating immediately.\n");
     }
-
+#if defined (_WIN32)
+    // the console handler runs on its own thread, so it can call shutdown_handler directly
     shutdown_handler(signal);
+#else
+    server_signal_notify(*signal_waiter, signal_received, signal);
+#endif
 }
 
 // how the server is run; everything is on when it is the llama-server binary
@@ -106,6 +124,7 @@ static server_role_type server_role_detect(const common_params & params, server_
     }
     // a server given no model is a router
     const bool has_model = !params.model.path.empty()
+                        || !params.model.url.empty()
                         || !params.model.hf_repo.empty()
                         || !params.model.docker_repo.empty();
     return has_model ? SERVER_ROLE_INSTANCE : SERVER_ROLE_ROUTER;
@@ -124,10 +143,19 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         }
 
         if (params.n_parallel < 0) {
-            SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
+            // --lm-prefill on DeepSeek V4.1 works with ONE slot only (several sequences get their own KV streams and the layer-major pass declines every batch, 27 times slower in the
+            // measured case): auto resolves to 1 there. An explicit -np > 1 is refused at start-up by the library; LLAMA_LM_ALLOW_MULTI_SEQ=1 keeps the old behaviour for research.
+            const char * allow = getenv("LLAMA_LM_ALLOW_MULTI_SEQ");
+            if (params.lm_prefill && (allow == nullptr || atoi(allow) == 0) && !params.model.path.empty() && server_gguf_arch(params.model.path) == "deepseek41") {
+                SRV_WRN("%s", "--lm-prefill: DeepSeek V4.1: n_parallel is set to auto, using n_parallel = 1 (the layer-major pass declines every batch with several slots)\n");
 
-            params.n_parallel = 4;
-            params.kv_unified = true;
+                params.n_parallel = 1;
+            } else {
+                SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
+
+                params.n_parallel = 4;
+                params.kv_unified = true;
+            }
         }
     }
 
@@ -186,6 +214,8 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/v1/audio/transcriptions",  ex_wrapper(routes.post_transcriptions_oai));
     ctx_http.post("/audio/transcriptions",     ex_wrapper(routes.post_transcriptions_oai));
     ctx_http.post("/tts",                      ex_wrapper(routes.post_tts));
+    ctx_http.post("/v1/audio/speech",          ex_wrapper(routes.post_speech_oai));
+    ctx_http.post("/audio/speech",             ex_wrapper(routes.post_speech_oai));
     ctx_http.ws  ("/v1/realtime",              routes.ws_realtime);
     ctx_http.post("/v1/messages",              ex_wrapper(routes.post_anthropic_messages)); // anthropic messages API
     ctx_http.post("/infill",                   ex_wrapper(routes.post_infill));
@@ -254,6 +284,17 @@ static bool server_setup_features(
         SRV_WRN("%s", "security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)\n");
     }
 
+    // tools can run shell commands: do not expose them to the network without auth
+    const bool tools_enabled = !params.server_tools.empty() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty() || params.ui_mcp_proxy;
+    const bool loopback_only = std::all_of(params.hostnames.begin(), params.hostnames.end(), [](const std::string & h) {
+        return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || string_starts_with(h, "127.");
+    });
+    if (tools_enabled && !loopback_only && params.api_keys.empty() && !params.server_tools_allow_unauth) {
+        SRV_ERR("%s", "security: server tools, MCP servers or MCP proxy are enabled on a non-loopback address without an API key\n");
+        SRV_ERR("%s", "set --api-key, bind to 127.0.0.1, or pass --allow-unauthenticated-tools on a trusted network\n");
+        return false;
+    }
+
     std::vector<std::string> warn_names;
     if (role_type == SERVER_ROLE_ROUTER) {
         warn_names.push_back("router mode");
@@ -263,11 +304,13 @@ static bool server_setup_features(
         warn_names.push_back("peer-to-peer tunnel (llama-connect, experimental)");
     }
 
-    // CORS proxy (EXPERIMENTAL, only used by the Web UI for MCP)
+    // CORS proxy (EXPERIMENTAL, only used by Llama Chat for MCP)
     if (params.ui_mcp_proxy) {
-        ctx_http.get ("/cors-proxy",      ex_wrapper(proxy_handler_get));
-        ctx_http.post("/cors-proxy",      ex_wrapper(proxy_handler_post));
-        warn_names.push_back("MCP proxy (experimental)");
+        ctx_http.get ("/cors-proxy",      ex_wrapper(proxy_make_handler("GET",  params.ui_mcp_proxy_allow_private_urls)));
+        ctx_http.post("/cors-proxy",      ex_wrapper(proxy_make_handler("POST", params.ui_mcp_proxy_allow_private_urls)));
+        warn_names.push_back(params.ui_mcp_proxy_allow_private_urls
+            ? "MCP proxy (experimental, local and private addresses allowed)"
+            : "MCP proxy (experimental)");
     } else {
         ctx_http.get ("/cors-proxy",      ex_wrapper(res_403));
         ctx_http.post("/cors-proxy",      ex_wrapper(res_403));
@@ -289,6 +332,10 @@ static bool server_setup_features(
         }
         ctx_http.get ("/tools",           ex_wrapper(tools.handle_get));
         ctx_http.post("/tools",           ex_wrapper(tools.handle_post));
+        ctx_http.get ("/tools/tasks/events", ex_wrapper(tools.handle_tasks_events));
+        ctx_http.get ("/tools/tasks/output", ex_wrapper(tools.handle_tasks_output));
+        ctx_http.post("/tools/tasks",        ex_wrapper(tools.handle_tasks_create));
+        ctx_http.del ("/tools/tasks",        ex_wrapper(tools.handle_tasks_stop));
         if (!params.server_tools.empty()) {
             warn_names.push_back("server tools (experimental)");
         }
@@ -301,6 +348,10 @@ static bool server_setup_features(
     } else {
         ctx_http.get ("/tools",           ex_wrapper(res_403));
         ctx_http.post("/tools",           ex_wrapper(res_403));
+        ctx_http.get ("/tools/tasks/events", ex_wrapper(res_403));
+        ctx_http.get ("/tools/tasks/output", ex_wrapper(res_403));
+        ctx_http.post("/tools/tasks",        ex_wrapper(res_403));
+        ctx_http.del ("/tools/tasks",        ex_wrapper(res_403));
     }
 
     if (!warn_names.empty()) {
@@ -315,21 +366,50 @@ static bool server_setup_features(
     return true;
 }
 
-static void server_install_signal_handlers() {
+// must be declared after the variables used by shutdown_handler, so the thread is joined before they are destroyed
+struct server_signal_handlers {
+    std::thread th;
+    std::atomic<bool> stopping{false};
+
+    void install() {
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
-    struct sigaction sigint_action;
-    sigint_action.sa_handler = signal_handler;
-    sigemptyset (&sigint_action.sa_mask);
-    sigint_action.sa_flags = 0;
-    sigaction(SIGINT, &sigint_action, NULL);
-    sigaction(SIGTERM, &sigint_action, NULL);
+        if (signal_waiter == nullptr) {
+            signal_waiter = new server_fd_waiter();
+        }
+        th = std::thread([this]() {
+            std::vector<bool> ready;
+            while (!stopping.load()) {
+                signal_waiter->wait({}, ready, -1);
+                const int signal = signal_received.exchange(0);
+                if (signal != 0) {
+                    shutdown_handler(signal);
+                }
+            }
+        });
+        struct sigaction sigint_action;
+        sigint_action.sa_handler = signal_handler;
+        sigemptyset (&sigint_action.sa_mask);
+        sigint_action.sa_flags = 0;
+        sigaction(SIGINT, &sigint_action, NULL);
+        sigaction(SIGTERM, &sigint_action, NULL);
 #elif defined (_WIN32)
-    auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
-        return (ctrl_type == CTRL_C_EVENT) ? (signal_handler(SIGINT), true) : false;
-    };
-    SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
+        auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
+            return (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) ? (signal_handler(SIGINT), true) : false;
+        };
+        SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
 #endif
-}
+    }
+
+    ~server_signal_handlers() {
+#if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
+        if (th.joinable()) {
+            stopping.store(true);
+            signal_waiter->wake();
+            th.join();
+        }
+#endif
+    }
+};
 
 // once the HTTP server listens: log the addresses and spawn llama-connect if asked, so the port is
 // bound and the child startup health check reaches us. the destructor of connect_proc stops it
@@ -345,56 +425,44 @@ static bool server_on_listening(server_http_context & ctx_http, const common_par
     return true;
 }
 
-//
-// download worker: a child of the router that pulls a model into the cache and reports the progress
-//
-
-struct server_download_state : public common_download_callback {
-    server_role * role;
+// throttled download progress, shared by the download worker and single-model mode
+struct server_download_progress : public common_download_callback {
+    // called under the lock, the files are downloaded in parallel threads
+    std::function<void(const common_download_progress &)> on_progress;
     std::function<bool()> should_stop;
-    std::atomic<int64_t> last_progress_time{0}; // multiple files downloading in different threads
-    bool is_ok = false;
+    // throttle each file on its own, a shared timer lets a small, fast file (e.g. a draft) starve the updates of the others
+    std::mutex mutex;
+    std::unordered_map<std::string, int64_t> last_progress_time;
 
-    server_download_state(server_role * r) : role(r) {}
-
-    bool run(common_params & params) {
-        try {
-            common_models_handler handler = common_models_handler_init(params, LLAMA_EXAMPLE_SERVER);
-            common_models_handler_apply(handler, params, this);
-            is_ok = true;
-        } catch (const std::exception & e) {
-            auto model_name = params.model.get_name();
-            SRV_ERR("download failed for model name=%s: %s\n", model_name.c_str(), e.what());
-            is_ok = false;
-        }
-        return is_ok;
-    }
-    void on_progress(const common_download_progress & p) {
-        json data = {
-            {"url", p.url},
-            {"downloaded", p.downloaded},
-            {"total", p.total},
-        };
-        role->notify_to_router(server_state_to_str(SERVER_STATE_DOWNLOADING), data);
+    void notify(const common_download_progress & p) {
+        std::lock_guard<std::mutex> lk(mutex);
+        on_progress(p);
     }
     void on_start(const common_download_progress & p) override {
-        on_progress(p);
+        notify(p);
     }
     void on_update(const common_download_progress & p) override {
         int64_t now = ggml_time_ms();
-        // throttle progress updates to avoid flooding logs
-        if (now - last_progress_time.load(std::memory_order_relaxed) >= 100) {
-            on_progress(p);
-            last_progress_time.store(now, std::memory_order_relaxed);
+        // the first update of a file always passes, it carries the file's total size
+        std::lock_guard<std::mutex> lk(mutex);
+        auto it = last_progress_time.find(p.url);
+        if (it != last_progress_time.end() && now - it->second < 100) {
+            return;
         }
+        last_progress_time[p.url] = now;
+        on_progress(p);
     }
     void on_done(const common_download_progress & p, bool) override {
-        on_progress(p);
+        notify(p);
     }
     bool is_cancelled() const override {
         return should_stop ? should_stop() : false;
     }
 };
+
+//
+// download worker: a child of the router that pulls a model into the cache and reports the progress
+//
 
 static int server_run_download(common_params & params, server_role & role) {
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
@@ -404,12 +472,27 @@ static int server_run_download(common_params & params, server_role & role) {
         cancelled->store(true, std::memory_order_relaxed);
     });
 
-    server_download_state dl(&role);
+    server_download_progress dl;
+    dl.on_progress = [&role](const common_download_progress & p) {
+        role.notify_to_router(server_state_to_str(SERVER_STATE_DOWNLOADING), {
+            {"url", p.url},
+            {"downloaded", p.downloaded},
+            {"total", p.total},
+        });
+    };
     dl.should_stop = [cancelled]() {
         return cancelled->load(std::memory_order_relaxed);
     };
 
-    bool ok = dl.run(params);
+    bool ok = true;
+    try {
+        common_models_handler handler = common_models_handler_init(params, LLAMA_EXAMPLE_SERVER);
+        common_models_handler_apply(handler, params, &dl);
+    } catch (const std::exception & e) {
+        auto model_name = params.model.get_name();
+        SRV_ERR("download failed for model name=%s: %s\n", model_name.c_str(), e.what());
+        ok = false;
+    }
 
     role.notify_to_router(server_state_to_str(SERVER_STATE_DOWNLOADING), {
         {"result", ok ? "download_finished" : "download_failed"},
@@ -504,6 +587,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_responses_oai          = models_routes->proxy_post;
     routes.post_transcriptions_oai     = models_routes->proxy_post;
     routes.post_tts                    = models_routes->proxy_post;
+    routes.post_speech_oai             = models_routes->proxy_post;
     routes.ws_realtime                 = models_routes->proxy_ws;
     routes.post_anthropic_messages     = models_routes->proxy_post;
     routes.post_anthropic_count_tokens = models_routes->proxy_post;
@@ -580,8 +664,9 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         return 1;
     }
 
+    server_signal_handlers sig_handlers;
     if (opts.install_signal_handlers) {
-        server_install_signal_handlers();
+        sig_handlers.install();
     }
 
     server_connect connect_proc;
@@ -610,15 +695,21 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 //
 
 static int server_run_instance(common_params & params, server_role & role, common_models_handler & models_handler, const server_run_opts & opts) {
-    // -hf / docker: download if needed and resolve the local path. a child resolves what the router downloaded
-    if (opts.resolve_model) {
-        try {
-            common_models_handler_apply(models_handler, params);
-        } catch (const std::exception & e) {
-            SRV_ERR("failed to download model: %s\n", e.what());
-            return 1;
+    // a router child reports its state to the router, a single-model server to its own /models/sse clients
+    const bool managed = role.is_managed_by_router();
+    const std::string model_name = server_get_model_name(params);
+    server_models_sse sse(/* replay_last */ true);
+    std::atomic<bool> sse_stopping = false;
+
+    auto notify = [&](const std::string & event, const json & data = nullptr) {
+        if (!managed) {
+            sse.notify(event, model_name, data);
         }
-    }
+    };
+    auto notify_status = [&](server_model_status status, json data = json::object()) {
+        data["status"] = server_model_status_to_string(status);
+        notify("status_change", data);
+    };
 
     // note: this is guaranteed to out-live ctx_http and tools
     server_mcp mcp_mgr;
@@ -639,37 +730,82 @@ static int server_run_instance(common_params & params, server_role & role, commo
         server_stream_make_get_handler(),
         server_stream_make_lookup_handler(),
         server_stream_make_delete_handler());
+    if (!managed) {
+        ctx_http.get("/models/sse", ex_wrapper(sse.make_handler([&sse_stopping]() {
+            return sse_stopping.load(std::memory_order_relaxed);
+        })));
+    }
 
     if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_INSTANCE)) {
         return 1;
     }
 
     // setup clean up function, to be called before exit
-    auto clean_up = [&ctx_http, &ctx_server, &mcp_mgr]() {
+    auto clean_up = [&ctx_http, &ctx_server, &mcp_mgr, &sse_stopping]() {
         SRV_INF("%s: cleaning up before exit...\n", __func__);
         // stop the session GC first, it finalizes live sessions and wakes pending readers
         server_stream_session_manager_stop();
+        sse_stopping.store(true); // disconnect the SSE clients
         ctx_http.stop();
         ctx_server.terminate();
         mcp_mgr.shutdown();
         llama_backend_free();
     };
 
-    // start the HTTP server before loading the model to be able to serve /health requests
+    // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests
     if (!ctx_http.start()) {
         clean_up();
         SRV_ERR("%s", "exiting due to HTTP server error\n");
         return 1;
     }
 
-    // setup communication child --> router if necessary
-    if (role.is_managed_by_router()) {
-        ctx_server.set_state_callback([&](server_state state, json payload) {
-            role.notify_to_router(server_state_to_str(state), payload);
-        });
+    // -hf / docker: download if needed and resolve the local path. a child resolves what the router downloaded
+    if (opts.resolve_model) {
+        json progress = json::object(); // url -> {done, total}, the same shape as the router sends
+        server_download_progress dl;
+        dl.on_progress = [&](const common_download_progress & p) {
+            if (p.total == 0) {
+                return; // not started yet, or found in the cache
+            }
+            progress[p.url] = {
+                {"done",  p.downloaded},
+                {"total", p.total},
+            };
+            notify("download_progress", {{"progress", progress}});
+        };
+        try {
+            common_models_handler_apply(models_handler, params, managed ? nullptr : &dl);
+            if (!progress.empty()) {
+                notify("download_finished");
+            }
+        } catch (const std::exception & e) {
+            SRV_ERR("failed to download model: %s\n", e.what());
+            notify("download_failed");
+            notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
+            clean_up();
+            ctx_http.join();
+            return 1;
+        }
     }
 
+    // setup communication child --> router, or to the SSE clients
+    ctx_server.set_state_callback([&](server_state state, json payload) {
+        if (managed) {
+            role.notify_to_router(server_state_to_str(state), payload);
+            return;
+        }
+        switch (state) {
+            case SERVER_STATE_LOADING:  notify_status(SERVER_MODEL_STATUS_LOADING, {{"progress", payload}}); break;
+            case SERVER_STATE_READY:    notify_status(SERVER_MODEL_STATUS_LOADED);                           break; // wakeup from sleeping
+            case SERVER_STATE_SLEEPING: notify_status(SERVER_MODEL_STATUS_SLEEPING);                         break;
+            default:                                                                                         break;
+        }
+    });
+
+    notify_status(SERVER_MODEL_STATUS_LOADING);
+
     if (!ctx_server.load_model(params)) {
+        notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
         clean_up();
         ctx_http.join();
         SRV_ERR("%s", "exiting due to model loading error\n");
@@ -681,14 +817,30 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     SRV_INF("%s", "model loaded\n");
 
+    json info = routes.get_model_info();
+    json memory;
+    if (const auto * ll_ctx = ctx_server.get_llama_context()) {
+        memory = server_model_memory(llama_n_ctx(ll_ctx), common_memory_breakdown_rows(ll_ctx)).to_json();
+    }
+
+    {
+        json data = {{"info", info}};
+        if (!memory.is_null()) {
+            data["memory"] = memory;
+        }
+        notify_status(SERVER_MODEL_STATUS_LOADED, data);
+    }
+
     shutdown_handler = [&](int) {
+        sse_stopping.store(true);
         mcp_mgr.shutdown();
         // this will unblock start_loop()
         ctx_server.terminate();
     };
 
+    server_signal_handlers sig_handlers;
     if (opts.install_signal_handlers) {
-        server_install_signal_handlers();
+        sig_handlers.install();
     }
 
     server_connect connect_proc;
@@ -701,12 +853,11 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     // optionally, notify router server that this instance is ready
     std::thread monitor_thread;
-    if (role.is_managed_by_router()) {
+    if (managed) {
         monitor_thread = role.setup(shutdown_handler);
-        json info = routes.get_model_info();
         // the router tracks device memory from these reports
-        if (const auto * ll_ctx = ctx_server.get_llama_context()) {
-            info["memory"] = server_model_memory(llama_n_ctx(ll_ctx), common_memory_breakdown_rows(ll_ctx)).to_json();
+        if (!memory.is_null()) {
+            info["memory"] = memory;
         }
         role.notify_to_router(server_state_to_str(SERVER_STATE_READY), info);
     }
@@ -726,6 +877,419 @@ static int server_run_instance(common_params & params, server_role & role, commo
     }
 
     return 0;
+}
+
+//
+// --gpu-instances N: one complete instance per CUDA device inside this process (own model handle on that device with the host weights shared through the mmap, own llama_context,
+// expert cache, KV cache of the full -c, -np slots and decode thread) behind ONE HTTP front. The instances load one after the other, each on its own thread, and run their loop
+// there (the hybrid / layer-major / lazy-KV state of libllama is per such thread, see llama_hybrid_bind_thread). A request goes to the instance that was sent the longest common
+// prompt prefix before (that instance's slot / prompt cache holds it), else to the least loaded one.
+//
+
+struct gpu_instance {
+    common_params                   params;
+    std::unique_ptr<server_context> ctx;
+    std::unique_ptr<server_routes>  routes;
+    std::thread                     th;
+    std::atomic<int>                in_flight{0};
+    std::atomic<int>                state{0};      // 0 loading, 1 loaded, -1 failed
+    std::atomic<bool>               loop_done{false};
+    std::deque<std::string>         recent;        // fingerprints of the prompts sent here (guarded by the dispatcher's mutex)
+};
+
+static void gpu_inst_text(const json & v, std::string & out) {
+    if (v.is_string()) {
+        out += v.get<std::string>();
+    } else if (v.is_array()) {
+        for (const auto & e : v) {
+            if (e.is_number_integer()) {
+                const int32_t t = e.get<int32_t>();
+                out.append((const char *) &t, sizeof(t));
+            } else {
+                gpu_inst_text(e, out);
+            }
+        }
+    } else if (v.is_object()) {
+        if (v.contains("text")) {
+            gpu_inst_text(v["text"], out);
+        }
+        if (v.contains("content")) {
+            gpu_inst_text(v["content"], out);
+        }
+    }
+}
+
+// the part of a request that becomes the prompt, as one string whose common prefix with an earlier request tells how much of the prompt is cached (a chat grows at its end)
+static std::string gpu_inst_fingerprint(const std::string & body) {
+    std::string fp;
+    try {
+        const json j = json::parse(body);
+        if (j.is_object()) {
+            if (j.contains("tools")) {
+                fp += j["tools"].dump();
+            }
+            for (const char * key : { "messages", "input", "prompt" }) {
+                if (!j.contains(key)) {
+                    continue;
+                }
+                const json & m = j[key];
+                if (m.is_array() && !m.empty() && m[0].is_object()) {
+                    for (const auto & msg : m) {
+                        if (msg.contains("role")) {
+                            gpu_inst_text(msg["role"], fp);
+                            fp += '\x1f';
+                        }
+                        gpu_inst_text(msg, fp);
+                        fp += '\x1e';
+                    }
+                } else {
+                    gpu_inst_text(m, fp);
+                }
+                break;
+            }
+        }
+    } catch (...) {
+    }
+    return fp.empty() ? body : fp;
+}
+
+static size_t gpu_inst_lcp(const std::string & a, const std::string & b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) {
+        ++i;
+    }
+    return i;
+}
+
+// a response that tells its instance when it is over (the load counter of the dispatcher)
+struct gpu_inst_res : server_http_res {
+    server_http_res_ptr   inner;
+    std::function<void()> done;
+    bool                  fired = false;
+
+    gpu_inst_res(server_http_res_ptr r, std::function<void()> d) : inner(std::move(r)), done(std::move(d)) {
+        content_type = inner->content_type;
+        status       = inner->status;
+        data         = inner->data;
+        headers      = inner->headers;
+        if (inner->next) {
+            next = [this](std::string & out) { return inner->next(out); };
+        }
+    }
+    void on_complete() override {
+        inner->on_complete();
+        fire();
+    }
+    void fire() {
+        if (!fired) {
+            fired = true;
+            done();
+        }
+    }
+    ~gpu_inst_res() override {
+        fire();
+    }
+};
+
+static int server_run_gpu_instances(common_params & params, server_role & role, common_models_handler & models_handler, const server_run_opts & opts) {
+    const int n_inst = params.gpu_instances;
+    if (role.is_managed_by_router()) {
+        SRV_ERR("%s", "--gpu-instances is not available to a model managed by the router\n");
+        return 1;
+    }
+    if (params.lm_prefill_peer_gpu >= 0) {
+        SRV_ERR("%s", "--gpu-instances replaces --lm-prefill-peer-gpu: use one of them\n");
+        return 1;
+    }
+    if (opts.resolve_model) {
+        try {
+            common_models_handler_apply(models_handler, params);
+        } catch (const std::exception & e) {
+            SRV_ERR("failed to download model: %s\n", e.what());
+            return 1;
+        }
+    }
+
+    std::vector<std::unique_ptr<gpu_instance>> insts;
+    for (int k = 0; k < n_inst; ++k) {
+        char dn[32];
+        snprintf(dn, sizeof(dn), "CUDA%d", k);
+        ggml_backend_dev_t dev = ggml_backend_dev_by_name(dn);
+        if (dev == nullptr) {
+            SRV_ERR("--gpu-instances %d: no device %s\n", n_inst, dn);
+            return 1;
+        }
+        auto in = std::make_unique<gpu_instance>();
+        in->params = params;
+        in->params.devices.clear();
+        in->params.devices.push_back(dev);
+        in->params.devices.push_back(nullptr);
+        in->params.main_gpu   = 0;
+        in->params.split_mode = LLAMA_SPLIT_MODE_NONE;
+        if (in->params.mmproj_use_gpu) {
+            in->params.mmproj_device = dev;
+        }
+        in->ctx    = std::make_unique<server_context>();
+        in->routes = std::make_unique<server_routes>(in->params, *in->ctx);
+        insts.push_back(std::move(in));
+    }
+
+    server_mcp mcp_mgr;
+    server_tools tools;
+
+    // the front: its handlers are bound to instance 0 (the endpoints that are not per request); the per-request ones are replaced by the dispatcher below
+    server_routes front(insts[0]->params, *insts[0]->ctx);
+
+    std::mutex disp_mtx;
+    size_t     rr = 0;
+    const int  np = std::max(1, params.n_parallel);
+    const size_t min_lcp = 256;
+
+    auto pick = [&](const std::string & fp) -> int {
+        std::lock_guard<std::mutex> lk(disp_mtx);
+        int    best = -1;
+        size_t best_lcp = 0;
+        for (int k = 0; k < n_inst; ++k) {
+            size_t l = 0;
+            for (const auto & s : insts[k]->recent) {
+                l = std::max(l, gpu_inst_lcp(fp, s));
+            }
+            if (l < min_lcp) {
+                continue;
+            }
+            if (best < 0 || l > best_lcp || (l == best_lcp && insts[k]->in_flight < insts[best]->in_flight)) {
+                best = k;
+                best_lcp = l;
+            }
+        }
+        // a hit on a busy instance would queue behind its requests: a free instance wins
+        int chosen = best;
+        if (chosen < 0 || insts[chosen]->in_flight >= np) {
+            int least = -1;
+            for (int j = 0; j < n_inst; ++j) {
+                const int k = (int) ((rr + j) % n_inst);
+                if (least < 0 || insts[k]->in_flight < insts[least]->in_flight) {
+                    least = k;
+                }
+            }
+            rr++;
+            if (chosen < 0 || insts[least]->in_flight < insts[chosen]->in_flight) {
+                chosen = least;
+            }
+        }
+        auto & rec = insts[chosen]->recent;
+        bool replaced = false;
+        for (auto & s : rec) {
+            if (gpu_inst_lcp(fp, s) >= min_lcp && fp.size() >= s.size()) {   // the same conversation, grown
+                s = fp;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            rec.push_back(fp);
+            while (rec.size() > (size_t) std::max(4, 2*np)) {
+                rec.pop_front();
+            }
+        }
+        return chosen;
+    };
+
+    using handler_t = server_http_context::handler_t;
+    auto fwd = [&](handler_t server_routes::* member) -> handler_t {
+        return [&, member](const server_http_req & req) -> server_http_res_ptr {
+            gpu_instance & in = *insts[pick(gpu_inst_fingerprint(req.body))];
+            in.in_flight++;
+            server_http_res_ptr r;
+            try {
+                r = (in.routes.get()->*member)(req);
+            } catch (...) {
+                in.in_flight--;
+                throw;
+            }
+            gpu_instance * pin = &in;
+            return std::make_unique<gpu_inst_res>(std::move(r), [pin]() { pin->in_flight--; });
+        };
+    };
+    front.post_infill             = fwd(&server_routes::post_infill);
+    front.post_completions        = fwd(&server_routes::post_completions);
+    front.post_completions_oai    = fwd(&server_routes::post_completions_oai);
+    front.post_chat_completions   = fwd(&server_routes::post_chat_completions);
+    front.post_responses_oai      = fwd(&server_routes::post_responses_oai);
+    front.post_anthropic_messages = fwd(&server_routes::post_anthropic_messages);
+    front.post_embeddings         = fwd(&server_routes::post_embeddings);
+    front.post_embeddings_oai     = fwd(&server_routes::post_embeddings_oai);
+    front.post_rerank             = fwd(&server_routes::post_rerank);
+
+    server_http_context ctx_http;
+    if (!ctx_http.init(params)) {
+        SRV_ERR("%s", "failed to initialize HTTP server\n");
+        return 1;
+    }
+    server_register_routes(ctx_http, front);
+    server_register_stream_routes(ctx_http,
+        server_stream_make_get_handler(),
+        server_stream_make_lookup_handler(),
+        server_stream_make_delete_handler());
+    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_INSTANCE)) {
+        return 1;
+    }
+
+    auto terminate_all = [&]() {
+        for (auto & in : insts) {
+            if (in->ctx) {
+                in->ctx->terminate();
+            }
+        }
+    };
+    auto clean_up = [&]() {
+        SRV_INF("%s: cleaning up before exit...\n", __func__);
+        server_stream_session_manager_stop();
+        ctx_http.stop();
+        terminate_all();
+        mcp_mgr.shutdown();
+        llama_backend_free();
+    };
+
+    if (!ctx_http.start()) {
+        clean_up();
+        SRV_ERR("%s", "exiting due to HTTP server error\n");
+        return 1;
+    }
+
+    std::mutex              mtx;
+    std::condition_variable cv;
+    bool                    go = false;        // all instances loaded: the loops may start
+    bool                    destroy_gate = false;
+    bool                    abort_load = false;
+
+    llama_model_share_mmaps(true);   // one mapping (one copy in RAM, one page-lock registration) of the model file for all instances
+    for (int k = 0; k < n_inst; ++k) {
+        insts[k]->th = std::thread([&, k]() {
+            gpu_instance & in = *insts[k];
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [&]() { return k == 0 || insts[k - 1]->state.load() != 0; });   // one load at a time (environment, pinning and VRAM sizing are process wide)
+            }
+            bool ok = !abort_load && (k == 0 || insts[k - 1]->state.load() == 1);
+            if (ok) {
+                SRV_INF("gpu-instances: loading instance %d on %s\n", k, ggml_backend_dev_name(in.params.devices.front()));
+                ok = in.ctx->load_model(in.params);
+                if (ok) {
+                    in.routes->update_meta(*in.ctx);
+                    if (k == 0) {
+                        front.update_meta(*in.ctx);
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                in.state = ok ? 1 : -1;
+            }
+            cv.notify_all();
+            if (ok) {
+                {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv.wait(lk, [&]() { return go || abort_load; });
+                }
+                if (!abort_load) {
+                    in.ctx->start_loop();   // blocks until terminate()
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                in.loop_done = true;
+            }
+            cv.notify_all();
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [&]() { return destroy_gate; });
+            }
+            in.routes.reset();    // the library's state of this instance is per thread: it goes down on the thread that made it
+            in.ctx.reset();
+        });
+    }
+
+    int rc = 0;
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait(lk, [&]() {
+            for (auto & in : insts) {
+                if (in->state.load() == 0) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        for (auto & in : insts) {
+            if (in->state.load() != 1) {
+                rc = 1;
+            }
+        }
+        if (rc != 0) {
+            abort_load = true;
+        } else {
+            go = true;
+        }
+    }
+    cv.notify_all();
+
+    shutdown_handler = [&](int) {
+        mcp_mgr.shutdown();
+        terminate_all();
+    };
+
+    if (rc == 0) {
+        ctx_http.is_ready.store(true);
+        SRV_INF("gpu-instances: %d instances loaded, %d slots each\n", n_inst, np);
+        server_signal_handlers sig_handlers;
+        if (opts.install_signal_handlers) {
+            sig_handlers.install();
+        }
+        server_connect connect_proc;
+        if (!server_on_listening(ctx_http, params, connect_proc)) {
+            rc = 1;
+        } else {
+            // the first instance whose loop ends (a signal, or a failure) takes the others down with it
+            std::unique_lock<std::mutex> lk(mtx);
+            cv.wait(lk, [&]() {
+                for (auto & in : insts) {
+                    if (in->loop_done.load()) {
+                        return true;
+                    }
+                }
+                return false;
+            });
+        }
+    } else {
+        SRV_ERR("%s", "exiting due to model loading error\n");
+    }
+
+    clean_up();
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait(lk, [&]() {
+            for (auto & in : insts) {
+                if (!in->loop_done.load()) {
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+    ctx_http.join();
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        destroy_gate = true;
+    }
+    cv.notify_all();
+    for (auto & in : insts) {
+        if (in->th.joinable()) {
+            in->th.join();
+        }
+    }
+    return rc;
 }
 
 //
@@ -763,7 +1327,7 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
         case SERVER_ROLE_DOWNLOAD: return server_run_download(params, role);
         case SERVER_ROLE_MEASURE:  return server_run_measure(params, role, models_handler);
         case SERVER_ROLE_ROUTER:   return server_run_router(params, argc, argv, opts);
-        case SERVER_ROLE_INSTANCE: return server_run_instance(params, role, models_handler, opts);
+        case SERVER_ROLE_INSTANCE: return params.gpu_instances > 1 ? server_run_gpu_instances(params, role, models_handler, opts) : server_run_instance(params, role, models_handler, opts);
     }
 
     GGML_ABORT("invalid server role");

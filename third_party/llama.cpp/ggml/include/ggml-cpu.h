@@ -125,6 +125,8 @@ extern "C" {
 
     // y[i] = silu(gate[i]) * up[i], the routine the SWIGLU graph op runs on one row (the hybrid MoE host leg calls it outside a graph)
     GGML_BACKEND_API void ggml_cpu_swiglu_f32(int n, float * y, const float * gate, const float * up);
+    // the clamped SwiGLU of GGML_GLU_OP_SWIGLU_CLAMP (DeepSeek V4.1): y = silu(min(gate, limit)) * clamp(up, -limit, limit), the same scalar expression the op's CPU kernel evaluates
+    GGML_BACKEND_API void ggml_cpu_swiglu_clamp_f32(int n, float * y, const float * gate, const float * up, float limit);
 
     GGML_BACKEND_API void ggml_cpu_init(void);
 

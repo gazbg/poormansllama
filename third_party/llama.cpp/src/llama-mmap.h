@@ -14,7 +14,7 @@ struct llama_mmap;
 struct llama_mlock;
 
 using llama_files  = std::vector<std::unique_ptr<llama_file>>;
-using llama_mmaps  = std::vector<std::unique_ptr<llama_mmap>>;
+using llama_mmaps  = std::vector<std::shared_ptr<llama_mmap>>;   // shared: --gpu-instances maps each model file once per process
 using llama_mlocks = std::vector<std::unique_ptr<llama_mlock>>;
 
 struct llama_file {
@@ -88,5 +88,3 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
-
-size_t llama_path_max();

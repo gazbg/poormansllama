@@ -1,0 +1,209 @@
+# Qwen4 (qwen4exp) in the layer-major prefill (`--lm-prefill`)
+
+Status: done within the contract below (2026-12-05); Q1-Q5 met. Commit field: 2627b7e4.
+Depends on: the upstream sync to b13010 (`upstream-sync-plan.md` section 10), which added the architecture.
+Owner request (2026-12-05): "make our layer major also supported"; hardware for now: RTX 5090 Laptop.
+
+## Model
+
+`Qwen4-35B-A3B-UD-Q8_K_XL`, two files, 58 GiB. 40 trunk layers: three Gated DeltaNet layers to one full-attention layer with QSA
+(block-sparse attention, an indexer cache beside the KV cache), 256 experts with 8 used, hyper-connections (the residual is 4 streams
+wide), per-layer embeddings (PLE) on layer 1 read from a 20.3 GiB table. Routed-expert banks: 816 MiB per layer, 31.9 GiB in all
+(q8_0). The MTP block (bf16) is not used here.
+
+## How the pass takes it
+
+- Decode with `--hybrid-moe`: the hybrid expert-cache hook is called from the qwen4exp FFN, and the indexer KV cache is never lazily
+  committed (the lazy commit is one process-wide region and the attention KV takes it).
+- Package: one layer's routed-expert bank (the Qwen3.5/3.6 MoE rule), adapter `qwen4exp`; the layer-streaming runner does not take it.
+- Slab row: the 4-stream residual, 8,192 values per token (4 x the Qwen3.6 row).
+- A piece is the ordinary graph of one layer for one chunk (`llama_model_qwen4exp::graph::build_lm_graph`).
+- QSA brings its own attention mask (the selected blocks and the tail), over the ordinary KV views: the pass's implicit causal mask is
+  not used on these layers, and the views are not cut or shifted.
+- The k-pool inputs of a chunk are captured right after its memory context is applied: the pool layout is memory-wide and already
+  holds the later chunks' pools when a layer runs.
+- PLE: layer 1's piece reads the table rows and keeps a second convolution history; the first chunk's preparation of the recurrent
+  cell includes it.
+- Declined or refused, by name: embedding (vision) batches, in-pass checkpoints (`--lm-prefill-fuse`), MTP / rollback snapshots.
+
+## Acceptance contract (written 2026-12-05, before the first run of the pass on this model)
+
+| id | criterion |
+|---|---|
+| Q1 | build of every target; host ctest (layer-streaming regex) 87/87 |
+| Q2 | the pass engages on Qwen4 (the pass line in the server log) with `--cpu-moe -fit off` and with `--hybrid-moe` |
+| Q3 | equal chunk shape (`--cpu-moe -fit off -ub 512` against the same plus `--lm-prefill --lm-prefill-ubatch 512`): on prompts of about 4k and 16k tokens the first token's top-1 is equal and its logprob differs by at most 0.25 nats; the needle is answered in both arms |
+| Q4 | cold-prompt prefill rate of the pass beside the ordinary arms, reported as measured (no bar) |
+| Q5 | a follow-up request on the cached prefix answers correctly after a pass |
+
+Claims limited to these. Not claimed: other chunk shapes, hit-versus-fresh equality, vision, MTP, contexts above those run,
+the GTX 1070.
+
+## Results (2026-12-05, RTX 5090 Laptop, Windows, CUDA 13.2, every GPU run under `tools/with-gpu-lock.ps1`)
+
+All sessions are provenance-WAIVED (the binary lives in the sync work tree and the command was a script file): treat them as
+uncertified. Harness scripts were session scratch files and are not kept. One server, `-np 1`, temperature 0.
+
+| id | result |
+|---|---|
+| Q1 | met: build of every target and host ctest 87/87 on the final tree (also `test-layer-streaming-route-topk`, `-host-mem`, `test-moe-lean-expert` 3/3) |
+| Q2 | met: pass lines with `--cpu-moe -fit off` and with `--hybrid-moe`. The first `--hybrid-moe` run failed at load (`no hybrid engine in this process`): the hook was missing in the qwen4exp graph; added |
+| Q3 | met: `-ub 512`, 4,375 and 15,560 tokens: first token and top-5 logprobs equal to 0.0000, text identical, needle answered. At chunk 2,048 with `--ctx-checkpoints 0` on both arms: first token within 0.0015 / 0.0021, text identical |
+| Q4 | see the table below |
+| Q5 | met on `--cpu-moe`: follow-up on the cached prefix (25 new tokens), a 3,661-token follow-up through the pass at position 4,462, and a rollback to the first prompt: ordinary and pass arms give the same text in all four requests |
+
+Cold prompt prefill rate, tokens/s (two reps agree within 3%):
+
+| arm | 4,375 tokens | 15,560 tokens |
+|---|---|---|
+| `--cpu-moe -fit off -ub 512` | 179-180 | 185-189 |
+| the same with `--lm-prefill --lm-prefill-ubatch 512` | 836 | 1,846-1,851 |
+| `--cpu-moe -fit off -ub 2048 --ctx-checkpoints 0` | 466-468 | 559-567 |
+| the same with `--lm-prefill` | 1,341-1,344 | 2,756-2,789 |
+| `--hybrid-moe` (default checkpoints, prefill window) | 397-410 | 545-554 |
+| `--hybrid-moe --lm-prefill` (default checkpoints) | 794-796 | 1,955-1,977 |
+| `--hybrid-moe --ctx-checkpoints 0` | 427-443 | 547-556 |
+| `--hybrid-moe --lm-prefill --ctx-checkpoints 0` | 1,410-1,411 | 2,852-2,907 |
+
+With default checkpoints the server cuts the last `4 + ubatch` tokens into their own batch; at chunk 2,048 that tail is a second
+pass, so `--ctx-checkpoints 0` is faster (no rollback then).
+
+Hybrid decode, teacher-forced one-token steps (`tools/dsv4-probe/tf_decode_compare.py`, 40 positions, distance of the reference's
+top-1 logprob, median / max):
+
+| comparison | 300-token context (reference stock `-ub 512`) | 6,000-token context (reference stock `-ub 2048`) |
+|---|---|---|
+| stock at another `-ub` (noise floor) | 0.015 / 0.421 | 0.029 / 0.231 |
+| `--hybrid-moe` | 0.009 / 0.215 | 0.015 / 0.206 |
+| `--hybrid-moe --hybrid-moe-slots 16` (miss path forced) | 0.008 / 0.170 | not run |
+| `--hybrid-moe --lm-prefill` | not run | 0.012 / 0.289 |
+
+Decode speed from the same sessions (not a controlled measurement): about 24-27 t/s with `--cpu-moe`, 55-83 t/s with
+`--hybrid-moe` after 48 generated tokens.
+
+## Observed, not defects of the pass
+
+- Unequal chunk shapes give different first tokens, in the ordinary path too: stock at `-ub 512` against `-ub 2048` differs by 0.56
+  nats on one prompt (top-1 flips). With default checkpoints and `--lm-prefill` the tail pass cuts at absolute chunk multiples, so it
+  is not the ordinary path's shape (measured 0.11 / 0.43 nats against `-ub 2048`). QSA selects blocks relative to the chunk, which
+  is the likely reason this model is shape sensitive (not tested).
+- The 4k needle prompt has a near tie after the answer marker (answer the code, or continue the document). Several arms continue the
+  document there (`--hybrid-moe` with and without the pass); the first-token distance between them is 0.02-0.05.
+- With `--hybrid-moe --lm-prefill` the idle preparation of the pass is on by default (fork behaviour, not Qwen4 specific): a stream of
+  one-token requests took 0.74 s each; with `--lm-prefill-prearm off` 0.02-0.04 s after the first two.
+
+## Decisions
+
+- D-Q4-1: QSA layers keep the ordinary masked attention over the ordinary KV views; the pass's implicit causal mask is not used
+  there. Reversible.
+- D-Q4-2: the k-pool inputs are captured per chunk after its memory context is applied. Reversible.
+- D-Q4-3: the layer-streaming runner refuses qwen4exp; only the server's `--lm-prefill` takes it.
+- D-Q4-4: the indexer KV cache is allocated in full (160 MiB at 32k context; it grows with `-c`). Alternative, a second lazy region,
+  needs a change in ggml-cuda. Reversible.
+- D-Q4-5: in-pass checkpoints (`--lm-prefill-fuse`), MTP / rollback snapshots and vision batches are declined by name.
+
+## Not tested
+
+Vision, the MTP block, contexts above 32k, `-np > 1`, `--lm-prefill-fuse`, bf16 slab, other quantisations of this model, Linux, the
+GTX 1070. No memcheck run. Hit-versus-fresh equality with `--hybrid-moe` (the dynamic cache is not residency invariant).
+
+## RAM and VRAM fit, decode on this machine (2026-12-05, merged tree)
+
+Question (owner): this model's size is the target; does it fit when system memory and VRAM are used together.
+
+Size split from the GGUF headers (58.0 GiB):
+
+| part | GiB |
+|---|---|
+| routed expert banks, 40 trunk layers (q8_0, 816 MiB per layer) | 31.9 |
+| per-layer embedding table (read row by row) | 20.3 |
+| MTP block (bf16, not used here) | 1.5 |
+| everything else | about 4.3 |
+
+Setup: RTX 5090 Laptop 24 GB, 61.7 GiB RAM, mains power, quiet machine (reads 2 MB/s, 54 GB available before the first arm),
+build of the merged tree (host tests 90/90). Server: `-c 32768 -np 1 -fa on --swa-full --ctx-checkpoints 0 --cache-ram 0
+--lm-prefill --lm-prefill-prearm off`. T adds `--hybrid-moe -fitt 1024`; N is T with `LLAMA_MOE_HYBRID_PIN_MIB=33792`; C is
+`--cpu-moe -ngl 99 -fit off`. Prompt of about 9.7k tokens, 200 greedy tokens, one warm-up and three measured requests per session
+(`tools/hybrid-tier/swap_ram_arms.py`). With these flags the decode request reprocesses the whole prompt (the recurrent memory
+cannot roll back one token), so every request is a full prefill and 200 decoded tokens.
+
+Order T N N T C (verdict `qwen4-pin1`, PASS, GPU clean):
+
+| arm | decode, pooled median | session medians | prefill of 9.7k tokens | disk read per request |
+|---|---|---|---|---|
+| T hybrid | 15.67 ms/token (63.8 tok/s) | 15.60, 15.74 | 4.7 s | 0.00 GB |
+| N hybrid, experts page-locked | 15.60 ms/token (64.1 tok/s) | 15.63, 15.58 | 4.7 s | 0.00 GB |
+| C stock, experts on the CPU (one session) | 36.73 ms/token (27.2 tok/s) | 36.73 | 4.4 s | up to 0.01 GB |
+
+An earlier single T session (`qwen4-t1`, first run after the build) gave 60.6-63.8 tok/s, 0.01 GB of disk per request, no
+pagefile writes and no server hard faults after the warm-up.
+
+Engine log, T, measured requests: expert cache 134 slots per layer of 256 at start (109 after a pass, then it regrows), hit rate
+90.6%, 14.4 promotions per token. Mean per token: engine span 10.3 ms (6.9 ms of it the attention front), host serve 1.8 ms,
+GPU waiting for the CPU experts 0.9 ms, gap between tokens 2.2 ms.
+
+Page-locking: without N nothing is locked (31.9 GiB is above the 24 GiB default budget). N reports 34.2 GB registered with no
+error; the reported registration time of 0.6 ms is surprising for that size and was not looked into. Hit rate, promotions, stall
+and generated text equal T. The rule set before the run (N counts only with a pooled median at least 5% lower and both sessions
+below both T sessions) is not met: no gain seen.
+
+Memory: system commit peaked at 79.2 GB of about 80 GB with the hybrid server (the pagefile grew), 64.5 GB with C, and returned
+to 18.8 GB afterwards. Available RAM stayed at 13.6 GB or more. What the commit consists of was not looked into.
+
+Conclusions and limits:
+
+- The model fits this machine as the engine is: requests read nothing from disk to speak of. Exclusive RAM/VRAM tiers (the swap of
+  `expert-swap-plan.md`) cannot make it faster here, since what they save is disk reads.
+- The GPU waits 0.9 ms per 15.7 ms token for the CPU experts, so a cache that never misses would gain on the order of 6%
+  (read off the log, not measured; promotion traffic not counted).
+- Not tested: other programs competing for RAM (the table and the experts then compete for the file cache),
+  decodes above 200 tokens, MTP, vision, `LLAMA_LM_POOL_INPLACE=1` on this model. All of it is one machine and short sessions.
+
+### At 262,144 context (2026-12-05, same build and flags, `-c 262144`)
+
+Owner request: "Use 262K".
+
+10k prompt, order T C T (verdict `qwen4-c262-10k`, PASS): hybrid 15.89 / 15.64 ms per token (63-64 tok/s, the same as at
+32k), stock `--cpu-moe` 36.42 ms per token (27.5 tok/s); prefill of 9.7k tokens 4.7 s against 4.4 s; no disk reads. The larger
+context costs the expert cache 11 slots at start (123 against 134 per layer; free VRAM 15,277 against 16,677 MiB) and nothing
+measurable in decode (hit rate 89.3%).
+
+Prompt of 250,000 tokens (needle prompt `tools/semantic-qa/gen-needle-prompt.py --target-tokens 250000`, four codes at 25/50/75/95%
+depth plus one knowledge item), one request per arm, prefill in the decode request, order T C (verdict `qwen4-c262-250k`, PASS):
+
+| arm | prefill of 250,000 tokens | decode of 200 tokens at 250k | answer |
+|---|---|---|---|
+| T hybrid | 130.0 s (1,922 tok/s) | 20.6 ms/token (48.5 tok/s) | all four codes and Paris |
+| C stock, `--cpu-moe` with `--lm-prefill` | 124.8 s (2,003 tok/s) | 40.3 ms/token (24.8 tok/s) | all four codes and Paris |
+
+Both prefills are layer-major passes of 16,384 tokens (15 full passes and one of 4,240); the pass rate falls from 2,740 tok/s on the
+first batch to 1,591 on the last (attention over the growing context). In the hybrid arm every batch's KV commit shrinks the expert
+cache, 123 -> 49 slots per layer at the end of the prompt (about 9.4 GiB given to KV and pass buffers). Decode then hits 77.2% (89%
+at 10k), with 2.8 ms of GPU wait for the CPU experts and 9.5 ms of attention front per token. Disk reads 0.04 GB per request, system
+commit peak 79.8 GB (hybrid) and 73.3 GB (stock) of about 80 GB, available RAM at least 12.9 GB.
+
+Limits: one session per arm at 250k, so the 4% prefill difference between the arms is not separated from session noise. One prompt
+type (repetitive filler). KV at the server default (no `-ctk`/`-ctv`, f16); q8_0 KV: next section.
+
+### q8_0 KV cache at 262,144 context (2026-12-05)
+
+Owner request: "Yes use q8." Arm Q = T plus `-ctk q8_0 -ctv q8_0`.
+
+Smoke (verdict `qwen4-q8-smoke`, 10k prompt, 100 tokens): the pass runs, the attention stays on the GPU (attention front 7.1 ms
+per token against 7.0 with f16), decode 52.6 tok/s over 100 tokens (not comparable with the 200-token f16 figures; per-token times
+match f16 within the spread of the f16 requests).
+
+250,000-token needle prompt, order Q T Q (verdict `qwen4-q8-250k`, PASS, one request per session):
+
+| arm | prefill | decode | expert cache at the end | hit rate | attention front | GPU wait for CPU experts |
+|---|---|---|---|---|---|---|
+| T f16 KV (this session / previous session) | 130.3 s / 130.0 s | 20.50 / 20.61 ms per token (48.8 / 48.5 tok/s) | 49 slots | 77.2% | 9.5 ms | 2.8 ms |
+| Q q8_0 KV (two sessions) | 130.0 s / 131.1 s | 23.45 / 23.20 ms per token (42.6 / 43.1 tok/s) | 63 slots | 79.2% | 12.2 ms | 2.3 ms |
+
+- q8 KV gives the expert cache 14 more slots per layer (about 1.75 GiB) and 2 points of hit rate, which saves 0.5 ms of waiting per
+  token, but its attention costs 2.8 ms more per token: decode is 12% slower. Prefill is unchanged.
+- At 10k tokens the attention front is the same for both types; the extra q8 cost appears with depth.
+- Likely reason (from the kernel selection in `fattn.cu`, not profiled): one-row decode with a quantized KV always takes the vector
+  kernel, f16 KV with grouped heads takes the tile / MMA kernel.
+- Answers: all four codes and Paris in every run. The q8 runs first repeat the question and then answer; the f16 runs answer directly.
+- Recommendation for this model: keep the f16 KV cache at 262k. q8 KV is only worth it if VRAM is needed for something else.

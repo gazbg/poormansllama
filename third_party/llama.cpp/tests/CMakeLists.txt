@@ -1,3 +1,5 @@
+find_package(Threads REQUIRED)
+
 llama_add_compile_flags()
 
 # Optional args:
@@ -159,7 +161,7 @@ if (NOT WIN32)
         NAME test-tokenizers-ggml-vocabs
         LABEL behavior
         WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
-        ARGS https://huggingface.co/ggml-org/vocabs ${PROJECT_SOURCE_DIR}/models/ggml-vocabs
+        ARGS https://huggingface.co/ggml-org-dev/vocabs ${PROJECT_SOURCE_DIR}/models/ggml-vocabs
     )
 endif()
 
@@ -188,6 +190,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-kv-cache.cpp LABEL behavior)
+    target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
@@ -235,7 +239,15 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     set_tests_properties(test-generate-fp8-models PROPERTIES FIXTURES_SETUP fp8-models)
     llama_test(test-fp8 NAME test-fp8-requantize LABEL "main behavior backend"
         ARGS --models "${FP8_MODEL_DIR}")
+    set(FP8_KV_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8-kv")
+    file(MAKE_DIRECTORY "${FP8_KV_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-fp8-kv-models LABEL "main behavior backend"
+        ARGS -a "^(llama|gemma3)$" -s 1 -o "${FP8_KV_MODEL_DIR}")
+    set_tests_properties(test-generate-fp8-kv-models PROPERTIES FIXTURES_SETUP fp8-kv-models)
+    llama_test(test-fp8 NAME test-fp8-kv LABEL "main behavior backend"
+        ARGS --models "${FP8_KV_MODEL_DIR}" --kv)
     set_tests_properties(test-fp8-requantize PROPERTIES FIXTURES_REQUIRED fp8-models)
+    set_tests_properties(test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-kv-models)
 endif()
 
 set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
@@ -294,6 +306,12 @@ llama_test_cmd(python3
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
 )
+llama_test_cmd(python3
+    NAME test-kv-cache-scales
+    LABEL "python behavior"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
+)
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -313,15 +331,16 @@ llama_build_and_test(
 )
 
 if (NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "s390x")
-    set(MODEL_NAME "tinyllamas/stories15M-q4_0.gguf")
+    set(MODEL_NAME "stories15M-q4_0.gguf")
     set(MODEL_HASH "SHA256=66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739")
 else()
-    set(MODEL_NAME "tinyllamas/stories15M-be.Q4_0.gguf")
+    set(MODEL_NAME "stories15M-be.Q4_0.gguf")
     set(MODEL_HASH "SHA256=9aec857937849d976f30397e97eb1cabb53eb9dcb1ce4611ba8247fb5f44c65d")
 endif()
 set(MODEL_DEST "${CMAKE_BINARY_DIR}/${MODEL_NAME}")
 
 add_test(NAME test-download-model COMMAND ${CMAKE_COMMAND}
+    -DREPO=ggml-org-dev/stories15M
     -DDEST=${MODEL_DEST}
     -DNAME=${MODEL_NAME}
     -DHASH=${MODEL_HASH}
@@ -337,6 +356,7 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
@@ -351,9 +371,18 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
-llama_build(test-backend-ops.cpp LINK ggml)
+llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+llama_build_and_test(test-sleep.cpp LINK ggml)
+llama_build_and_test(test-backend-sched.cpp LINK ggml)
+
+if (BUILD_SHARED_LIBS)
+    llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
+    target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
+else()
+    llama_build_and_test(test-llama-mmap.cpp LABEL behavior)
+endif()
 
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
@@ -362,6 +391,7 @@ llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
 
 if (APPLE)
     llama_build(test-rset-release.cpp)
+    llama_build_and_test(test-host-buffer-release.cpp LINK ggml)
 endif()
 
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
@@ -378,7 +408,11 @@ endif()
 # libmtmd
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
-llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd)
+llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
+
+# VOD-1 (docs/plans/vision-on-demand-plan.md): park / unpark of the vision projector. GPU test that needs a projector and a model path: built, NOT registered with ctest.
+# Run: test-mtmd-park <mmproj.gguf> <text-model.gguf> [cycles] under tools/with-gpu-lock.ps1
+llama_build(test-mtmd-park.cpp LINK mtmd)
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
@@ -434,6 +468,22 @@ if (LLAMA_LAYER_STREAMING)
     # order, and capability-probe fixtures. No CUDA, no model load.
     llama_build_and_test(test-layer-streaming-descriptors.cpp)
     target_compile_definitions(test-layer-streaming-descriptors PRIVATE LLAMA_LAYER_STREAMING)
+
+    # T-DV-02: host-only DeepSeek V4.1 package fixtures; part B (a real file, metadata only) runs when DSV41_GGUF is set
+    llama_build_and_test(test-layer-streaming-deepseek41-package.cpp)
+    target_compile_definitions(test-layer-streaming-deepseek41-package PRIVATE LLAMA_LAYER_STREAMING)
+
+    # T-DV-04: the expert reader; the class is not exported from libllama, so the test compiles it in
+    llama_build_and_test(test-expert-source.cpp)
+    target_sources(test-expert-source PRIVATE ../src/llama-expert-source.cpp)
+
+    # T-DV-11: the RAM tier of expert slices (same reason: compiled into the test)
+    llama_build_and_test(test-expert-pool.cpp)
+    target_sources(test-expert-pool PRIVATE ../src/llama-expert-pool.cpp ../src/llama-expert-source.cpp)
+
+    # the memory lock of the most used experts (same reason: compiled into the test); on Windows it also checks the real calls on a mapped temporary file
+    llama_build_and_test(test-expert-lock.cpp)
+    target_sources(test-expert-lock PRIVATE ../src/llama-expert-lock.cpp)
 
     # T-GPLR-56 A1: host-only proof of the pre-sink telemetry markers (process
     # start, load begin/end) that make Q computable. No CUDA, no model load.
@@ -506,6 +556,19 @@ if (LLAMA_LAYER_STREAMING)
     llama_build_and_test(test-layer-streaming-expert-split.cpp)
     target_compile_definitions(test-layer-streaming-expert-split PRIVATE LLAMA_LAYER_STREAMING)
 
+    # Review round 8: host-only proof of the Engram prefetch gate (src/llama-lm-epf.h): its meaning, no int overflow, and liveness (no deadlock) of the compute/thread model
+    # over a grid of gates, windows, chunk counts and Engram layer sets. No CUDA, no model load.
+    llama_build_and_test(test-layer-streaming-epf-gate.cpp)
+    target_compile_definitions(test-layer-streaming-epf-gate PRIVATE LLAMA_LAYER_STREAMING)
+
+    # Plan 12.23 (the final audit: no test covered the working-set trim watcher): host-only proof of the watcher's decisions (src/llama-hybrid-trim.h): the three triggers, their order,
+    # the back-off against a bystander, a simulated session and the environment parse, with negative controls. No OS call, no model.
+    llama_build_and_test(test-layer-streaming-trim-gate.cpp)
+    target_compile_definitions(test-layer-streaming-trim-gate PRIVATE LLAMA_LAYER_STREAMING)
+
+    # Plan 12.32: host-only proof of the --lm-prefill default batch for DeepSeek V4.1 (include/llama-lm-batch.h): the rule, the cases it must not touch, bounds, negative controls.
+    llama_build_and_test(test-layer-streaming-lm-batch.cpp)
+
     # G14: host-only BITWISE equivalence of the lean host expert leg of the
     # hybrid MoE decode (src/llama-moe-lean.h) against the ggml graph it
     # replaces, over the quantization types a model may use, every miss count,
@@ -517,6 +580,18 @@ if (LLAMA_LAYER_STREAMING)
     add_test(NAME test-moe-lean-expert COMMAND $<TARGET_FILE:test-moe-lean-expert>)
     set_property(TEST test-moe-lean-expert PROPERTY LABELS main)
 
+    # Batched read of experts that are not in memory (src/llama-moe-miss-read.h, header only): the working-set check and the byte ranges. No CUDA, no model load.
+    add_executable(test-moe-miss-read test-moe-miss-read.cpp)
+    target_link_libraries(test-moe-miss-read PRIVATE ggml)
+    add_test(NAME test-moe-miss-read COMMAND $<TARGET_FILE:test-moe-miss-read>)
+    set_property(TEST test-moe-miss-read PROPERTY LABELS main)
+
+    # Predicted read-ahead of routed experts (src/llama-moe-ahead.h, header only): the choice, the reader threads with fake reads, the counters. No CUDA, no model load.
+    add_executable(test-moe-ahead test-moe-ahead.cpp)
+    target_link_libraries(test-moe-ahead PRIVATE ggml)
+    add_test(NAME test-moe-ahead COMMAND $<TARGET_FILE:test-moe-ahead>)
+    set_property(TEST test-moe-ahead PROPERTY LABELS main)
+
     # Hybrid MoE decode with NON-quantized expert banks (bf16 layers of the Q8_K_XL quants): every cache miss is one zero slot, so a token's ids repeat
     # a slot, and CUDA MUL_MAT_ID (mmf) would write one output per (token, expert) only. Checks the flagged node against the CPU backend for bf16, f16,
     # f32, q8_0 and q4_K banks. Initializes CUDA when a device exists (SKIP otherwise): run it under tools/with-gpu-lock.ps1.
@@ -524,6 +599,13 @@ if (LLAMA_LAYER_STREAMING)
     target_link_libraries(test-moe-hybrid-dup-ids PRIVATE ggml)
     add_test(NAME test-moe-hybrid-dup-ids COMMAND $<TARGET_FILE:test-moe-hybrid-dup-ids>)
     set_property(TEST test-moe-hybrid-dup-ids PROPERTY LABELS main gpu)
+
+    # --hybrid-moe-pool: the expert-pool buffer (reserved address range, memory mapped and unmapped in handles): copies and MUL_MAT_ID across handle borders,
+    # release returns memory, the low handles survive a release and a recommit. Initializes CUDA when a device exists (SKIP otherwise): run it under tools/with-gpu-lock.ps1.
+    add_executable(test-moe-hybrid-pool test-moe-hybrid-pool.cpp)
+    target_link_libraries(test-moe-hybrid-pool PRIVATE ggml)
+    add_test(NAME test-moe-hybrid-pool COMMAND $<TARGET_FILE:test-moe-hybrid-pool>)
+    set_property(TEST test-moe-hybrid-pool PROPERTY LABELS main gpu)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

@@ -93,8 +93,8 @@ GGML_BACKEND_API void   ggml_backend_cuda_timing_event_free(void * handle);
 // host mailbox shared by the CUDA kernels and the host miss engine. It lives in
 // pinned, device-mapped host memory; req_seq and res_seq sit on their own cache
 // lines. The device posts misses then req_seq; the host writes y then res_seq.
-#define GGML_MOE_HYBRID_MAX_EMBD  4096
-#define GGML_MOE_HYBRID_MAX_USED  8
+#define GGML_MOE_HYBRID_MAX_EMBD  8192   // was 4096; DeepSeek V4.1 has n_embd 5120 (the kernels loop over n_embd with strides; only the mailbox arrays x and y scale with it)
+#define GGML_MOE_HYBRID_MAX_USED  12     // was 8; Laguna routes 10 experts per token (plan 12.33). pad2 below keeps ids + w + pad2 at 112 bytes, so x stays at offset 192 and the mailbox keeps its size (valid up to 13: at 14 pad2 would be empty, which MSVC refuses; w moves with MAX_USED, so the kernel (ggml-cuda.dll) and the engine (llama.dll) must be built from the same header)
 #define GGML_MOE_HYBRID_MAX_LAYER 128
 struct ggml_moe_hybrid_mailbox {
     volatile int32_t req_seq;
@@ -105,7 +105,7 @@ struct ggml_moe_hybrid_mailbox {
     int32_t pad1;
     int32_t ids[GGML_MOE_HYBRID_MAX_USED];
     float   w[GGML_MOE_HYBRID_MAX_USED];
-    int32_t pad2[12];
+    int32_t pad2[28 - 2*GGML_MOE_HYBRID_MAX_USED];
     float   x[GGML_MOE_HYBRID_MAX_EMBD];
     volatile int32_t res_seq;
     int32_t pad3[15];
@@ -130,6 +130,16 @@ GGML_BACKEND_API bool ggml_backend_cuda_event_ready(ggml_backend_event_t event);
 // hand the auxiliary stream's queued work to the GPU now (cudaStreamQuery): under WDDM the driver
 // batches submissions and would otherwise start them only at the next synchronizing call
 GGML_BACKEND_API void ggml_backend_cuda_aux_flush(ggml_backend_t backend);
+// swap probe (opt-in): copy device regions back to host memory beside a batch of copies on the auxiliary stream. mode 1: on a flushed stream of its own, which the auxiliary stream waits for in end(); modes 4 and 5: as 1, but begin() is called early and up_begin(wait) is called before the up copies are queued; with wait it first waits on the host for the down copies and returns that wait in ms (mode 4); else on the auxiliary stream ahead of the batch
+// call begin(), (mode 4: up_begin()), queue the up copies on the auxiliary stream, call end(). prev_ms[4] (may be NULL) gets up, down, joint time and down start relative to up start of the previous batch; prev_ms[0] is -1 if unknown
+GGML_BACKEND_API void ggml_backend_cuda_swap_down_begin(ggml_backend_t backend, int mode, void * const * dsts, const void * const * srcs, const size_t * sizes, size_t count, double * prev_ms);
+GGML_BACKEND_API double ggml_backend_cuda_swap_up_begin(ggml_backend_t backend, bool wait);
+GGML_BACKEND_API void ggml_backend_cuda_swap_down_end(ggml_backend_t backend, int mode);
+// expert swap (opt-in): copy n_pairs * per_pair device regions back to pinned host memory on a stream of their own and record one event per pair, flushed. One batch at a time per device:
+// wait() blocks the calling thread until a pair of the last batch has landed, synchronize() until all have
+GGML_BACKEND_API void ggml_backend_cuda_copyback(ggml_backend_t backend, void * const * dsts, const void * const * srcs, const size_t * sizes, size_t n_pairs, size_t per_pair);
+GGML_BACKEND_API void ggml_backend_cuda_copyback_wait(ggml_backend_t backend, size_t pair);
+GGML_BACKEND_API void ggml_backend_cuda_copyback_synchronize(ggml_backend_t backend);
 // small host-to-device buffer copies (<= 256 KiB, the activation hops of CPU layers) as a kernel reading pinned memory instead of a copy-engine copy
 GGML_BACKEND_API void ggml_backend_cuda_set_hop_kernel(bool on);
 // flash attention with a quantized K/V cache: convert K and V to f16 one KV head at a time (scratch / n_head_kv). Default: LLAMA_FATTN_HEAD_TILE=1. Call before the first context is created (the reserve sizes the scratch)

@@ -25,6 +25,7 @@ struct llama_layer_streaming;
 
 // G32: the server's layer-major prefill (llama-lm-prefill.cpp)
 struct llama_lm_prefill_params;
+struct llama_lm_prefill_progress;
 struct llama_lm_state;
 struct llama_lm_state_deleter { void operator()(llama_lm_state * s) const; };
 struct llama_lm_link;
@@ -36,10 +37,13 @@ struct llama_dense_stream_params;
 struct llama_lm_plan {
     bool                 ok          = false;
     llama_seq_id         seq         = 0;
-    llama_pos            p0          = 0;     // position of the batch's first token
-    int64_t              c0          = 0;     // KV cell of position 0 of the sequence (the pass addresses keys relative to it)
+    llama_pos            p0          = 0;     // the sequence's next position (newest position + 1); the chunk boundaries are cut at multiples of the chunk width in it
+    llama_pos            pos0        = 0;     // VOD-4: the position of the batch's first row (== p0, except behind an M-RoPE image, which advances the position by the image's extent)
+    uint32_t             n_old       = 0;     // VOD-4: the cells the sequence holds behind the batch (== p0, except with M-RoPE image rows, which share one position): the batch's cells start at c0 + n_old
+    int64_t              c0          = 0;     // KV cell of the sequence's first position (the pass addresses keys relative to it)
     int32_t              n           = 0;
     bool                 want_logits = false; // the last token's logits are wanted
+    bool                 embd        = false; // VOD-4: the batch carries embeddings only (the rows of an image chunk), no token ids
     std::vector<int32_t> widths;              // chunk widths, in order
     std::vector<int32_t> snap_cuts;           // G42: token counts at which the recurrent state is kept (each one is a chunk boundary)
     std::vector<int32_t> snap_chunk;          // G42: the chunk that ends at each of them
@@ -126,11 +130,15 @@ struct llama_context {
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
+    float * get_embeddings_span(int32_t span);
 
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
 
     float * get_embeddings_layer_inp(uint32_t lid);
+
+    ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
+    ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -159,9 +167,21 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_dev(bool value);
+
+    // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
+    bool supports_embd_row() const;
+
+    // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
+    bool set_embeddings_nextn_dev(bool value);
+    bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
+    bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
+
+    // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
+    bool set_ctx_state_src(llama_context * ctx_src);
+    bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
-    void set_warmup(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
@@ -257,7 +277,7 @@ struct llama_context {
             ggml_opt_result_t                result,
             const std::vector<llama_token> & tokens,
             const std::vector<llama_token> & labels_sparse,
-            llama_batch                    & batch,
+            llama_batch_ext                & batch,
             ggml_opt_epoch_callback          callback,
             bool                             train,
             int64_t                          idata_in_loop,
@@ -275,6 +295,9 @@ private:
 
     void output_reorder();
 
+    // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
+    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
+
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
 
@@ -282,12 +305,20 @@ private:
     // from backend into host-side embd_layer_inp buffers
     bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
 
+    // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
+    void layer_inp_dev_alloc();
+
+    // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
+    bool h_nextn_dev_alloc();
+
+    ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
+
     //
     // graph
     //
 
 public:
-    uint32_t graph_max_nodes(uint32_t n_tokens) const;
+    uint32_t graph_max_nodes() const;
 
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
@@ -342,7 +373,6 @@ public:
 
     // G31: forget the cached decode graph (it points at tensors that a hybrid cache resize freed); the next decode builds a new one
     void drop_graph_reuse();
-    void reset_graph_reuse();   // both result buffers (since llama_batch_ext the context keeps two) and the active marker, without a synchronize()
 
     // G31s: install (or, with nullptr, remove) an evaluation callback for the next decodes; the scheduler's current one is replaced at once
     void set_eval_cb(ggml_backend_sched_eval_callback cb, void * user_data);
@@ -368,11 +398,18 @@ public:
     void lm_note(const llama_batch & b, const llama_lm_plan & pl) const;   // LLAMA_LM_LOG=1: why a big enough batch was not taken
     bool lm_acquire(const llama_lm_plan & pl);   // false: nothing is held, the batch takes the ordinary path
     void lm_release();
+    bool lm_ring_ensure();           // T-RT-2: allocate the bank ring again when it was released (false: failed, the decode must fail)
+    void lm_ring_drop();             // T-RT-2: free the bank ring's pinned buffers (LLAMA_LM_RING_RELEASE)
+    bool lm_ring_take_failure();     // T-RT-2: true once after a failed lm_ring_ensure
+    void lm_main_sched_free();   // --lm-prefill-free-sched: free the context's own compute buffers for the pass
+    void lm_main_sched_back();   // ... and reserve them again
+    bool lm_window_wanted() const;   // T-POOL-03: this context's pass takes its slot window from the hybrid expert pool
     int  lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all);   // 0 done, 1 nothing changed (ordinary path), < 0 failed
-    bool lm_acquire_n(int64_t n_tokens, int32_t wmax);               // G42: the resources for a batch of n_tokens whose widest chunk is wmax
+    bool lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode = false);               // G42: the resources for a batch of n_tokens whose widest chunk is wmax
     bool lm_stage_first();                                           // G42: copy the banks of the first streamed layers into the slot window
     bool lm_decode_begin(const llama_batch & b, llama_lm_plan & plan);   // G42: what decode() does about the pass: plan, acquire (true: the resources are held for this decode), or give an armed pass back
     void lm_release_if_live();                                       // G42: the destructor's release of an armed pass
+    void lm_sched_restore();                                         // T-DV-08j: recreate and reserve the context's scheduler after the pass dropped it
     bool lm_prearm(llama_seq_id seq, int64_t n_tokens);              // G42: see llama_lm_prefill_arm
     void lm_disarm();
     void lm_snap_request(const int32_t * cuts, int32_t n_cuts);
@@ -382,7 +419,12 @@ public:
     bool    lm_snap_take(int32_t i, std::vector<uint8_t> & out);
     int64_t lm_n_pass() const;
     bool    lm_is_armed() const;
+    void    lm_set_progress(void (*cb)(const struct llama_lm_prefill_progress *, void *), void * user_data);     // see llama_lm_prefill_set_progress
 #endif
+
+    // both result buffers (since llama_batch_ext the context keeps two) and the active marker, without a synchronize().
+    // Defined unconditionally in llama-context.cpp, so it is declared outside LLAMA_LAYER_STREAMING (T-DV-01).
+    void reset_graph_reuse();
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -401,8 +443,22 @@ private:
 
     llm_graph_cb graph_get_cb() const;
 
-    // create a new backend scheduler for a graph of the specified size and register the callbacks below
-    void sched_new(size_t max_nodes, bool parallel);
+    // parameters defining the backend scheduler instance
+    struct sched_params {
+        size_t max_nodes  = 0;
+        bool   parallel   = false;
+        bool   op_offload = false;
+
+        // a scheduler can serve any graph of up to max_nodes nodes
+        bool can_reuse(const sched_params & other) const {
+            return parallel   == other.parallel
+                && op_offload == other.op_offload
+                && max_nodes  <= other.max_nodes;
+        }
+    };
+
+    // create a new backend scheduler with the given parameters, unless the current one can be reused
+    void sched_new(const sched_params & params);
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
@@ -477,6 +533,9 @@ private:
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
     std::map<llama_seq_id, std::vector<float>> embd_seq;
 
+    // span embeddings output, see llama_get_embeddings_pool_span()
+    std::map<int32_t, std::vector<float>> embd_span;
+
     // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;
 
@@ -493,6 +552,8 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
 
@@ -555,6 +616,33 @@ private:
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
+    ggml_context_ptr        ctx_layer_inp_dev;
+    ggml_backend_buffer_ptr buf_layer_inp_dev;
+    ggml_tensor *           layer_inp_dev = nullptr;
+    ggml_backend_dev_t      layer_inp_dev_dev = nullptr;
+    ggml_backend_t          layer_inp_backend = nullptr;
+
+    // ordering with the reader context (no host sync):
+    //   written - recorded by this context after the batch, waited on by the reader
+    //   read    - recorded by the reader after it consumed the rows, waited on by this context
+    ggml_backend_event_ptr ev_layer_inp_written;
+    ggml_backend_event_ptr ev_layer_inp_read;
+    bool ev_layer_inp_read_recorded = false;
+
+    // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
+    // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
+    // ordered with the reader context like the layer input buffer
+    ggml_context_ptr        ctx_h_nextn_dev;
+    ggml_backend_buffer_ptr buf_h_nextn_dev;
+    ggml_tensor *           h_nextn_dev = nullptr;
+    ggml_backend_dev_t      h_nextn_dev_dev = nullptr;
+    ggml_backend_t          h_nextn_backend = nullptr;
+    ggml_backend_event_ptr  ev_h_nextn_written;
+    ggml_backend_event_ptr  ev_h_nextn_read;
+    bool ev_h_nextn_written_recorded = false;
+    bool ev_h_nextn_read_recorded    = false;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

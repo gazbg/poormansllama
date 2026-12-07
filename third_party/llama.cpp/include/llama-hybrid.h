@@ -34,6 +34,12 @@ LLAMA_API void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_
 // expert cache gives the room for its compute buffers back afterwards. Call once, after llama_hybrid_set_margin. ubatch_big <= the context's ubatch: off.
 LLAMA_API void llama_hybrid_set_prefill(struct llama_context * ctx, int32_t ubatch_big, int32_t min_tokens, int32_t max_slots);
 
+// VOD-2 (docs/plans/vision-on-demand-plan.md): a transient user of device memory, such as the vision projector's encode window, asks for need_bytes. The expert cache shrinks as it does for a layer-major
+// pass (to its floor with LLAMA_MOE_HYBRID_PREFILL_FREE_ALL), and the keep-free margin of llama_hybrid_set_margin holds. Returns false, with the cache restored, when the room cannot be made.
+// llama_hybrid_vram_release() ends the window; the cache regrows at the first decode of <= 16 tokens (consecutive windows and passes of one request share one shrink). Call between decodes only.
+LLAMA_API bool llama_hybrid_vram_acquire(struct llama_context * ctx, int64_t need_bytes);
+LLAMA_API void llama_hybrid_vram_release(struct llama_context * ctx);
+
 // Seed the expert cache's popularity statistics from the routing of the last n_tokens tokens of a prompt (read from the 17 .. min_tokens-1 token decodes the server cuts before the end of a prompt), so that
 // the first generated tokens already find the experts of the new prompt. n_tokens <= 0: off. Call once, after llama_hybrid_set_margin.
 LLAMA_API void llama_hybrid_set_seed(struct llama_context * ctx, int32_t n_tokens);
@@ -48,6 +54,10 @@ struct llama_lm_prefill_params {
     int32_t min_tokens;   // smallest batch that is taken (1024)
     int32_t act_bf16;     // 1: bf16 activation slab (half the memory), 0: f32
     int32_t device;       // CUDA device index (0)
+    int32_t copy_piece_mib;  // paced bank copies: piece size in MiB, 0 = off (one copy per bank), -1 = the default (Flint 64, others off; env LLAMA_LM_COPY_PIECE_MIB)
+    int32_t copy_window;     // paced bank copies: pieces in flight, -1 = the default (2; env LLAMA_LM_COPY_WINDOW)
+    int32_t mm_batches;      // VOD-4 (DL-20): 1: the pass also takes the batches of an image prompt (embedding rows, text behind an image: M-RoPE cells outnumber positions); 0 (default): it declines them as before
+    int32_t free_main_sched; // 1: when the memory guard cannot make room for a pass inside decode(), the context's own compute buffers (~1 GiB at -ub 512) are freed for the duration of the pass and reserved again after it (~0.15 s); 0: the batch takes the ordinary path
 };
 LLAMA_API struct llama_lm_prefill_params llama_lm_prefill_default_params(void);
 
@@ -56,6 +66,22 @@ LLAMA_API struct llama_lm_prefill_params llama_lm_prefill_default_params(void);
 LLAMA_API bool llama_lm_prefill_enable(struct llama_context * ctx, const struct llama_lm_prefill_params * p, char * err, size_t err_len);
 LLAMA_API void llama_lm_prefill_disable(struct llama_context * ctx);
 LLAMA_API bool llama_lm_prefill_active(const struct llama_context * ctx);
+
+// Statistics of a running layer-major pass. The whole batch runs inside one llama_decode, and no token of it is finished before the last layer, so the caller cannot measure progress from outside.
+// The callback runs on the thread inside llama_decode: after each layer of a segment (done false) and once when the pass has finished (done true).
+struct llama_lm_prefill_progress {
+    int32_t n_tokens;     // tokens in the pass
+    int32_t layer;        // layers finished in the current segment
+    int32_t n_layer;
+    int32_t segment;      // current segment, counted from 1 (each segment is one sweep of the layers)
+    int32_t n_segments;
+    float   fraction;     // 0 .. 1: layer sweeps weighted by the segment's tokens (an estimate of the work done)
+    double  seconds;      // since the pass started
+    bool    done;
+};
+typedef void (*llama_lm_prefill_progress_cb)(const struct llama_lm_prefill_progress * p, void * user_data);
+// call after llama_lm_prefill_enable; cb == NULL: off (the default)
+LLAMA_API void llama_lm_prefill_set_progress(struct llama_context * ctx, llama_lm_prefill_progress_cb cb, void * user_data);
 
 // G42: checkpoints taken INSIDE the layer-major pass. For the NEXT llama_decode only: token counts (from the batch's first token, 0 < cut < n_tokens) at which the sequence's recurrent state is wanted.
 // A pass that takes the batch cuts a chunk boundary at each of them and keeps the state there; llama_lm_prefill_snap_count says how many it made (0: the batch took the ordinary path, nothing was kept).
@@ -106,6 +132,14 @@ LLAMA_API void llama_dense_stream_stats(const struct llama_context * ctx, int64_
 
 // Stop the helper threads and the callbacks of this API; call before the context is freed.
 LLAMA_API void llama_hybrid_shutdown(void);
+// The server tells the idle trim (env LLAMA_HYBRID_IDLE_TRIM_S) whether a slot is processing: busy = true while any slot works, false when all slots are idle. With this signal the trim only runs between requests;
+// without it the trim watches the decode hook alone and can fire inside a long decode call or a pass. A cheap no-op when the idle trim is off.
+LLAMA_API void llama_hybrid_set_busy(bool busy);
+// --gpu-instances: call first on the thread that loads one instance's model and runs its decode loop. The hybrid / layer-major state of this API and the lazily committed KV buffers are
+// per such thread; `cuda_ordinal` is the device that instance lives on (the lazy KV commits of this thread only see that device's buffers).
+LLAMA_API void llama_hybrid_bind_thread(int32_t cuda_ordinal);
+// --gpu-instances: while on, every model load of this process maps a given model file ONCE and shares that mapping (one copy of the host weights, one page-lock registration). Call before the first load
+LLAMA_API void llama_model_share_mmaps(bool on);
 // CUDA flash attention (TILE / MMA kernels) with a quantized K/V cache: convert K and V to f16 one KV head at a time instead of the whole layer (scratch / n_head_kv). Before the first context is created
 LLAMA_API void llama_fattn_head_tile(bool on);
 

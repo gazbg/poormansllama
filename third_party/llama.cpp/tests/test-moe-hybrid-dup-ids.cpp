@@ -1,13 +1,13 @@
 // Regression test for the hybrid MoE decode on a model whose routed-expert banks are NOT quantized (the bf16 layers of the Unsloth Q8_K_XL quants of Qwen3.6-35B-A3B).
 //
 // The hybrid engine (src/llama-moe-hybrid.cpp) maps every expert that is not in its VRAM cache to ONE zero slot, so the ids of a token routinely repeat a slot.
-// CUDA MUL_MAT_ID sends floating-point banks through mmf, whose id helper keeps ONE entry per (token, expert): the other outputs are never written and the model reads
-// stale memory (measured 2026-10-19: Q8_K_XL answered "2, 3, 5, 5, 7, 9, ..." for the first primes while Q4_K_S, whose banks are all quantized and go through mmvq, was right).
-// The hybrid graph marks its MUL_MAT_ID nodes with GGML_MOE_HYBRID_ID_FLAG_DUP so the dispatch keeps them on the per-output kernels (mmvq / mmvf).
+// Before upstream b13010, CUDA MUL_MAT_ID sent floating-point banks through mmf, whose id helper kept ONE entry per (token, expert): the other outputs were never
+// written and the model read stale memory (measured 2026-10-19: Q8_K_XL answered "2, 3, 5, 5, 7, 9, ..." for the first primes while Q4_K_S, whose banks are all
+// quantized, was right). Upstream b13010 writes one output per id position (llama.cpp #32505); only its few-column MMQ still dedups, and the hybrid graph marks its
+// MUL_MAT_ID nodes with GGML_MOE_HYBRID_ID_FLAG_DUP so the dispatch skips that kernel.
 //
 // This test builds exactly that situation: expert banks of every type a model may use, [k, n, E] with the last slot all zero, ids with 0..8 distinct hits followed by the
-// zero slot repeated, 1..4 tokens (the hybrid widths). The flagged node must match the CPU backend, which handles repeated ids correctly. The UNflagged node is run and
-// reported but not asserted: whether the stale memory happens to be right is not a property to pin.
+// zero slot repeated, 1..4 tokens (the hybrid widths). The flagged node must match the CPU backend, which handles repeated ids correctly.
 //
 // Needs a CUDA device; without one it prints SKIP and returns 0. It initializes CUDA, so run it under tools/with-gpu-lock.ps1.
 //
@@ -42,7 +42,7 @@ static int n_failures = 0;
 static const int K      = 256; // contraction length of the bank rows (a multiple of every block size used)
 static const int N_ROWS = 64;  // output rows of one expert
 static const int N_SLOT = 20;  // slots incl. the zero slot (the last one)
-static const int N_USED = 8;
+static const int N_USED = 10;   // plan 12.33: was 8; Laguna routes 10 experts per token (the engine's limit is GGML_MOE_HYBRID_MAX_USED)
 
 static std::vector<char> quantize_rows(ggml_type type, const std::vector<float> & f, int64_t n_rows, int64_t n_per_row) {
     std::vector<char> out(ggml_row_size(type, n_per_row)*n_rows);
@@ -128,7 +128,7 @@ int main() {
 
     struct type_case { ggml_type type; double tol; };
     const type_case types[] = {
-        { GGML_TYPE_BF16, 3e-2 }, { GGML_TYPE_F16, 3e-2 }, { GGML_TYPE_F32, 1e-3 }, { GGML_TYPE_Q8_0, 4e-2 }, { GGML_TYPE_Q4_K, 1.5e-1 }, // CUDA quantizes the activation to q8_1, the CPU to q8_K: the noise floor of a k=256 dot, not the ids
+        { GGML_TYPE_BF16, 3e-2 }, { GGML_TYPE_F16, 3e-2 }, { GGML_TYPE_F32, 3e-2 }, { GGML_TYPE_Q8_0, 4e-2 }, { GGML_TYPE_Q4_K, 1.5e-1 }, // CUDA quantizes the activation to q8_1, the CPU to q8_K (f32 banks run on tensor cores in TF32): the noise floor of a k=256 dot, not the ids
     };
 
     std::mt19937 rng(1234);
@@ -166,16 +166,14 @@ int main() {
 
                 const std::vector<float> ref  = run_mul_mat_id(cpu, tc.type, w, x, ids, T, false);
                 const std::vector<float> got  = run_mul_mat_id(gpu, tc.type, w, x, ids, T, true);
-                // the unflagged dispatch is the negative control: with repeated ids it used to drop them silently (mmf / mmq keep one entry per (token, expert)); since the
-                // upstream sync the same input reaches the host-sorted fallback of ggml_cuda_mul_mat_id, which asserts that every (token, expert) pair is listed once and aborts.
-                // It therefore only runs on request (MOE_HYBRID_DUP_BARE=1); the flagged dispatch above is the one the hybrid decode uses.
+                // the unflagged dispatch is a control, run on request (MOE_HYBRID_DUP_BARE=1): since upstream b13010 it should match too on this GPU
                 static const bool run_bare = std::getenv("MOE_HYBRID_DUP_BARE") != nullptr;
                 const std::vector<float> bare = run_bare ? run_mul_mat_id(gpu, tc.type, w, x, ids, T, false) : ref;
                 const double e_flag = rel_err(got, ref);
                 const double e_bare = rel_err(bare, ref);
                 CHECK(e_flag < tc.tol, "%s T=%d variant=%d: flagged MUL_MAT_ID differs from the CPU reference by %.3g (tolerance %.3g)", ggml_type_name(tc.type), T, variant, e_flag, tc.tol);
                 std::printf("  %-5s T=%d variant=%d dup=%d flagged err %.2e%s | unflagged err %.2e%s\n", ggml_type_name(tc.type), T, variant, (int) has_dup, e_flag,
-                            e_flag < tc.tol ? " ok" : " FAIL", e_bare, (e_bare >= tc.tol && has_dup) ? "  <- the unflagged dispatch drops repeated ids" : "");
+                            e_flag < tc.tol ? " ok" : " FAIL", e_bare, (e_bare >= tc.tol && has_dup) ? "  <- the unflagged dispatch differs (repeated ids dropped?)" : "");
             }
         }
     }

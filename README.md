@@ -1,8 +1,19 @@
-# qwen38GZI
+# Optimized llama cpp for single 8GB and 16GB GPUS for 262k context (for GTX 1070)
 
-Layer-residency inference for llama.cpp: running Mixture-of-Experts Qwen models
-on a GPU with less VRAM than the model needs, and faster prompt processing and
-token generation than the stock `llama-server` on the same card.
+<p align="center"><img src="docs/readme-banner.svg" alt="35B model on 8 GB VRAM, 262K context, 600+ tok/s prefill, 30+ tok/s generation" width="900"></p>
+
+## What it is
+
+I used black magic to make it run almost as fast as it would if the model is fully in the VRAM.
+
+The main goal was to have max context on a q5 MOE model for agentic work on an old PC with a GTX 1070. 
+It also will dynamically load the vision if a vision request came in and process it on the GPU. 
+
+[Qwen3.8-35B-A3B-UD-Q5_K_XL](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/blob/main/Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf) (26.6 GB ) on GTX 1070 8GB VRAM 262k context + Vision  : 
+```
+prompt eval time (Prefill)   =    51886 tokens (    1.64 ms per token,   610.73 tokens per second)
+eval time (token generation) =    2328 tokens (    36.31 ms per token,    27.54 tokens per second)
+```
 
 This repository is the research record and the code. The llama.cpp fork is
 vendored in `third_party/llama.cpp/` as plain files (no submodule). Experiment
@@ -11,6 +22,37 @@ history is in `docs/` and in the archive branches listed in
 
 Status as of 2026-10-18. The record ends with entry G42 in
 [docs/currentstate.md](docs/currentstate.md).
+
+## Start here
+
+**Quick start** — the setup wizard checks the environment, installs missing
+toolchain pieces (behind a y/n), builds the server, downloads the chosen
+model, and emits a ready-to-run `run-server.*` with the measured flags:
+
+```powershell
+# Windows
+git clone https://github.com/gazbg/poormansllama.git; cd poormansllama
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+```bash
+# Linux
+git clone https://github.com/gazbg/poormansllama.git && cd poormansllama
+bash setup.sh
+```
+
+There is as wizard when you run the setup. You can go with the default. Min RAM 32gb. Never tested on lower as the model you choose has to fit in the system RAM. Maybe it would work on 16gb but never tested.
+
+Choose the model only:
+   1) qwen38: dense hybrid - Qwen3.8-27B-UD-Q4_K_M.gguf, 15.4 GiB [Q: q4k_m]
+   2) qwen36: MoE - Qwen3.6-35B-A3B-UD-Q4_K_M.gguf, 20.6 GiB [Q: q4k_m] (default)
+   3) flint: SWA MoE - flint-UD-Q5_K_XL.gguf, 27.9 GiB [Q: q5k_xl]
+   4) qwen38: dense hybrid - Qwen3.8-27B-UD-Q5_K_XL.gguf, 19.4 GiB [Q: q5k_xl (alt)]
+   5) qwen36: MoE - Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf, 24.7 GiB [Q: q5k_xl (alt)]
+   6) qwen36: MoE + MTP - Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf, 36.4 GiB [Q: q8k_xl (alt)]
+   7) apex35: MoE + MTP - Apex-35B-V1.0-Q5_K_M.gguf, 23.6 GiB [Q: q5k_m]
+
+You should not see a difference in speed between Q4 and Q5 models , the main difference is how much free RAM will it leave when loaded for your needs. 
 
 ## What it does
 
@@ -47,10 +89,11 @@ Limits:
   turns are not helped. Decoding is handled by `--hybrid-moe`. See
   [DESIGN](docs/guide/DESIGN.md#6-limits) for the full list.
 
-## Start here
+
 
 | Document | Read it for |
 |---|---|
+| [docs/SETUP.md](docs/SETUP.md) | The setup wizard: flags, exit codes, recipes, troubleshooting |
 | [docs/guide/USAGE.md](docs/guide/USAGE.md) | Build, run, first request, measuring, troubleshooting |
 | [docs/guide/LINUX-PASCAL.md](docs/guide/LINUX-PASCAL.md) | Building and running on Linux, and the measured prefill and decode work on a GTX 1070 (8 GiB, no tensor cores) |
 | [docs/guide/DESIGN.md](docs/guide/DESIGN.md) | Why it is built this way, what is on by default, current state and limits |

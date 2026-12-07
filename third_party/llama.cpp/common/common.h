@@ -174,18 +174,20 @@ enum common_params_sampling_config : uint64_t {
 };
 
 enum common_speculative_type {
-    COMMON_SPECULATIVE_TYPE_NONE,          // no speculative decoding
-    COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE,  // standalone draft model speculative decoding
-    COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,  // Eagle3 speculative decoding
-    COMMON_SPECULATIVE_TYPE_DRAFT_MTP,     // Multi-token prediction
-    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,  // DFlash speculative decoding
-    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,  // DSpark speculative decoding (DFlash + Markov head)
-    COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,  // simple self-speculative decoding based on n-grams
-    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,   // self-speculative decoding with n-gram keys only
-    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
+    COMMON_SPECULATIVE_TYPE_NONE,           // no speculative decoding
+    COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE,   // standalone draft model speculative decoding
+    COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   // Eagle3 speculative decoding
+    COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      // Multi-token prediction
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,   // DFlash speculative decoding
+    COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   // DSpark speculative decoding (DFlash + Markov head)
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  // DFlash2 speculative decoding (DFlash + selector)
+    COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, // LiliCorr speculative decoding (DFlash + scorer)
+    COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,   // simple self-speculative decoding based on n-grams
+    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,    // self-speculative decoding with n-gram keys only
+    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
-    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
-    COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
+    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
 // Grammar type enumeration
@@ -278,6 +280,7 @@ struct common_params_sampling {
     common_grammar                      grammar;          // optional grammar constraint (user / output-format / tool-calls)
     bool                                grammar_lazy = false;
     std::vector<common_grammar_trigger> grammar_triggers; // optional triggers (for lazy grammars)
+    std::string                         json_schema;      // schema the output-format grammar was built from, applied through the chat template
     std::set<llama_token>               preserved_tokens;
 
     std::vector<llama_logit_bias> logit_bias;     // logit biases to apply
@@ -310,6 +313,18 @@ struct common_params_model {
     std::string hf_repo     = ""; // HF repo
     std::string hf_file     = ""; // HF file
     std::string docker_repo = ""; // Docker repo
+
+    std::vector<std::string> shards;
+
+    std::vector<std::string> get_paths() const {
+        std::vector<std::string> paths = { path };
+        for (const auto & shard : shards) {
+            if (std::find(paths.begin(), paths.end(), shard) == paths.end()) {
+                paths.push_back(shard);
+            }
+        }
+        return paths;
+    }
 
     std::string get_name() const {
         if (!hf_repo.empty()) {
@@ -403,7 +418,12 @@ struct common_params_speculative {
 
     uint32_t need_n_rs_seq() const {
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
         return needs_rs_seq ? draft.n_max : 0u;
@@ -599,7 +619,8 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
-    size_t moe_cache_size = 0; // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -607,6 +628,8 @@ struct common_params {
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
+    bool mmproj_on_demand = false;              // --mmproj-on-demand (server): the projector lives parked in page-locked host memory and is on the device only while a request's images are encoded
+    int32_t mmproj_wait_timeout_s = 0;          // --mmproj-wait-timeout: seconds an image request waits for device memory for the projector (0 = without limit)
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
@@ -657,6 +680,13 @@ struct common_params {
     int32_t     hybrid_moe_prefill_ubatch = 2048; // physical batch size while a big prompt batch is processed (the expert cache gives the room back afterwards); 0 = off
     int32_t     hybrid_moe_prefill_min    = 1024; // smallest batch (tokens) that opens the prefill window
     int32_t     hybrid_moe_seed           = 16;   // tokens of the prompt's tail whose routing seeds the expert cache's popularity (0 = off)
+    int32_t     hybrid_moe_slow_ms        = -1;   // host requests and DMA submissions slower than this (ms) are logged, 0 = never; -1 = not given (LLAMA_MOE_HYBRID_SLOW_MS, default 5)
+    int32_t     hybrid_moe_lean_stall_ms  = -1;   // host expert team requests ("lean request") slower than this (ms) are logged, 0 = never; -1 = not given (LLAMA_MOE_HYBRID_LEAN_STALL_US, default 3000 us)
+    int32_t     hybrid_moe_ram_lock_mib   = -1;   // system memory (MiB) in which the most used experts that are not in video memory stay page-locked, 0 = off; -1 = not given (LLAMA_MOE_HYBRID_RAM_LOCK_MIB, default off)
+    int32_t     hybrid_moe_threads        = 0;    // host expert team size (--hybrid-moe-threads): 0 = auto, the physical cores minus one
+    bool        hybrid_moe_prefill_free_all = false; // --hybrid-moe-prefill-free-all: a layer-major pass frees the expert cache to its floor before it starts
+    bool        hybrid_moe_pool = false; // --hybrid-moe-pool: the expert cache is one pool of expert units in a reserved address range, mapped and unmapped as it grows and shrinks
+    bool        n_threads_set    = false; // -t / LLAMA_ARG_THREADS was given (with --hybrid-moe, -t defaults to 1 otherwise)
     bool        n_ubatch_set     = false; // -ub / LLAMA_ARG_UBATCH was given
     bool        n_batch_set      = false; // -b / LLAMA_ARG_BATCH was given
 
@@ -664,12 +694,13 @@ struct common_params {
     bool        lm_prefill         = false;
     std::string lm_decode_stream;             // dense models: decoder layers (a subset of lm_prefill_host_layers) that decode steps compute on the device from a ring of VRAM slots; empty = off
     int32_t     lm_decode_slots    = 2;       // slots in that ring
-    int32_t     lm_evict_layers    = 0;       // with lm_resident_layers: how many of the resident layers are loaded in host memory with a dedicated VRAM slot, released for the layer-major pass; 0 = none
+    int32_t     lm_evict_layers    = 0;       // with lm_resident_layers: how many of the resident layers are loaded in host memory with a dedicated VRAM slot, released for the layer-major pass; 0 = not set (llama-server defaults it to lm_resident_layers - 2 when the decode ring is on)
     int32_t     lm_resident_layers = 0;      // dense models: how many layers stay in VRAM, spread evenly (end-aligned); the others are host layers; 0 = off (--lm-prefill-host-layers decides)
     std::string lm_prefill_host_layers;       // dense models: decoder layers whose weights stay in host memory and stream through the slot window ("N" = the first N layers, or ranges "0-21,30"); empty = placement as given by -ngl / -ot
     // H94 (private fork): the sequence split of the layer-major prefill over two GPUs (needs --lm-prefill): a second context of the model on this CUDA device, with a context of
     // lm_prefill_peer_ctx tokens, takes the second part of a prompt batch of at least lm_prefill_peer_min tokens
     int32_t     lm_prefill_peer_gpu = -1;
+    int32_t     gpu_instances = 0;        // llama-server: > 1 = one complete instance (model, context, expert cache, KV, slots, decode thread) per CUDA device behind one HTTP front; 0 = off
     int32_t     lm_prefill_peer_ctx = 33024;
     int32_t     lm_prefill_peer_min = 3584;   // batches of 256 .. this - 1 tokens take the layer interleave, larger ones the token split (H102: the crossover is at ~3.5k tokens)
     int32_t     lm_prefill_min     = 1024;    // smallest batch (tokens) that is taken (256 with the peer GPU, unless given)
@@ -677,7 +708,10 @@ struct common_params {
     int32_t     lm_prefill_ubatch  = 2048;    // tokens per chunk
     int32_t     lm_prefill_segment = 16384;   // tokens per activation-slab segment (a multiple of the chunk)
     int32_t     lm_prefill_slots   = 2;       // layer slots in the VRAM window
+    int32_t     lm_prefill_copy_piece = -1;   // paced bank copies: piece size in MiB (0 = off, -1 = the default: Flint 64, others off)
+    int32_t     lm_prefill_copy_window = -1;  // paced bank copies: pieces in flight (-1 = the default, 2)
     bool        lm_prefill_bf16    = false;   // bf16 activation slab
+    bool        lm_prefill_free_sched = false; // opt-in (the setup's 8g profile passes it): a pass the memory guard would decline gets the context's own compute buffers (~1 GiB) for its duration (reserved again after it)
     bool        fattn_head_tile = false; // LLAMA_FATTN_HEAD_TILE=1: the CUDA TILE / MMA flash attention converts a quantized K/V cache to f16 one KV head at a time (scratch / n_head_kv)
     bool        lm_prefill_attn_int8 = false; // the pass's flash attention computes Q.K^T with int8 dot products (LLAMA_FATTN_TILE_Q8QK=1: head size 256, q8_0 or q4_0 K cache, GPU without fast FP16)
     int32_t     lm_prefill_batch   = 16384;   // -b with --lm-prefill when -b is not given (one pass per batch: a bigger batch streams the banks fewer times)
@@ -689,7 +723,8 @@ struct common_params {
     int32_t     lm_prefill_fuse_max = 0;      // H106: most tokens left that are sent whole (0 = no limit)
     bool        lm_prefill_fuse_max_set = false;
     bool        lm_prefill_fuse_one_cut = false;  // H112: a fused prompt keeps only the checkpoint 4 tokens before its end (not the one 4 + ubatch tokens before it)
-    int32_t     lm_prefill_prearm  = 0;       // G42 (-np 1): 0 off, 1 always, 2 auto: prepare the pass of the next request when the slots go idle
+    int32_t     lm_prefill_prearm  = 1;       // G42 (-np 1): 0 off, 1 always, 2 auto: prepare the pass of the next request when the slots go idle (and once at start-up); MP: the default is on with --hybrid-moe
+    bool        lm_prefill_prearm_set = false; // --lm-prefill-prearm was given
 
     // llama-connect params
     bool        server_connect      = false;
@@ -698,7 +733,7 @@ struct common_params {
     std::string public_path   = "";                                                                         // NOLINT
     std::string api_prefix    = "";                                                                         // NOLINT
     std::string chat_template = "";                                                                         // NOLINT
-    std::vector<std::string> hostnames = {"127.0.0.1"};
+    std::vector<std::string> hostnames = {"0.0.0.0"};  // (private fork) listen on all interfaces by default; pass -H 127.0.0.1 to restrict to loopback
     bool use_jinja = true;                                                                                  // NOLINT
 
     // server CORS params
@@ -728,7 +763,9 @@ struct common_params {
 
     // UI configs
     bool ui = true;
+    bool ui_agent = false; // agent mode in Llama Chat, no server tools and no MCP proxy
     bool ui_mcp_proxy = false;
+    bool ui_mcp_proxy_allow_private_urls = false; // allow the MCP CORS proxy to reach local or private addresses
     std::string ui_config_json;
 
     // "advanced" endpoints are disabled by default for better security
@@ -739,6 +776,7 @@ struct common_params {
     // enable built-in tools
     std::vector<std::string> server_tools;
     std::string server_tools_runtime;
+    bool server_tools_allow_unauth = false; // allow tools/MCP on a non-loopback address without API key
 
     // MCP server configs (Cursor-compatible JSON)
     std::string mcp_servers_config;   // path to JSON file with MCP server definitions
@@ -756,6 +794,7 @@ struct common_params {
 
     std::string slot_save_path;
     std::string media_path; // path to directory for loading media files
+    bool media_allow_private_urls = false; // allow http(s) media URLs on local or private addresses
 
     float slot_prompt_similarity = 0.1f;
 
@@ -821,6 +860,7 @@ struct common_params {
     std::string tts_lang = "";
     std::string tts_voice = "";
     std::string tts_speaker_file = "";
+    std::string tts_speaker_text = "";
 
     bool is_gen_docs = false; // whether we are running inside llama-gen-docs
 };
@@ -953,12 +993,8 @@ bool glob_match(const std::string & pattern, const std::string & str);
 //
 
 #ifdef _WIN32
-std::wstring utf8_to_wstring(const std::string & str);
-std::string  wstring_to_utf8(const std::wstring & str);
+std::string wstring_to_utf8(const std::wstring & str);
 #endif
-
-// returns the path as a UTF-8 string, preserving its separators
-std::string fs_path_to_utf8(const std::filesystem::path & path);
 
 //
 // Environment utils
@@ -968,9 +1004,6 @@ std::string fs_path_to_utf8(const std::filesystem::path & path);
 // and setting an empty value unsets the variable
 std::string common_get_env(const std::string & name);
 void        common_set_env(const std::string & name, const std::string & value);
-
-// reads a path from the environment, an unset variable gives an empty path
-std::filesystem::path common_get_path_from_env(const std::string & name);
 
 //
 // Filesystem utils
@@ -1030,8 +1063,12 @@ enum common_decision_type {
     COMMON_DECISION_TYPE_MINICPM_OCR_JEV, // one score per class, the pooled embeddings output of the last token
     COMMON_DECISION_TYPE_LFM3_D1,       // same as lfm2-d1, non-causal, label codes A..Z then AA, AB..
     COMMON_DECISION_TYPE_LFM3_D1_OMNI,  // same as lfm3-d1
+    COMMON_DECISION_TYPE_CLEF_OMNI,     // same as clef, with audio input and no video input
     COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
 };
+
+// lfm3-d1: max questions packed in one prompt
+#define COMMON_DECISION_LFM3_D1_SET_SIZE 16
 
 common_decision_type common_get_decision_type(const struct llama_model * model);
 
@@ -1071,6 +1108,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);
+
+struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams);
 
 // clear LoRA adapters from context, then apply new list of adapters
 void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adapter_lora_info> & lora);
@@ -1145,7 +1184,11 @@ struct common_batch {
         llama_embd   embd; // non-owning view of the data passed to add_embd()/set_embd(), data == NULL if none
         llama_embd   state; // non-owning view of the data passed to set_embd_state(), data == NULL if none
         std::vector<llama_seq_id> seq_ids_extra; // see add_seq()
-        int32_t      decision_order = 0; // see llama_batch_ext_set_decision_order()
+        int32_t      span = 0; // see llama_batch_ext_set_pool_span()
+        int32_t      span_type = 0; // see llama_batch_ext_set_pool_span_type()
+        int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
+        int32_t      embd_row = -1; // see add_embd_row(), -1 if none
+        int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
@@ -1184,9 +1227,16 @@ struct common_batch {
     // attach a state embedding (e.g. the target hidden state for MTP) to the entry at idx, can only be set once per entry
     bool set_embd_state(int32_t idx, llama_embd state);
 
+    // the state of entry idx is row `row` of the h_nextn device buffer of the state source context, see llama_set_ctx_state_src()
+    bool set_embd_state_row(int32_t idx, int32_t row);
+
     // add an embedding-only entry (no token id)
     // pos points to n_pos positions
     int32_t add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output);
+
+    // add an entry whose embedding is row `row` of the layer input device buffer of the context's ctx_other
+    // pos points to n_pos positions
+    int32_t add_embd_row(int32_t row, const llama_pos * pos, llama_seq_id seq_id, bool output);
 
     int32_t size() const { return (int32_t) tokens.size(); }
 };
@@ -1338,6 +1388,20 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+// leave default-inserted elements uninitialized; callers must fill them before use
+template <typename T>
+struct common_no_init_allocator : std::allocator<T> {
+    template <typename U> struct rebind { using other = common_no_init_allocator<U>; };
+
+    common_no_init_allocator() = default;
+    template <typename U> common_no_init_allocator(const common_no_init_allocator<U> &) {}
+
+    template <typename U> void construct(U * p) { ::new ((void *) p) U; }
+};
+
+// sequence state data, filled by llama_state_seq_get_data_ext()
+using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1347,8 +1411,8 @@ struct common_prompt_checkpoint {
     llama_pos pos_min;
     llama_pos pos_max;
 
-    std::vector<uint8_t> data_tgt;
-    std::vector<uint8_t> data_dft;
+    common_state_data data_tgt;
+    common_state_data data_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)

@@ -31,11 +31,7 @@ static ggml_tensor * llama_layer::* REC_ORDER[] = {
     &llama_layer::ssm_out,
     &llama_layer::ffn_gate,    &llama_layer::ffn_down,
     &llama_layer::ffn_up,
-    &llama_layer::wqkv_s,      &llama_layer::wqkv_gate_s,
-    &llama_layer::ssm_out_s,   &llama_layer::ssm_alpha_s,
-    &llama_layer::ssm_beta_s,
-    &llama_layer::ffn_gate_s,  &llama_layer::ffn_up_s,
-    &llama_layer::ffn_down_s,
+    &llama_layer::wqkv_z,      &llama_layer::ssm_beta_alpha_cat,
 };
 
 static ggml_tensor * llama_layer::* ATT_ORDER[] = {
@@ -45,13 +41,9 @@ static ggml_tensor * llama_layer::* ATT_ORDER[] = {
     &llama_layer::attn_q_norm, &llama_layer::attn_k_norm,
     &llama_layer::ffn_gate,    &llama_layer::ffn_down,
     &llama_layer::ffn_up,
-    &llama_layer::wq_s,        &llama_layer::wk_s,
-    &llama_layer::wv_s,        &llama_layer::wo_s,
-    &llama_layer::ffn_gate_s,  &llama_layer::ffn_up_s,
-    &llama_layer::ffn_down_s,
 };
 
-// reference MTP order: 18 base members then 8 nextn members
+// reference MTP order: 11 base members then 6 nextn members
 struct mtp_ref {
     ggml_tensor * llama_layer::*       base;
     ggml_tensor * llama_layer_nextn::* nextn;
@@ -63,14 +55,10 @@ static const mtp_ref MTP_ORDER[] = {
     { &llama_layer::attn_q_norm }, { &llama_layer::attn_k_norm },
     { &llama_layer::ffn_gate },    { &llama_layer::ffn_down },
     { &llama_layer::ffn_up },
-    { &llama_layer::wq_s },        { &llama_layer::wk_s },
-    { &llama_layer::wv_s },        { &llama_layer::wo_s },
-    { &llama_layer::ffn_gate_s },  { &llama_layer::ffn_up_s },
-    { &llama_layer::ffn_down_s },
-    { nullptr, &llama_layer_nextn::eh_proj },          { nullptr, &llama_layer_nextn::eh_proj_s },
+    { nullptr, &llama_layer_nextn::eh_proj },
     { nullptr, &llama_layer_nextn::embed_tokens },     { nullptr, &llama_layer_nextn::enorm },
     { nullptr, &llama_layer_nextn::hnorm },
-    { nullptr, &llama_layer_nextn::shared_head_head }, { nullptr, &llama_layer_nextn::shared_head_head_s },
+    { nullptr, &llama_layer_nextn::shared_head_head },
     { nullptr, &llama_layer_nextn::shared_head_norm },
 };
 
@@ -122,9 +110,7 @@ int main() {
         l.ssm_beta = fake("be"); l.ssm_alpha = fake("al"); l.ssm_norm = fake("sn");
         l.ssm_out = fake("so");
         l.ffn_gate = fake("fg"); l.ffn_down = fake("fd"); l.ffn_up = fake("fu");
-        l.wqkv_s = fake("qkvs"); l.wqkv_gate_s = fake("qkvg s");
-        l.ssm_out_s = fake("sos"); l.ssm_alpha_s = fake("als"); l.ssm_beta_s = fake("bes");
-        l.ffn_gate_s = fake("fgs"); l.ffn_up_s = fake("fus"); l.ffn_down_s = fake("fds");
+        l.wqkv_z = fake("qkvz"); l.ssm_beta_alpha_cat = fake("bac");
         llama_ls_package pkg;
         std::string err;
         if (!ad->package(nullptr, 0, l, pkg, err)) {
@@ -144,7 +130,7 @@ int main() {
         }
     }
 
-    // --- positive: attention layer package (null _s members allowed) ----------
+    // --- positive: attention layer package (optional members may be null) ----------
     {
         llama_layer l;
         l.attn_norm = fake("an"); l.attn_post_norm = fake("pn");
@@ -184,15 +170,15 @@ int main() {
         if (!ad->mtp_package(nullptr, l, pkg, err)) {
             fprintf(stderr, "FAIL mtp package: %s\n", err.c_str());
             failures++;
-        } else if (pkg.members.size() != 26) {
-            fprintf(stderr, "FAIL mtp members: %zu != 26\n", pkg.members.size());
+        } else if (pkg.members.size() != 17) {
+            fprintf(stderr, "FAIL mtp members: %zu != 17\n", pkg.members.size());
             failures++;
         } else if (std::string(pkg.cls) != "mtp") {
             fprintf(stderr, "FAIL mtp label: %s\n", pkg.cls);
             failures++;
         } else {
             bool order_ok = true;
-            for (size_t i = 0; i < 26; ++i) {
+            for (size_t i = 0; i < 17; ++i) {
                 const auto & m = pkg.members[i];
                 if (m.dst_base != MTP_ORDER[i].base || m.dst_nextn != MTP_ORDER[i].nextn) {
                     fprintf(stderr, "FAIL mtp member %zu destination differs\n", i);
@@ -208,7 +194,7 @@ int main() {
                 }
             }
             if (order_ok) {
-                fprintf(stderr, "ok   mtp package: 26 members in reference order\n");
+                fprintf(stderr, "ok   mtp package: 17 members in reference order\n");
             } else {
                 failures++;
             }
@@ -299,6 +285,44 @@ int main() {
             failures++;
         } else {
             fprintf(stderr, "ok   probe: qwen35moe adapter selected (policy %s)\n", a->policy);
+        }
+        a = llama_ls_select_adapter(LLM_ARCH_FLINT, reason);
+        if (a == nullptr || std::string(a->name) != "flint" || std::string(a->policy) != "moe-expert-bank") {
+            fprintf(stderr, "FAIL probe: flint adapter not selected (reason=%s)\n", reason.c_str());
+            failures++;
+        } else {
+            fprintf(stderr, "ok   probe: flint adapter selected (policy %s)\n", a->policy);
+        }
+        a = llama_ls_select_adapter(LLM_ARCH_LAGUNA, reason);
+        if (a == nullptr || std::string(a->name) != "laguna" || std::string(a->policy) != "moe-expert-bank") {
+            fprintf(stderr, "FAIL probe: laguna adapter not selected (reason=%s)\n", reason.c_str());
+            failures++;
+        } else {
+            // plan 12.34: a complete routed-expert bank is a 3-member package, the router / shared expert / attention gate stay resident; an incomplete bank is refused by name, never partially staged
+            llama_layer l;
+            l.ffn_gate_inp = fake("router");
+            l.ffn_exp_probs_b = fake("bias");
+            l.wqkv_gate = fake("attn_gate");
+            l.ffn_up_shexp = fake("shexp_up");
+            l.ffn_gate_exps = fake("g");
+            l.ffn_up_exps = fake("u");
+            l.ffn_down_exps = fake("d");
+            llama_ls_package pk;
+            std::string perr;
+            const bool ok = a->package(nullptr, 5, l, pk, perr);
+            if (!ok || pk.members.size() != 3 || std::string(pk.cls) != "moe-expert-bank") {
+                fprintf(stderr, "FAIL probe: laguna complete bank gave ok=%d members=%zu cls=%s (%s)\n", ok ? 1 : 0, pk.members.size(), pk.cls, perr.c_str());
+                failures++;
+            }
+            l.ffn_down_exps = nullptr;
+            llama_ls_package pk2;
+            std::string perr2;
+            if (a->package(nullptr, 5, l, pk2, perr2) || perr2.find("laguna") == std::string::npos || !pk2.members.empty()) {
+                fprintf(stderr, "FAIL probe: laguna incomplete bank must be refused by name with no members (err=%s)\n", perr2.c_str());
+                failures++;
+            } else {
+                fprintf(stderr, "ok   probe: laguna adapter selected, complete bank = 3 members, incomplete bank refused (%s)\n", perr2.c_str());
+            }
         }
         a = llama_ls_select_adapter(LLM_ARCH_LLAMA, reason);
         if (a != nullptr || reason.empty()) {

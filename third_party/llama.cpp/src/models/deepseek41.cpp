@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 
 #include "llama-kv-cache-dsv4.h"
+#include "llama-moe-hybrid.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -203,6 +204,8 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         }
 
         layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
+        // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/1bae0e1088993b9b82de08f59de5be5a34e42170/inference/model.py#L813
+        prec_policy.set_acc(layer.ffn_gate_inp, GGML_PREC_F32);
         layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
         layer.ffn_exp_probs_b_vl = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B_VL, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED);
         layer.ffn_norm        = create_tensor(tn(LLM_TENSOR_FFN_NORM,        "weight", i), {n_embd}, 0);
@@ -222,7 +225,7 @@ std::unique_ptr<llm_graph_context> llama_model_deepseek41::build_arch_graph(cons
         throw std::runtime_error("DeepSeek-V4.1 has no MTP graph: its DSpark draft is a separate DFLASH GGUF "
                 "(convert_hf_to_gguf.py --dspark), used with --spec-type draft-dspark");
     }
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
 // Engram n-gram hash (engram.py NgramHashState.forward)
@@ -287,9 +290,12 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::vector<ggml_tensor *> engram_ids;
+    std::vector<int> engram_e;              // the Engram module of each entry of engram_ids (empty: the entry's index, the stock graph's order)
     ggml_tensor * engram_keep = nullptr;    // 0 for embedding (image) tokens; only in mixed ubatches
     ggml_tensor * cand_pin = nullptr;
     bool cand_csa = false;
+    const std::vector<llama_token> * lm_prev = nullptr;   // layer-major pass: the token history captured when the chunk was applied
+    bool skip_prefetch = false;                            // layer-major pass: the rows were prefetched by the pass (T-DV-08f)
 
     const llama_model_deepseek41 & model;
     const llama_kv_cache_dsv4_context * mctx;
@@ -304,15 +310,19 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
     if (!engram_ids.empty()) {
         // a token shared by several sequences has the same history in each, so its first sequence resolves it
         std::vector<llama_token> prev;
-        mctx->get_raw()->get_prev_tokens(*ubatch, model.hparams.ple_ngram_size - 1, prev);
+        if (lm_prev != nullptr) {
+            prev = *lm_prev;
+        } else {
+            mctx->get_raw()->get_prev_tokens(*ubatch, model.hparams.ple_ngram_size - 1, prev);
+        }
         // hash all Engram layers first so a lazily read table gets one batched readahead before the first gather
         std::vector<std::vector<int32_t>> ids(engram_ids.size());
         std::vector<int32_t> all;
         for (size_t e = 0; e < engram_ids.size(); ++e) {
-            model.engram_hash((int) e, *ubatch, prev, ids[e]);
+            model.engram_hash(engram_e.empty() ? (int) e : engram_e[e], *ubatch, prev, ids[e]);
             all.insert(all.end(), ids[e].begin(), ids[e].end());
         }
-        if (model.can_prefetch.count(model.per_layer_tok_embd)) {
+        if (!skip_prefetch && model.can_prefetch.count(model.per_layer_tok_embd)) {
             llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
         }
         for (size_t e = 0; e < engram_ids.size(); ++e) {
@@ -375,7 +385,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_engram(
         ggml_tensor * rows,
         ggml_tensor * keep,
         int il) const {
+#ifdef LLAMA_LAYER_STREAMING
+    // the layer-major pass (T-DV-06): the slot's layer (its routed-expert bank is the slot's device copy; every other member is the model's own, merge_resident)
+    const auto & layer = (lm != nullptr && lm->layer != nullptr) ? *lm->layer : model.layers[il];
+#else
     const auto & layer = model.layers[il];
+#endif
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = x->ne[2];
 
@@ -413,7 +428,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         ggml_tensor * inp_pos,
         ggml_tensor * cand_pin,
         int il) {
+#ifdef LLAMA_LAYER_STREAMING
+    // the layer-major pass (T-DV-06): the slot's layer (its routed-expert bank is the slot's device copy; every other member is the model's own, merge_resident)
+    const auto & layer = (lm != nullptr && lm->layer != nullptr) ? *lm->layer : model.layers[il];
+#else
     const auto & layer = model.layers[il];
+#endif
     llm_graph_input_dsv4_raw * inp_attn = inp_dsv4->get_raw();
 
     const int64_t n_embd_head      = hparams.n_embd_head_k();
@@ -533,8 +553,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             ggml_tensor * ik = ggml_view_4d(ctx0, comp_all, n_idx_embd, 1, n_comp, n_stream,
                     comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], ggml_row_size(comp_all->type, n_embd_head));
             // the fused indexer reads the strided view in place, the unfused path needs it contiguous; CUDA has no same-type copy of quantized views, so dequantize them
-            const bool fused_idx = sparse && cparams.fused_lid && ci.kq_mask->type == GGML_TYPE_F16;
-            if (ggml_is_quantized(ik->type)) {
+            const bool fused_idx = sparse && ci.kq_mask->type == GGML_TYPE_F16;
+            if (ggml_is_quantized(ik->type) && !fused_idx) {
                 ik = ggml_cast(ctx0, ik, GGML_TYPE_F32);
             } else if (!fused_idx) {
                 ik = ggml_cont(ctx0, ik);
@@ -572,7 +592,6 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 ggml_tensor * score = nullptr;
                 if (fused_idx) {
                     score = ggml_lightning_indexer(ctx0, iq, ik, iw, ci.kq_mask);
-                    res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
                 } else {
                     ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
 
@@ -599,13 +618,25 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     // own scores, restricted to the source's candidate blocks: 0 inside them, -inf elsewhere
                     ggml_tensor * bsel = ggml_cont(ctx0, rows(cand_sel));
                     const int64_t k_b = bsel->ne[0];
-                    ggml_tensor * bm    = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, n_blk, nc*n_stream, 1), -INFINITY);
                     ggml_tensor * zeros = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, k_b, nc*n_stream, 1), 0.0f);
-                    bm = ggml_set_rows(ctx0, bm, zeros, ggml_reshape_3d(ctx0, bsel, k_b, nc*n_stream, 1));
-                    bm = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, bm, bs, n_blk, nc*n_stream, 1), bs*n_blk, nc*n_stream);
-                    bm = ggml_reshape_4d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, bm, n_comp, nc*n_stream, bm->nb[1], 0)), n_comp, nc, 1, n_stream);
-                    cb(bm, "cand_mask", il);
-                    score = ggml_add(ctx0, score, bm);
+                    if (n_blk*bs == n_comp && ggml_is_contiguous(score)) {
+                        // add the per-block mask with broadcast, in place: no [n_comp, tokens] mask tensor
+                        // fill a computed node, not a new leaf: a leaf stays allocated for the whole graph
+                        ggml_tensor * bm = ggml_cont(ctx0, ggml_view_3d(ctx0, score, 1, n_blk, nc*n_stream, bs*ggml_element_size(score), score->nb[1], 0));
+                        bm = ggml_fill(ctx0, bm, -INFINITY);
+                        bm = ggml_set_rows(ctx0, bm, zeros, ggml_reshape_3d(ctx0, bsel, k_b, nc*n_stream, 1));
+                        bm = ggml_reshape_4d(ctx0, bm, 1, n_blk, nc, n_stream);
+                        cb(bm, "cand_mask", il);
+                        score = ggml_add(ctx0, ggml_reshape_4d(ctx0, score, bs, n_blk, nc, n_stream), bm);
+                        score = ggml_reshape_4d(ctx0, score, n_comp, nc, 1, n_stream);
+                    } else {
+                        ggml_tensor * bm = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, n_blk, nc*n_stream, 1), -INFINITY);
+                        bm = ggml_set_rows(ctx0, bm, zeros, ggml_reshape_3d(ctx0, bsel, k_b, nc*n_stream, 1));
+                        bm = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, bm, bs, n_blk, nc*n_stream, 1), bs*n_blk, nc*n_stream);
+                        bm = ggml_reshape_4d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, bm, n_comp, nc*n_stream, bm->nb[1], 0)), n_comp, nc, 1, n_stream);
+                        cb(bm, "cand_mask", il);
+                        score = ggml_add(ctx0, score, bm);
+                    }
                 }
 
                 parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));
@@ -624,6 +655,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             if (pick_blk) {
                 cand_sel    = join(parts_sel);
                 cand_n_comp = n_comp;
+                // compute it here: else the scores of this layer stay allocated until the first consumer layer
+                ggml_build_forward_expand(gf, cand_sel);
             }
             top_k = ggml_cont(ctx0, join(parts_top_k));
             cb(top_k, "idx_top_k", il);
@@ -632,7 +665,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         GGML_ASSERT(top_k && "DeepSeek-V4.1: top-k source layer produced no top-k");
 
         // a quantized K cache stores the window Hadamard-rotated (as build_raw_attention)
-        ggml_tensor * k_rot = inp_attn->self_k_rot;
+        ggml_tensor * k_rot = inp_attn->self_k_rot[il];
         if (k_rot) {
             q  = llama_mul_mat_hadamard(ctx0, q, k_rot);
             kv = llama_mul_mat_hadamard(ctx0, kv, k_rot);
@@ -642,7 +675,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
 
         ggml_tensor * raw_k    = inp_attn->mctx->get_k(ctx0, il);
-        ggml_tensor * raw_mask = inp_attn->get_kq_mask();
+        ggml_tensor * raw_mask = inp_attn->self_attn_mask.raw;
 
         const int32_t topk_src = hparams.dsv41_topk_src[il];
         const int64_t k_sel    = top_k->ne[0];
@@ -713,7 +746,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 cb(kq_mask, "comp_kq_mask_sel", il);
             }
 
-            out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, layer.attn_sinks, nullptr, 0, kq_scale, il);
+            out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
         } else {
             // dense attention over [window | all compressed rows], selection applied as a mask
             ggml_tensor * comp_k = ggml_view_4d(ctx0, comp_all, n_embd_head, 1, n_comp, n_stream,
@@ -740,7 +773,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 
             // at most window + top-k visible columns per query: lets CUDA FA gather only those
             const int64_t n_kv_max = sparse ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + k_sel : 0;
-            out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
+            out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
         }
         if (k_rot) {
             out = llama_mul_mat_hadamard(ctx0, out, k_rot);
@@ -755,7 +788,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
     cb(out, "attn_derope", il);
 
     out = ggml_permute(ctx0, ggml_reshape_3d(ctx0, out, n_head/n_groups*n_embd_head, n_groups, nt), 0, 2, 1, 3);
-    ggml_tensor * oa = ggml_mul_mat(ctx0, layer.wo_a, out);
+    ggml_tensor * oa = build_lora_mm(layer.wo_a, out);
     cb(oa, "attn_wo_a", il);
     oa = ggml_cont_2d(ctx0, ggml_permute(ctx0, oa, 0, 2, 1, 3), o_lora_rank*n_groups, nt);
 
@@ -765,9 +798,128 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
     return out;
 }
 
-llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_graph_params & params) :
-    llama_model_deepseek4::graph(params) {
-    const auto & model = static_cast<const llama_model_deepseek41 &>(model_base);
+// One decoder layer of the stock graph, cut out of the constructor without changing an op, a tensor name or an order (T-DV-03): the layer-major pass builds this same body per launch.
+// `inpL` is the HC state [n_embd, hc, n_tokens] entering the layer, the return value the one leaving it. `pre_prev` is the single-pass mHC lag: the previous layer's FFN pre-mix on entry
+// (null for layer 0), this layer's FFN pre-mix on return. `engram_rows` are this layer's gathered Engram rows, null for a layer without Engram.
+ggml_tensor * llama_model_deepseek41::graph::build_layer41(
+        const llama_model_deepseek41 & model,
+        llm_graph_input_dsv4 * inp_dsv4,
+        ggml_tensor * inpL,
+        ggml_tensor *& pre_prev,
+        ggml_tensor * engram_rows,
+        ggml_tensor * engram_keep,
+        ggml_tensor * inp_pos,
+        ggml_tensor * cand_pin,
+        int il) {
+    ggml_tensor * cur;
+#ifdef LLAMA_LAYER_STREAMING
+    // the layer-major pass (T-DV-06): the slot's layer (its routed-expert bank is the slot's device copy; every other member is the model's own, merge_resident)
+    const auto & layer = (lm != nullptr && lm->layer != nullptr) ? *lm->layer : model.layers[il];
+#else
+    const auto & layer = model.layers[il];
+#endif
+
+    if (engram_rows != nullptr) {
+        inpL = build_engram(model, inpL, engram_rows, engram_keep, il);
+        cb(inpL, "engram_out", il);
+    }
+
+    // DSpark target features: mean over the hc copies of the layer input
+    if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        res->t_layer_inp[il] = build_hc_mean(inpL);
+        cb(res->t_layer_inp[il], "layer_inp", il);
+        ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+    }
+
+    ggml_tensor * residual = inpL;
+    const hc_mixes attn_mix = build_hc_mixes(inpL, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, il);
+
+    // the first layer's attention collapses with the identity pre-mix: copy 0
+    cur = pre_prev ? build_hc_pre(inpL, pre_prev, il) : ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, n_tokens, inpL->nb[2], 0));
+    cb(cur, "hc_attn_pre", il);
+
+    cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+    cb(cur, "attn_norm", il);
+
+    cur = build_attention41(model, inp_dsv4, cur, inp_pos, cand_pin, il);
+
+    inpL = build_hc_post(cur, residual, attn_mix.post, attn_mix.comb, il);
+    cb(inpL, "hc_attn_post", il);
+
+    residual = inpL;
+    const hc_mixes ffn_mix = build_hc_mixes(inpL, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, il);
+    pre_prev = ffn_mix.pre;
+
+    cur = build_hc_pre(inpL, attn_mix.pre, il);
+    cb(cur, "hc_ffn_pre", il);
+
+    ggml_build_forward_expand(gf, residual);
+    ggml_build_forward_expand(gf, ffn_mix.post);
+    ggml_build_forward_expand(gf, ffn_mix.comb);
+
+    cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+    cb(cur, "ffn_norm", il);
+
+    // the router accumulates in F32 (prec_policy.set_acc): expert selection is near-tie sensitive
+    ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur);
+    cb(logits, "ffn_moe_logits", il);
+
+    // image (embedding) tokens use the vision router bias, as DeepSeek-V4
+    ggml_tensor * exp_probs_b = layer.ffn_exp_probs_b;
+    if (ubatch.embd != nullptr && layer.ffn_exp_probs_b_vl) {
+        exp_probs_b = layer.ffn_exp_probs_b_vl;
+    }
+
+    ggml_tensor * moe_pub = nullptr;
+    ggml_tensor * moe_out = nullptr;
+#ifdef LLAMA_LAYER_STREAMING
+    // opt-in hybrid decode (env LLAMA_MOE_HYBRID, the server's --hybrid-moe): the routed experts from the VRAM cache, the misses on the host (flint.cpp and qwen35moe.cpp make the same call).
+    // The hook takes the F32-accumulated logits and the selection bias chosen above, so its router is the stock router (T-DV-10).
+    if (layer_streaming == nullptr && lm == nullptr) {
+        moe_out = llama_moe_hybrid_build_ffn(*this, model, il, cur, &moe_pub, logits, exp_probs_b);
+    }
+#endif
+    if (moe_out == nullptr) {
+        // the reference normalizes only when it routes to more than one expert
+        moe_out = build_moe_ffn(cur,
+                layer.ffn_gate_inp,
+                layer.ffn_up_exps,
+                layer.ffn_gate_exps,
+                layer.ffn_down_exps,
+                exp_probs_b,
+                n_expert, hparams.n_expert_used(),
+                LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
+                hparams.expert_weights_scale,
+                (llama_expert_gating_func_type) hparams.expert_gating_func,
+                il, logits);
+    }
+    cb(moe_out, "ffn_moe_out", il);
+
+    ggml_tensor * ffn_shexp = build_ffn(cur,
+            layer.ffn_up_shexp, nullptr,
+            layer.ffn_gate_shexp, nullptr,
+            layer.ffn_down_shexp, nullptr,
+            nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+    cb(ffn_shexp, "ffn_shexp", il);
+
+    cur = ggml_add(ctx0, moe_out, ffn_shexp);
+    cb(cur, "ffn_out", il);
+#ifdef LLAMA_LAYER_STREAMING
+    if (moe_pub != nullptr) {
+        // the host engine's sum over the experts that missed the VRAM cache
+        cur = llama_moe_hybrid_build_wait(*this, cur, moe_pub);
+    }
+#endif
+
+    inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
+    inpL = build_cvec(inpL, il);
+    cb(inpL, "l_out", il);
+    return inpL;
+}
+
+llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
+    llama_model_deepseek4::graph(params, no_build{}) {
+    const auto & model = static_cast<const llama_model_deepseek41 &>(this->model);
 
     static const bool sparse_env = dsv41_env_on("LLAMA_DSV41_SPARSE");
     sparse = sparse_env;
@@ -775,13 +927,20 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
     topk_of.assign(n_layer, nullptr);
     comp_row_of.assign(n_layer, nullptr);
 
+#ifdef LLAMA_LAYER_STREAMING
+    if (params.lm != nullptr) {
+        build_lm_graph(model);
+        return;
+    }
+#endif
+
     ggml_tensor * cur;
 
     ggml_tensor * inp = build_inp_embd(model.tok_embd);
     ggml_tensor * inp_pos = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
     llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
-    ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_kq_mask);
+    ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_attn_mask.raw);
 
     auto inp41 = std::make_unique<llm_graph_input_dsv41>(model, inp_dsv4->mctx);
     // embedding input has no token ids: it skips Engram, like the reference's masked (image) positions
@@ -831,88 +990,8 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
     ggml_tensor * pre_prev = nullptr;
 
     for (int il = 0; il < n_layer; ++il) {
-        const auto & layer = model.layers[il];
-
         const int e = model.engram_index(il);
-        if (e >= 0 && !engram_rows.empty()) {
-            inpL = build_engram(model, inpL, engram_rows[e], engram_keep, il);
-            cb(inpL, "engram_out", il);
-        }
-
-        // DSpark target features: mean over the hc copies of the layer input
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
-            res->t_layer_inp[il] = build_hc_mean(inpL);
-            cb(res->t_layer_inp[il], "layer_inp", il);
-            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
-        }
-
-        ggml_tensor * residual = inpL;
-        const hc_mixes attn_mix = build_hc_mixes(inpL, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, il);
-
-        // the first layer's attention collapses with the identity pre-mix: copy 0
-        cur = pre_prev ? build_hc_pre(inpL, pre_prev, il) : ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, n_tokens, inpL->nb[2], 0));
-        cb(cur, "hc_attn_pre", il);
-
-        cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
-
-        cur = build_attention41(model, inp_dsv4, cur, inp_pos, cand_pin, il);
-
-        inpL = build_hc_post(cur, residual, attn_mix.post, attn_mix.comb, il);
-        cb(inpL, "hc_attn_post", il);
-
-        residual = inpL;
-        const hc_mixes ffn_mix = build_hc_mixes(inpL, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, il);
-        pre_prev = ffn_mix.pre;
-
-        cur = build_hc_pre(inpL, attn_mix.pre, il);
-        cb(cur, "hc_ffn_pre", il);
-
-        ggml_build_forward_expand(gf, residual);
-        ggml_build_forward_expand(gf, ffn_mix.post);
-        ggml_build_forward_expand(gf, ffn_mix.comb);
-
-        cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
-
-        // F32 router accumulation: expert selection is near-tie sensitive
-        ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur);
-        ggml_prec_set_acc(logits, GGML_PREC_F32);
-        cb(logits, "ffn_moe_logits", il);
-
-        // image (embedding) tokens use the vision router bias, as DeepSeek-V4
-        ggml_tensor * exp_probs_b = layer.ffn_exp_probs_b;
-        if (ubatch.embd != nullptr && layer.ffn_exp_probs_b_vl) {
-            exp_probs_b = layer.ffn_exp_probs_b_vl;
-        }
-
-        // the reference normalizes only when it routes to more than one expert
-        ggml_tensor * moe_out = build_moe_ffn(cur,
-                layer.ffn_gate_inp,
-                layer.ffn_up_exps,
-                layer.ffn_gate_exps,
-                layer.ffn_down_exps,
-                exp_probs_b,
-                n_expert, hparams.n_expert_used(),
-                LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
-                hparams.expert_weights_scale,
-                (llama_expert_gating_func_type) hparams.expert_gating_func,
-                il, logits);
-        cb(moe_out, "ffn_moe_out", il);
-
-        ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, nullptr, nullptr,
-                layer.ffn_gate_shexp, nullptr, nullptr,
-                layer.ffn_down_shexp, nullptr, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
-
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
-        cb(cur, "ffn_out", il);
-
-        inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);
-        inpL = build_cvec(inpL, il);
-        cb(inpL, "l_out", il);
+        inpL = build_layer41(model, inp_dsv4, inpL, pre_prev, e >= 0 && !engram_rows.empty() ? engram_rows[e] : nullptr, engram_keep, inp_pos, cand_pin, il);
     }
 
     // no hc_head: collapse with the last FFN's pre-mix
@@ -927,7 +1006,146 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = ggml_mul_mat(ctx0, model.output, cur);
+    cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
+
+#ifdef LLAMA_LAYER_STREAMING
+// T-DV-06: ONE piece of a layer-major prefill pass (llama-lm-prefill.cpp builds it per launch, see llm_graph_lm).
+//   kind 0: the chunk's token embeddings, repeated into the HC state (hc_init), written to the slab row (n_embd * hc floats per token)
+//   kind 1: decoder layer il, the stock build_layer41 body: HC state in from the slab, out to the other half; the FFN pre-mix (pre_prev) through the pre carry; the indexer top-k and the
+//           candidate blocks through their carries (a consumer layer reads what its source layer wrote for the same chunk); the raw window mask and the Engram history come from the host
+//           captures taken when the chunk was applied (the cells are in their END state when the pass runs a layer)
+//   kind 2: head: the last token's HC state collapsed with the last FFN pre-mix, final norm, logits
+// Only one device: a layer that keeps a mirror of another layer's compressed rows (multi-GPU placement) is refused by an assert, because the source's new rows are not in this piece.
+void llama_model_deepseek41::graph::build_lm_graph(const llama_model_deepseek41 & model) {
+    GGML_ASSERT(lm != nullptr);
+    GGML_ASSERT(lm->act_type == GGML_TYPE_F32 && "the V4.1 layer-major pass keeps the HC state in an F32 slab");
+
+    const int64_t hc  = hparams.dsv4_hc_mult;
+    const int64_t row = n_embd*hc;
+
+    auto act = [&](void * addr, int64_t rows) -> ggml_tensor * {
+        ggml_tensor * t = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, row, rows);
+        ggml_set_name(t, "lm_act");
+        ggml_backend_tensor_alloc(lm->act_buf, t, addr);
+        return t;
+    };
+    auto carry = [&](void * addr, ggml_type type, int64_t ne0, int64_t ne1, const char * name) -> ggml_tensor * {
+        GGML_ASSERT(addr != nullptr && lm->dsv4_carry_buf != nullptr);
+        ggml_tensor * t = ggml_new_tensor_4d(ctx0, type, ne0, ne1, 1, 1);
+        ggml_set_name(t, name);
+        ggml_backend_tensor_alloc(lm->dsv4_carry_buf, t, addr);
+        return t;
+    };
+
+    if (lm->kind == 0) {
+        ggml_tensor * inp = build_inp_embd(model.tok_embd);
+        ggml_tensor * x   = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, inp, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+        cb(x, "hc_init", -1);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, x, act(lm->act_out, n_tokens)));
+        return;
+    }
+
+    if (lm->kind == 2) {
+        ggml_tensor * x   = ggml_reshape_3d(ctx0, act(lm->act_in, 1), n_embd, hc, 1);
+        ggml_tensor * pre = carry(lm->dsv4_pre_in, GGML_TYPE_F32, hc, 1, "lm_pre_in");
+        ggml_tensor * cur = build_hc_pre(x, ggml_reshape_2d(ctx0, pre, hc, 1), -1);
+        cb(cur, "hc_out", -1);
+        cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+        cb(cur, "result_norm", -1);
+        res->t_embd = cur;
+        cur = ggml_mul_mat(ctx0, model.output, cur);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
+
+    const int il = lm->il;
+    GGML_ASSERT(il >= 0 && il < n_layer);
+
+    ggml_tensor * inp_pos = build_inp_pos();
+    llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
+    ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_attn_mask.raw);
+
+    const int32_t rd     = inp_dsv4->mctx->get_comp_read_layer(il);
+    const int32_t kv_src = hparams.dsv41_kv_src[il];
+    GGML_ASSERT(!(rd == il && kv_src >= 0 && kv_src != il) && "the V4.1 layer-major pass needs one device (a compressed-KV mirror reads the source's rows of the same graph)");
+
+    auto inp41 = std::make_unique<llm_graph_input_dsv41>(model, inp_dsv4->mctx);
+    inp41->lm_prev       = lm->dsv4_prev;
+    inp41->skip_prefetch = lm->dsv4_engram_nopf;
+
+    // Engram rows of this layer (layers with an Engram module only)
+    ggml_tensor * engram_rows = nullptr;
+    const int e = model.engram_index(il);
+    if (e >= 0 && ubatch.token && hparams.ple_n_heads > 0) {
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) hparams.ple_n_heads*n_tokens);
+        ggml_set_name(ids, ("engram_ids-" + std::to_string(il)).c_str());
+        ggml_set_input(ids);
+        inp41->engram_ids.push_back(ids);
+        inp41->engram_e.push_back(e);
+        engram_rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
+        engram_rows = ggml_reshape_2d(ctx0, engram_rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
+        cb(engram_rows, "engram_rows", il);
+    }
+
+    const int64_t ratio = hparams.dsv4_compress_ratios[il];
+    const auto &  ci    = ratio == 2 ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
+    const bool    comp  = ratio != 0 && ci.kq_mask != nullptr;     // this chunk sees compressed rows in this layer
+    const int64_t n_comp = comp ? ci.kq_mask->ne[0] : 0;
+    if (comp) {
+        GGML_ASSERT(ci.kq_mask->ne[3] == 1 && "the V4.1 layer-major pass serves one sequence (one compressed stream)");
+    }
+
+    // candidate blocks: the source layer gets its pin input, a later indexer layer reads the source's blocks of this chunk
+    ggml_tensor * cand_pin = nullptr;
+    const int32_t cand_src = hparams.dsv41_cand_src;
+    const int64_t bs       = hparams.dsv41_cand_block_size;
+    if (cand_src == il && comp) {
+        inp41->cand_csa = ratio == 2;
+        cand_pin = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, (n_comp + bs - 1)/bs, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
+        ggml_set_input(cand_pin);
+        ggml_set_name(cand_pin, "cand_pin");
+        inp41->cand_pin = cand_pin;
+    }
+    const int32_t topk_src = hparams.dsv41_topk_src[il];
+    if (comp && topk_src == il && cand_src >= 0 && cand_src < il) {
+        GGML_ASSERT(hparams.dsv4_compress_ratios[cand_src] == ratio && "a candidate consumer must share its source's compression ratio");
+        const int64_t k_b = std::min<int64_t>(hparams.dsv41_cand_topk_blocks, (n_comp + bs - 1)/bs);
+        GGML_ASSERT(k_b <= lm->dsv4_cand_max);
+        cand_sel    = carry(lm->dsv4_cand, GGML_TYPE_I32, k_b, n_tokens, "lm_cand_in");
+        cand_n_comp = n_comp;
+    }
+    // the top-k of the source layer, for a layer that uses another layer's top-k
+    if (comp && topk_src >= 0 && topk_src != il) {
+        GGML_ASSERT(topk_src < il && hparams.dsv4_compress_ratios[topk_src] == ratio && "a top-k consumer must follow its source and share its compression ratio");
+        const int64_t k_sel = std::min<int64_t>(n_comp, hparams.indexer_top_k);
+        GGML_ASSERT(k_sel <= lm->dsv4_topk_max);
+        topk_of[topk_src] = carry(lm->dsv4_topk, GGML_TYPE_I32, k_sel, n_tokens, "lm_topk_in");
+    }
+    res->add_input(std::move(inp41));
+
+    ggml_tensor * inpL     = ggml_reshape_3d(ctx0, act(lm->act_in, n_tokens), n_embd, hc, n_tokens);
+    ggml_tensor * pre_prev = il == 0 ? nullptr : ggml_reshape_2d(ctx0, carry(lm->dsv4_pre_in, GGML_TYPE_F32, hc, n_tokens, "lm_pre_in"), hc, n_tokens);
+
+    ggml_tensor * cur = build_layer41(model, inp_dsv4, inpL, pre_prev, engram_rows, nullptr, inp_pos, cand_pin, il);
+
+    // what a later layer reads from this one
+    if (topk_src == il && topk_of[il] != nullptr) {
+        // the consumers rebuild the width from their own n_comp with the same formula (and assert the same ratio): the producer must have used exactly it
+        GGML_ASSERT(topk_of[il]->ne[0] == std::min<int64_t>(n_comp, hparams.indexer_top_k) && "the top-k carry width differs from the consumers' formula");
+        GGML_ASSERT(topk_of[il]->ne[0] <= lm->dsv4_topk_max && topk_of[il]->ne[1] == n_tokens);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, topk_of[il], carry(lm->dsv4_topk, GGML_TYPE_I32, topk_of[il]->ne[0], n_tokens, "lm_topk_out")));
+    }
+    if (cand_src == il && cand_sel != nullptr) {
+        GGML_ASSERT(cand_sel->ne[0] == std::min<int64_t>(hparams.dsv41_cand_topk_blocks, (n_comp + bs - 1)/bs) && "the candidate carry width differs from the consumers' formula");
+        GGML_ASSERT(cand_sel->ne[0] <= lm->dsv4_cand_max && cand_sel->ne[1] == n_tokens);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, cand_sel, carry(lm->dsv4_cand, GGML_TYPE_I32, cand_sel->ne[0], n_tokens, "lm_cand_out")));
+    }
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, pre_prev, carry(lm->dsv4_pre_out, GGML_TYPE_F32, hc, n_tokens, "lm_pre_out")));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, cur, act(lm->act_out, n_tokens)));
+}
+#endif // LLAMA_LAYER_STREAMING

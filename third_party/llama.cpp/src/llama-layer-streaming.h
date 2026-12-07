@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -177,6 +178,21 @@ LLAMA_API const llama_ls_adapter * llama_ls_qwen35_adapter();
 // complete routed-expert bank for one MoE layer.
 LLAMA_API const llama_ls_adapter * llama_ls_qwen35moe_adapter();
 
+// The Qwen4 adapter (the same file; G43): the Qwen3.5/3.6 MoE package rule; serves the server's --lm-prefill only.
+LLAMA_API const llama_ls_adapter * llama_ls_qwen4exp_adapter();
+
+// The Flint MoE adapter (src/models/llama-layer-streaming-flint.cpp). Rolling package = complete
+// routed-expert bank for one MoE layer; the leading dense layers carry their dense FFN as a
+// descriptor only (they are never paged).
+LLAMA_API const llama_ls_adapter * llama_ls_flint_adapter();
+// The Laguna MoE adapter (the same file): the same package rule as Flint's (plan 12.34); serves the server's --lm-prefill only.
+LLAMA_API const llama_ls_adapter * llama_ls_laguna_adapter();
+
+// The DeepSeek V4.1 adapters (src/models/llama-layer-streaming-deepseek41.cpp, docs/plans/deepseek-v41-support-plan.md P1). `deepseek41` pages the complete
+// routed-expert bank of a layer ("moe-expert-bank", everything else of the layer stays resident); `deepseek41-full` pages the whole layer ("full-layer", the crowded mode).
+LLAMA_API const llama_ls_adapter * llama_ls_deepseek41_adapter();
+LLAMA_API const llama_ls_adapter * llama_ls_deepseek41_full_adapter();
+
 // one decoder-layer weight package bound to one device slot
 struct llama_layer_streaming_slot {
     // meta context owning the bundle tensor objects (freed at destruction)
@@ -206,6 +222,10 @@ struct llama_layer_streaming_slot {
 
     // optional pinned host buffer for one complete package copy
     ggml_backend_buffer_ptr buf_staging;
+
+    // T-POOL-04: the slot's expert remap on the device, for a pool window read in place: the matmul reads expert e of the slot's window banks at expert offset entry e
+    ggml_backend_buffer_ptr buf_remap;
+    int                     n_remap = 0;
 
     // T-GPLR-37: the page-locked span of the mapped SOURCE currently backing
     // this slot (direct mmap-sourced staging). Unregistered before the next
@@ -293,6 +313,29 @@ struct LLAMA_API llama_layer_streaming {
     // reproducible behind this flag; the default mmap-registered mode registers
     // every executed layer's span ONCE before the timed PP instead.
     bool copy_src_reg_churn = false;
+    // T-DV-07: a reader of a package's member bytes straight from the model files (DeepSeek V4.1: 123 GiB of banks, more than the RAM, read without the mmap fault
+    // path). Set by the layer-major pass; stage_members uses it whenever the slot has a pinned staging buffer: it fills `staging` (`cap` bytes) and returns one source
+    // pointer per member (nullptr for a member without a source), each inside `staging`. A false return fails the copy loudly (no fallback to the mapping).
+    std::function<bool(int il, const llama_ls_package & pkg, char * staging, size_t cap, std::vector<const char *> & srcs, std::string & err)> bank_reader;
+    // T-DV-07b: set when the bank reader serves the bytes out of its own read-ahead ring (staging is then not used): stage_members drains the copy stream after a bank's copies
+    // and calls it, so the ring buffer can take the next bank while this slot's layer computes
+    std::function<void(int il)> bank_release;
+    // T-POOL-01 (LLAMA_LM_REUSE_RESIDENT=1): the experts of the package banks that are on the card already, keyed by a member's host source tensor (a routed-expert bank
+    // [.., .., n_expert]); entry e is the device address of expert e's slice, or nullptr. stage_members copies those slices card to card (one gather launch per bank) and
+    // only the others from the host. Owned and filled by the caller, set before the first bank is staged, cleared once the last copy has completed; the feed thread only reads it.
+    const std::unordered_map<const ggml_tensor *, std::vector<const void *>> * lm_resident = nullptr;
+    // T-POOL-03: set by the layer-major pass when the slot window lives in the hybrid expert pool: lm_alloc_slots binds every package member of window slot s where this says
+    // (by the member's host source tensor) instead of allocating slot buffers; the banks are then staged slice range by slice range
+    std::function<bool(const ggml_tensor * src, int slot, ggml_backend_buffer_t * buf, void ** addr)> lm_window_bind;
+    // T-POOL-04: lm_window_inplace, set by the pass before lm_alloc_slots, gives every slot of a pool window an expert remap that the matmul reads through. While lm_inplace_now is set
+    // (the stages inside a decode; the cache must then stay held until the slots are released) the experts that the cache holds are not copied into the window, the remap points at their
+    // cache units. Otherwise (the idle-time preparation) every expert is staged into the window and the remap is the identity
+    bool lm_window_inplace = false;
+    bool lm_inplace_now    = false;
+    bool lm_remap_on       = false;     // window banks are registered with the CUDA backend
+    std::atomic<int64_t> lm_inplace_bytes{0};     // bank bytes read in place since init
+    std::atomic<int64_t> lm_card_bytes{0};     // bank bytes staged card to card since init
+    std::atomic<int64_t> lm_host_bytes{0};     // bank bytes staged from the host since init
     // per-layer registered source spans from register_all_pkg_sources (index =
     // logical layer; nullptr = not registered). Read-only after that call.
     std::vector<const void *> all_reg_base;
@@ -604,6 +647,9 @@ struct LLAMA_API llama_layer_streaming {
     // T-GPLR-01: architecture adapter (package enumeration) + model reference
     // selected in init(); null before init.
     const llama_ls_adapter * adapter = nullptr;
+    // T-DV-08: an adapter chosen by the caller instead of the architecture's registered one (DeepSeek V4.1 crowded mode: the full-layer packages when every layer's weights are in
+    // host memory). Set before init(); nullptr = llama_ls_select_adapter(arch).
+    const llama_ls_adapter * adapter_override = nullptr;
     const llama_model *      model_ref = nullptr;
 
     // validated per-logical-layer package descriptors (index = il, il <
@@ -1361,6 +1407,11 @@ struct LLAMA_API llama_layer_streaming {
     // the bundles stay); lm_alloc_slots allocates them again and binds every bundle tensor.
     bool lm_alloc_slots();
     void lm_release_slots();
+    // T-POOL-01: wait until the feed worker is idle and every staging copy it or this thread issued has completed
+    void lm_settle_staging() {
+        af_wait_idle();
+        ls_stage_drain();
+    }
     // T-GPLR-61 S3: per slot, per expert: copies ISSUED but never observed
     // complete on the host (a skipped wait leaves them outstanding). An
     // outstanding row classifies PENDING -- it may compute on the host leg,

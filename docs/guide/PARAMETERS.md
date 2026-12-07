@@ -29,8 +29,8 @@ These are stock llama.cpp flags. The values below are the ones the record uses.
 | `-c`, `--ctx-size` | `262144` | Context length in tokens |
 | `-ctk`, `-ctv` | `q8_0` | KV cache type. q8_0 is about half the size of f16 |
 | `-fa` | `on` | Flash attention |
-| `-np`, `--parallel` | `1` | Number of slots. The fused and prearm features need `1` |
-| `-b`, `--batch-size` | `32768` | Logical batch. `--lm-prefill` takes `16384` if `-b` is not given |
+| `-np`, `--parallel` | `1` | Number of slots. The fused and prearm features need `1`. With `--lm-prefill` on DeepSeek V4.1 the auto value resolves to `1` for a local `-m` file (with `-hf` or `--model-url` pass `-np 1`) and a larger one is refused at start-up (`LLAMA_LM_ALLOW_MULTI_SEQ=1` overrides, but every prompt then runs on the ordinary path). Pass `-c` too: without it Laguna and V4.1 allocate 1M tokens and often die at start with a CUDA load error |
+| `-b`, `--batch-size` | `32768` | Logical batch. `--lm-prefill` takes `16384` if `-b` is not given; DeepSeek V4.1 and Laguna with one slot take the context instead, capped at `131072` (without `-c`: the model's own length) |
 | `-ub`, `--ubatch-size` | not set | Physical batch. `--hybrid-moe` takes `2048` if not given |
 | `-fitt`, `--fit-target` | `16000` | Free VRAM to keep per device, in MiB. The owner's keep-free margin. Single value or comma list |
 | `-ctxcp`, `--ctx-checkpoints` | `32` | Maximum prefix checkpoints per slot. Default 32 |
@@ -45,10 +45,16 @@ These are stock llama.cpp flags. The values below are the ones the record uses.
 | `--hybrid-moe` | off | Expert banks stay on the host. A VRAM cache serves most experts. Sets the engine environment variables you did not set, turns `--fit` off, takes `-ub 2048` unless `-ub` is given, and for `-np > 1` takes the unified KV cache unless `-kvu` or `-no-kvu` is given |
 | `--hybrid-moe-slots N` | `-1` | Expert-cache slots per layer. `-1` sizes the cache to the `-fitt` margin. With `--spec-type draft-mtp` (or a draft model) the server first adds the speculative context's estimated memory to that margin, because the first sizing runs before the context exists, then takes it out again and sizes the cache once more when the context is allocated (log: `the speculative context is allocated, its N MiB leave the margin`). Before 2026-10-22 it stayed in the margin, which counted it twice: the MoE cache held 28 instead of 41 slots per layer on an 8 GiB card (5,813 against 6,759 MiB in use at idle). Decode with MTP rose by 10.5% on average (26.5 to 29.2 tok/s; Qwen3.6-35B-A3B Q4_K_M, `-c 262000`, q4_0 KV, 3 chat prompts x 2 rounds of 192 greedy tokens, order old-fixed-fixed-old, repeat-to-repeat spread 0.1 tok/s); all six cells were faster, by 4 to 15%. One machine, short generations, context up to about 4.9k tokens. The G42 start log showed 54 of 256 experts |
 | `--hybrid-moe-frozen` | off | Deterministic decode. Fixed cache of `--hybrid-moe-slots` slots (16 if unset), no promotions. A cache-hit continuation equals a fresh run. Decode is slower |
+| `--hybrid-moe-pool` | off | Experimental. The VRAM expert cache is one pool of expert units in a reserved device address range (memory mapped and returned in 16 MiB handles, `LLAMA_MOE_HYBRID_UPOOL_HANDLE_MIB`) instead of one buffer per layer, and a layer-major pass uses window slots of that pool instead of separate slot buffers; experts already on the card are copied card to card (`LLAMA_LM_POOL_INPLACE=1`: not copied at all, the matmul reads them where they are). Needs a CUDA device with virtual memory management. Layers whose expert slices differ in type or size form separate pool classes; with more than one class the pass keeps its own slot buffers. Measured (one qwen35moe file, one GPU): prefill +5% to +12% at 1k-50k, cache resize 137 ms instead of about 362 ms. Details: [unified-expert-pool-plan.md](../plans/unified-expert-pool-plan.md) |
 | `--hybrid-moe-ubatch N` | `0` | Physical batch for the whole run when `-ub` is not given. `0` keeps the stock 512. Prefer `--hybrid-moe-prefill-ubatch` |
 | `--hybrid-moe-prefill-ubatch N` | `2048` | Physical batch while a large prompt batch runs under `--hybrid-moe`. `0` turns it off. G42 sets `0` because `--lm-prefill` takes the big batches |
 | `--hybrid-moe-prefill-min N` | `1024` | Smallest batch, in tokens, that opens the hybrid prefill window |
 | `--hybrid-moe-seed N` | `16` | Seed the expert popularity counts with the routing of the last `N` prompt tokens. `0` off |
+| `--hybrid-moe-slow-ms N` | `5` | Log a host expert request or DMA submission that takes longer than `N` ms (`0` = never). Only the log lines change, not the speed. Without the flag, `LLAMA_MOE_HYBRID_SLOW_MS` applies, or 5 |
+| `--hybrid-moe-lean-stall-ms N` | `3` | Log a `lean request` (one request served by the host expert team) that takes longer than `N` ms (`0` = never). Only the log lines change, not the speed. Without the flag, `LLAMA_MOE_HYBRID_LEAN_STALL_US` applies (microseconds; there `0` logs every request), or 3000 |
+| `--hybrid-moe-ram-lock-mib N` | `0` (off) | Experimental, Windows only. Measured on one machine (DeepSeek V4.1 `UD-Q2_K_XL`, 10k-token prompts, 200 generated tokens, two runs per setting): `N` = 8192 gave 1.13x decode speed with the ring release off and 1.06x with `LLAMA_LM_RING_RELEASE=1` (inside the run-to-run spread), with unchanged disk reads; larger `N` added nothing measurable and the lock held about 7-12 GB; a 51200 MiB lock (with the cap below raised) failed at start with a CUDA out-of-memory error (`docs/plans/dsv4-combo-ring-lock-fit.md`). Keeps up to `N` MiB of the most used experts that are **not** in the video-memory cache page-locked in system memory (`VirtualLock` on the mapped model file; no administrator right). The choice follows the same decaying use score as the video-memory cache, smoothed, and is updated every 5 s with at most 1,024 MiB of new experts (`LLAMA_MOE_HYBRID_RAM_LOCK_S`, `LLAMA_MOE_HYBRID_RAM_LOCK_STEP_MIB`). Locking pauses while a layer-major pass runs. Locked memory survives the working-set trim and is no longer available to Windows' file cache or other programs; `N` is capped at the installed memory minus 32 GiB (`LLAMA_MOE_HYBRID_RAM_LOCK_KEEP_MIB` changes the 32 GiB). Used only when the expert banks are not page-locked as a whole (models larger than the RAM). Log lines `moe_hybrid: ram-lock: ...` report the locked size and the share of expert uses outside video memory that found the expert locked (at most one line per 30 s) |
+| `--hybrid-moe-threads N` | auto | Size of the host expert team: the threads that compute expert misses on the CPU; the last one is the engine thread. Auto = the physical cores the process may use minus one (at least 1), on Windows and Linux (set 2026-11-09; replaces the 1 / 2 / 3 rule, which replaced min(8, cores)); with the default pinning that is every physical core except core 0, the interrupt core. Not `-t`: with `--hybrid-moe`, `-t` defaults to 1 unless you give it (prompt batches keep the stock `-tb` default; the MTP draft head inherits `-t`, so `-td` sets it apart). Takes precedence over `LLAMA_MOE_HYBRID_THREADS`, which is still read when the flag is not given |
+| `--hybrid-moe-prefill-free-all` | off | Experimental. A layer-major pass frees the expert cache to its floor before it starts. Measured on flint on this card (2026-11-03, one session per arm): at `-fitt 8000` (106 slots at start) +3.5% per request, because the regrow re-uploads about 10 GB at the first decode; at `-fitt 16000` +0.4%, inside the replicate band. Keep it off. With `--lm-prefill-prearm always` on flint it is +9.7% per run (2026-11-03), so keep it off there too |
 | `--hybrid-moe-freq FILE` | uniform prior | Expert frequency table (layers by experts, whitespace separated) that fills the cache at start |
 
 ## 4. Layer-major prefill (`--lm-prefill`)
@@ -62,8 +68,8 @@ Acts on prompt batches of at least `--lm-prefill-min` tokens. Works with and wit
 | `--lm-prefill-min N` | `1024` | Smallest prompt batch that takes the pass |
 | `--lm-prefill-ubatch N` | `2048` | Tokens per chunk of the pass |
 | `--lm-prefill-segment N` | `16384` | Tokens per activation-slab segment. Must be a multiple of the chunk. A longer batch repeats the layer sweep per segment. G42 uses `32768` |
-| `--lm-prefill-slots N` | `2` | Layer slots in the VRAM window. With the second GPU, `3` makes the token-split pass of a deep follow-up (98-102k tokens of context) 6-8% shorter in prompt time (the arithmetic is unchanged) for 500 MiB more on GPU 1 and a deeper shrink of the expert cache during the pass; a request that also generates 128 tokens is only 2.7-4.3% shorter, so use it for time to first token (plan H123). `4` makes those follow-ups 20-23% shorter, but it makes the memory guard decline the large batches of a cold prompt deeper than ~80k tokens (they take the ordinary path: the cold 98k prompt took 288 s instead of 132 s) and every small interleaved pass 4-13% slower with 3 slots (the pairs of layers per GPU map badly onto three slots; plan H125), so it suits only a workload of deep follow-ups without deep cold prompts and without many small turns. Two lets the next bank copy while the current layer computes; beyond about 200k tokens of prompt use `1` (H61 / H63: the pass asks for 432 MiB less, so the memory guard declines 4 batches instead of 14 at 250k tokens, 158.2 against 128.1 tok/s, +23.5% in an A-B-B-A) |
-| `--lm-prefill-batch N` | `16384` | Logical batch when `-b` is not given |
+| `--lm-prefill-slots N` | `2` | Layer slots in the VRAM window. With the second GPU, `3` makes the token-split pass of a deep follow-up (98-102k tokens of context) 6-8% shorter in prompt time (the arithmetic is unchanged) for 500 MiB more on GPU 1 and a deeper shrink of the expert cache during the pass; a request that also generates 128 tokens is only 2.7-4.3% shorter, so use it for time to first token (plan H123). `4` makes those follow-ups 20-23% shorter, but it makes the memory guard decline the large batches of a cold prompt deeper than ~80k tokens (they take the ordinary path: the cold 98k prompt took 288 s instead of 132 s) and every small interleaved pass 4-13% slower with 3 slots (the pairs of layers per GPU map badly onto three slots; plan H125), so it suits only a workload of deep follow-ups without deep cold prompts and without many small turns. Two lets the next bank copy while the current layer computes; beyond about 200k tokens of prompt use `1` (H61 / H63: the pass asks for 432 MiB less, so the memory guard declines 4 batches instead of 14 at 250k tokens, 158.2 against 128.1 tok/s, +23.5% in an A-B-B-A). Hybrid decode on one 24 GB card with `-fitt 16000` (flint, 2026-11-03, one session per arm): `3` declined the long passes at depth and their batches ran the ordinary path (turn of 17,990 tokens: 24.4 s); `2` ran every pass (9.4 s). Use `2`. |
+| `--lm-prefill-batch N` | `16384` | Logical batch when `-b` is not given. DeepSeek V4.1 with `-np 1`, no `-b`, this flag left at its default and no `--lm-prefill-canonical` takes `min(-c, 131072)` instead (one sweep of the expert banks per prompt up to that length; `LLAMA_LM_V41_BATCH=0` keeps 16384; plan 12.32) |
 | `--lm-prefill-bf16` | off | Activations in bf16, half the slab. Not validated against f32 for the MoE model; for the dense Qwen3.8 see the KL study in `docs/plans/dense-qwen38-iq3-residency.md`. Do not use for claims elsewhere |
 | `--lm-prefill-attn-int8` | off | The pass's flash attention computes Q.K^T with int8 dot products against the q8_0 K cache (head size 256, a GPU without fast FP16, such as Pascal). About 1.7x faster attention, 22% of an 18k-token pass of the dense Qwen3.8-27B. An APPROXIMATION (Q quantised to int8 per 32 values, as the decode kernel does). Use with the f32 slab (without `--lm-prefill-bf16`): the pair failed the continuation rule on 1 of 8 prompts. Same as `LLAMA_FATTN_TILE_Q8QK=1` |
 | `--fattn-head-tile` | off | With a QUANTIZED K/V cache the CUDA TILE / MMA flash attention (every prefill batch, the pass included) reads K and V as f16, so every context with a flash-attention node reserves and fills an f16 copy of the layer's whole K and V: 4 KiB per context token for the dense Qwen3.8-27B (~1 GiB at 262,144 tokens; the MTP draft context has its own). This flag converts ONE KV head at a time (runs the kernel once per KV head on strided views), so the scratch is 1/n_head_kv of that (4x smaller dense, 2x the MoE). Same arithmetic per head; not applied with ALiBi, sinks, an f16/f16 cache, or the VEC decode kernel (which reads the quantized cache directly and never had the scratch). Measured at `-c 128000`, q4_0/q4_0 target and draft cache: compute buffers 768.77 -> 396.77 MiB (target) and 705.28 -> 333.28 MiB (each draft context), idle VRAM 7,480 -> 6,736 MiB; `test-backend-ops -o FLASH_ATTN_EXT` 711/711 with and without it; KL against the f16 cache inside the noise of the untiled kernel (below). Not tested: the TILE kernel (Pascal), several sequences per batch, speed. Same as `LLAMA_FATTN_HEAD_TILE=1`. See `docs/plans/dense-decode-ring-windows.md` G-TILE |
@@ -73,7 +79,7 @@ Acts on prompt batches of at least `--lm-prefill-min` tokens. Works with and wit
 | `--lm-prefill-fuse-min N` | `700`; `180` with `--lm-prefill-peer-gpu` | Fewest prompt tokens left after a cache hit that `--lm-prefill-fuse` sends whole. With the second GPU a fused pass is interleaved from 128 tokens (`LLAMA_LM_ILV_MIN`); fused against the cut flow, prompt time: 180 tokens -7.5%, 200 -11%, 250 -13%, 300 -10%, 400 -19%, 600 -45%; below 180 it is unchanged, so the cut flow stays |
 | `--lm-prefill-fuse-one-cut` | off | With `--lm-prefill-fuse`: keep only the context checkpoint 4 tokens before the end of a prompt, not the one 4 + ubatch tokens before it. One cut fewer inside the pass: the cold time to the first token is 0.14 s (2,048 tokens, 5.2%) to 0.21 s (8,000 tokens, 4.2%) shorter. The price: a follow-up that differs from the previous prompt within its last ~516 tokens re-processes the whole prompt (3,000 tokens: 3.44 s instead of 2.43 s); append-only follow-ups are unaffected |
 | `--lm-prefill-fuse-max N` | none | Most prompt tokens left that `--lm-prefill-fuse` sends whole; a longer rest is cut at the checkpoints as without the flag. With the second-GPU prefill the fused pass is split over both GPUs (or interleaved below 2,816 tokens), and was faster than the cut flow at every size measured up to 16,384 tokens |
-| `--lm-prefill-prearm MODE` | `off` | With `-np 1`, prepare the next pass while the slots are idle. `off`, `always`, or `auto` (when at least 3 of the last 4 requests used the pass). An unused preparation costs a cache regrow of about 0.4 s |
+| `--lm-prefill-prearm MODE` | `always` with `--hybrid-moe` and `-np 1`, else `off` | With `-np 1`, prepare the next pass while the slots are idle. `off`, `always`, or `auto` (when at least 3 of the last 4 requests used the pass). An unused preparation costs a cache regrow of about 0.4 s. Flint (sliding-window cache): the default is `always` since 2026-11-03 (at `-fitt 8192`: prompt time -3%, wall -2.8%, one session). Do not combine it with `--hybrid-moe-prefill-free-all` |
 
 ### 4.1 Dense models (Qwen3.5 / Qwen3.8, no routed experts)
 
@@ -88,12 +94,50 @@ layer stay on the device. The server refuses loudly when that does not hold. See
 | `--lm-prefill-host-layers SPEC` | off | The layers whose weights stay in host memory (page-locked once). `SPEC` is a count `N` (the first `N` layers) or layers and ranges such as `0-30,34`. Sets `-ngl` to all layers unless given and turns the fit step off. Works without `--lm-prefill` too (the ordinary path then computes or offloads them) |
 | `--lm-decode-stream SPEC` | off | Layers (a subset of the host layers, given as layers and ranges) that a DECODE step computes on the device from a ring of VRAM slots, which a copy stream refills while the CPU computes the other host layers. Their number must be a multiple of `--lm-decode-slots`. `tools/dense_plan.py` proposes a plan for the card. Spread the layers evenly over the host layers (bunched layers cannot hide their copies); 4 to 8 is the useful range on the 24 GiB Windows laptop (`docs/plans/dense-decode-ring-windows.md`). `dynamic` or `dynamic:P` lets the statistics of the previous decode steps choose the ring layers (any host layer can be one), instead of a fixed spread: the copy time of a layer (percentile P, default 95, measured by the copy worker), the CPU time between two ring layers and the GPU time of a ring layer (CUDA timing events) tell how many CPU layers the copy of the next ring layer must hide behind. The plan changes only between decode steps, with hysteresis; a changed plan rebuilds the decode graph once. Needs `--lm-prefill-host-layers` or `--lm-resident-layers`. Tuning by environment: `LLAMA_DS_MARGIN` (0.25), `LLAMA_DS_OVERHEAD_MS` (2), `LLAMA_DS_WINDOW_TOKENS` (16), `LLAMA_DS_REPLAN` (2). `lookahead:L` / `spaced:L` pick the ring layers by formula from `--lm-prefill-host-layers` (the first slots' worth of host layers, then after L CPU-computed host layers the next ring layer; `spaced` counts from the previous ring layer, `lookahead` from each ring layer that ends). Measured on that laptop: `spaced:5` / `spaced:6` (6 ring layers of 32) match the best spread plan (+7..11%), `spaced:3` is flat, `spaced:2` and `lookahead:2/3` lose 29..45% |
 | `--lm-resident-layers N` | off | Dense models: how many decoder layers stay in VRAM. They are spread evenly over the model and end-aligned (layer ((i+1)*n_layer)/N - 1: 8 of 64 = 7,15,23,...,63; 2 of 64 = 31,63; 16 of 64 = the attention layers), so the last layer, which feeds the output head, is always one of them; all the others are host layers, as if `--lm-prefill-host-layers` listed them (an explicit `--lm-prefill-host-layers` wins). The layer count is read from the GGUF header (block_count minus the NextN layers). KV cache and recurrent state of every layer stay on the device. Unless `--lm-decode-stream` is given, it also starts the dynamic decode ring over the host layers (`--lm-decode-stream off` keeps them all on the CPU) |
-| `--lm-evict-layers N` | off | With `--lm-resident-layers`: N of the resident layers (spread evenly over them, never the last layer) are loaded in HOST memory and get a VRAM slot of their own for decode steps: they are computed on the device like resident layers. The layer-major pass (`--lm-prefill`) frees those slots, which gives it the room it needs on a full card, and streams the layers from host memory like any host layer; the first decode step fills the slots again (~40 ms per layer). Costs N x 345 MiB of RAM. Choose N from the pass's own refusal message (`... MiB of device memory are free, the pass needs ... MiB`): each evictable layer adds ~345 MiB. Measured on the 24 GiB laptop: 24 resident + 5 evictable, MTP + `--spec-mtp-defer`: 974 tok/s prefill against ~370 on the ordinary path |
+| `--lm-evict-layers N` | `--lm-resident-layers - 2` | With `--lm-resident-layers`: N of the resident layers (spread evenly over them, never the last layer) are loaded in HOST memory and get a VRAM slot of their own for decode steps: they are computed on the device like resident layers. The layer-major pass (`--lm-prefill`) frees those slots, which gives it the room it needs on a full card, and streams the layers from host memory like any host layer; the first decode step fills the slots again (~40 ms per layer). Costs N x 345 MiB of RAM. Not set: defaults to `--lm-resident-layers - 2`, so two resident layers stay in VRAM permanently (the last layer is never evicted). Set N lower (for example from the pass's refusal message, `... MiB of device memory are free, the pass needs ... MiB`) to keep more resident layers on the device: each evictable layer adds ~345 MiB. Measured on the 24 GiB laptop: 24 resident + 5 evictable, MTP + `--spec-mtp-defer`: 974 tok/s prefill against ~370 on the ordinary path |
 | `--lm-decode-slots N` | `2` | Slots of that ring. More than two did not help in any measurement |
 | env `LLAMA_DS_PIECE_KIB` / `LLAMA_DS_WINDOW` / `LLAMA_DS_POLL_US` | `1024` / `2` / `20` on Windows, `0` (one piece) elsewhere | Ring copy in pieces of that size with at most WINDOW in flight, issued by a worker thread: on Windows an unpaced layer copy blocks the CPU->GPU activation hops of the CPU layers for its whole duration (22 ms) and made the ring slower than no ring. `LLAMA_DS_PIECE_KIB=0` = old behaviour. `LLAMA_DS_FLUSH=0` turns off the submit flush after each queued copy; `LLAMA_DS_NOCOPY=1` never fills the slots (timing only, wrong output). `LLAMA_DS_HOP_KERNEL` (default on with the ring, `0` off) and `LLAMA_CUDA_HOP_KERNEL=1` (any run): small CPU->GPU buffer copies as a kernel on pinned memory instead of a copy-engine copy |
 
 The ring and the prefill pass share the VRAM in time: the ring frees its slots while a pass runs
 and takes them back (reloading its first layers, about 50 ms) when the pass ends.
+
+### 4.2 Flint (sliding-window MoE with attention sinks)
+
+`flint-UD-Q5_K_XL.gguf` (49 layers, 35 sliding-window layers with a 513-token window, 14 full-attention layers, 256 experts, 2 dense leading layers) runs with `--lm-prefill` and with `--hybrid-moe`. Evidence and limits: `docs/plans/flint-support-plan.md` section 11. Server only: the layer-streaming runner reports flint as off.
+
+Requirements of the pass, each refused by name at start-up when it does not hold: the K and V caches have the same type; flash attention is on; the window cache (`n_swa + -ub` cells) holds `n_swa + --lm-prefill-ubatch` (so `-ub` >= the pass chunk); every MoE layer has its experts wholly on the device or wholly on the host (`--cpu-moe`, or `-ngl 99 -fit off -ncmoe N`; the stock fit may split a layer, which the pass refuses). `--lm-prefill-fuse`, `-prearm`, `-canonical` and `-peer-gpu` are refused for a sliding-window model.
+
+Crowded recipe (peak 6,649 MiB, inside the 7,376 MiB keep-free ceiling; 3.67k tok/s at 8.6k tokens, 3.49k at 50.7k; add `--lm-prefill-slots 3` for 3.71k / 3.48k at a 7,213 MiB peak (this crowded recipe has no `--hybrid-moe`; with `--hybrid-moe -fitt 16000` use 2, see the row above); `--lm-prefill-ckpt-chunk 1` measured best, 24 gives 3.43k at 8.6k):
+
+```
+set LLAMA_KV_LAZY=1
+set LLAMA_KV_LAZY_ONDEMAND=1
+llama-server -m flint-UD-Q5_K_XL.gguf -c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 -ngl 99 --cpu-moe -ub 2048 -b 65536 --lm-prefill --lm-prefill-ckpt-chunk 1
+```
+
+Hybrid decode, with the pass for the prefill (50.7k tokens: prefill about 3.3k tok/s, decode about 60 tok/s, peak 7.3 GB poller): add `--hybrid-moe -fitt 16000 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0` and drop `--cpu-moe`.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LLAMA_KV_LAZY` + `LLAMA_KV_LAZY_ONDEMAND` | off | Commit the KV cache's VRAM on demand. Needed for the crowded peak (9,671 MiB without it). Set BOTH: `LLAMA_KV_LAZY` alone crashes the server (`illegal memory access`) |
+| `LLAMA_LM_COPY_PIECE_MIB` / `LLAMA_LM_COPY_WINDOW` | `8` / `2` for flint, `0` (off) for Qwen | Bank copies in pieces with at most WINDOW in flight, so the small input copy of a layer is not queued behind a whole bank. `0` turns it off |
+| `LLAMA_LM_PERSIST_INPUTS` | `1` | The per-chunk inputs of the pass live in one buffer filled once per chunk (bit-identical outputs). `0` restores the per-piece uploads |
+| `LLAMA_FATTN_HEAD_TILE` | off | Head-tiled flash-attention scratch; tiles attention sinks since the flint work. Not in the recipes above |
+| `LLAMA_MOE_HYBRID_ROUTE_CHECK` | off | Debug: the hybrid hook also builds the stock router on the same input and the debug callback logs `ROUTE_CHECK il=N ids=EQ/NE` and `w=EQ/NE` per layer and decode step. Slow (the callback copies tensors to the host) |
+| `LLAMA_DEBUG_LAYER_HASH` | off | Debug: FNV hash of every layer's output, for `tools/flint-layerhash.py` |
+
+### 4.3 Vision projector on demand (`--mmproj-on-demand`)
+
+Experimental, server only, default off. Plan and evidence: `docs/plans/vision-on-demand-plan.md`, `docs/plans/vision-on-demand-results.md`.
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--mmproj-on-demand` | off | The vision projector (`--mmproj`) lives parked in page-locked host memory (about 0.84 GiB) and is on the GPU only while the images of a request are encoded. Between requests it holds no device memory, and with `--hybrid-moe` it does not raise the keep-free margin (a resident projector adds its estimate to the margin and never releases it; measured on the 24 GiB RTX 5090 Laptop with `-fitt 16000 --hybrid-moe-prefill-free-all`: the cache sizes to 38 slots instead of 54 and every layer-major pass is refused, 464 against 1,641 tok/s on a 5.7k-token text prompt). An image request pays one window: room is made (the expert cache shrinks, as for a pass), the projector is unparked (about 80 ms), every image the prompt cache does not hold is encoded, the embeddings stay on the host, the projector is parked and the room handed back. Needs `--mmproj` on the GPU; refused with `--no-mmproj-offload` / `-mmdev none` and for projectors with audio. Works with or without `--hybrid-moe` |
+| `--mmproj-wait-timeout SECONDS` | `0` | With `--mmproj-on-demand`: how long an image request waits for device memory for the projector before it fails with HTTP 500. `0` = no limit; a warning is logged every ~10 s while it waits and `/health` keeps answering. In the server nothing competes for the memory (one compute at a time), so a wait means another process holds the GPU |
+
+Environment variables (diagnostics and fault injection, not for normal use): `LLAMA_VOD_LOG=1` prints timing lines for the projector (init, encode, the ordinary-path decode of an image chunk); `LLAMA_VOD_FAIL_ROOM=N` makes the first N room attempts of the encode window report "no room"; `LLAMA_VOD_FAIL_ENCODE=1` makes the next window fail (that request gets HTTP 500, the projector is parked again); `LLAMA_MTMD_PARK_KEEP_BACKEND=1` keeps the projector's CUDA backend instance when it is parked (it holds 106 to 128 MiB, so this defeats the purpose).
+
+Image batches and the layer-major pass (`--lm-prefill` together with `--mmproj-on-demand`, VOD-4): the rows of an image chunk, and a text batch behind an image, are prefilled by the pass when the batch holds at least `--lm-prefill-min` rows (1,024 by default; an image of 1,024 or 2,025 rows qualifies, the 529-row image of a 724-pixel screenshot does not). WITHOUT `--mmproj-on-demand` the pass declines image batches exactly as before this work (the server hands the library `mm_batches = 0`, decision DL-20): with a resident projector the encode window has not shrunk the expert cache, and for a 1,000-2,000 row batch the pass's own shrink and regrow cost more than they save (measured 3-6% lower PP on the image steps before the gate). With `--lm-prefill-fuse` as well, the text of a prompt up to its next image is one fused pass with the context checkpoints taken inside it (VOD-5, evidence: results file, section VOD-5); a resident-projector server keeps the old rule that any image in the prompt turns the fused flow off. Every image of a request that follows the first, and the text behind an image, is taken as well (`LLAMA_LM_LOG=1` prints `lm-prefill: pass N: ... tokens at position P`; a batch that is not taken says why). The pass cuts an image batch into chunks of `--lm-prefill-ubatch` rows from the start of the batch, as the ordinary path does. Measured rate: about 700 tok/s for 1,024 rows (one bank stream dominates), about 1,290 tok/s for 2,025 rows, about 2,500 tok/s for 5,000 rows; the ordinary path does 370-430 tok/s. With the hybrid expert cache the first-token distribution of an uncertain prompt can differ from the ordinary path's by 0.2-0.6 nats whatever the arithmetic change (the same size as the ordinary path's own change of chunk shape); on the stock placement the pass at an equal chunk shape is bit-identical. Evidence: `docs/plans/vision-on-demand-results.md`, section VOD-4.
 
 ## 5. Environment variables for the engine
 
@@ -125,7 +169,8 @@ off by default). `LLAMA_FATTN_TILE_Q8CFG` picks the block configuration of that
 kernel, 0 to 6, default 0. `LLAMA_MOE_HYBRID_LEAN_CPUS` lists the logical CPUs of
 the expert team, the last one for the engine thread. The CPUs are pinned on Windows only; on
 Linux only the number of entries counts, as the team size. The team defaults to the physical
-cores the process may use, at most 8, on Linux (a flat 8 elsewhere); `LLAMA_MOE_HYBRID_THREADS`
+cores the process may use minus one (at least 1; 3 when the topology cannot be read), on Windows
+and Linux (set 2026-11-09; was 1 / 2 / 3 by core count, before that min(8, cores)); `LLAMA_MOE_HYBRID_THREADS`
 overrides it. A team larger than the physical cores made decode 4 to 5 times slower on an
 i7-4770K (LINUX-PASCAL.md section 3.2). `LLAMA_MOE_HYBRID_LEAN_BATCH` (default 1) serves the
 requests that the rows of an MTP verify step post for one layer as one job of the team, so each
@@ -150,6 +195,16 @@ attention with `dp4a` on int8 operands (dithered rounding of the weights): atten
 
 `LLAMA_MOE_HYBRID_SHRINK_KEEP_ONLY=1` and `LLAMA_MOE_HYBRID_REGROW_ASYNC=1` (both default 0, opt-in; plan H104, D74) change the same shrink and regrow: a shrink keeps only experts that are on the device and uploads nothing, and the regrow after a pass hands its uploads to the copy thread and returns, the new slots being published when their copy has completed (until then those experts are computed on the host). Measured (A-B-B-A, second-GPU prefill on): the prompt time of a cold 2,048-token request is 6.0% shorter (4.38 -> 4.12 s) and of a 3,000-token request 5.4%, the decode of eight chats -0.8% (inside the noise), the slots are exact when published (0 differ in about 96,000 read back, also under stress). They stay opt-in because the first tokens after a pass can differ in text (the experts of the refill window are host misses). `GGML_OP_OFFLOAD_MIN_BATCH` (default 32) is the batch size from which the CUDA backend copies the experts of a prompt batch to the GPU; below it they are computed on the CPU. With the hybrid cache the CPU path is faster up to ~150 tokens (time to the first token, default / 150: 40 tokens 1.43 / 1.19 s, 64 tokens 1.65 / 1.18, 96 tokens 1.88 / 1.56, 128 tokens 2.04 / 1.90; unchanged from 200 tokens); `GGML_OP_OFFLOAD_MIN_BATCH=150` is the recommendation for agent loops with short tool results. The text of those prompts differs from the GPU path (CPU numerics), so it is opt-in. `--no-op-offload` is wrong above ~150 tokens (1.30x slower at 250). `LLAMA_MOE_HYBRID_CLEAR_ALL=1` clears a whole new cache layer instead of its zero slot (the old behaviour; the zero-slot clear saves ~14 ms per resize), `LLAMA_LM_SNAP_COPY=1` copies each checkpoint snapshot out of the fused pass instead of moving it (the old behaviour; the move saves ~60 ms per request), `LLAMA_MOE_HYBRID_RESIZE_VERIFY=1` / `LLAMA_MOE_HYBRID_PUBLISH_VERIFY=1` read the slots back (tests), `LLAMA_HYBRID_REGROW_STRESS=n` repeats shrink and regrow n times after each pass (test), `LLAMA_LM_LOG=1` prints the phase times of every resize.
 
+Expert pool and resident reuse (all default off): `LLAMA_LM_REUSE_RESIDENT=1` makes a layer-major pass
+copy the experts that the hybrid expert cache already holds card to card instead of over PCIe (implied by
+`--hybrid-moe-pool`); the expert cache is held (no resize) until the pass is done. Passes that read their
+banks from the model files (DeepSeek V4.1, Laguna) get no card copies.
+`LLAMA_LM_POOL_INPLACE=1` (pool window only, quantized banks) skips even that copy for every bank staged
+inside a decode: the quantized MUL_MAT_ID kernels read each expert from where it is. Banks that the
+idle-time preparation stages in advance (`--lm-prefill-prearm`) are copied as without the knob. `LLAMA_LM_REUSE_CORRUPT=1`
+is a test knob that gives one resident expert per bank another expert's slice; never set it otherwise.
+`LLAMA_MOE_HYBRID_UPOOL_HANDLE_MIB` (default 16) is the pool's mapping step.
+
 Build and tests: `Q38LS_MODEL_PATH` is read by the CTest entries. The model-backed
 tests fail without it, and the CMake cache keeps the value from configure time.
 
@@ -161,6 +216,79 @@ tests fail without it, and the CMake cache keeps the value from configure time.
 | Deterministic | canonical plus `--hybrid-moe-frozen` | Reproducible answers; hit-versus-fresh checks | Decode is slower |
 | Stock baseline | unmodified llama-server with `-c`, `-ctk`, `-ctv`, `-fa`, `-np`, `-fitt 16000` | Comparison numbers | Slower; no expert offload |
 | Two slots | `-np 2` with the layer-major prefill | Concurrent clients | Big batches decline under concurrency; needs the unified KV cache |
+
+### 6.1 Tuned start commands for MoE models (by VRAM tier)
+
+Shared environment for every MoE profile below (set before starting the server):
+
+```bash
+export LLAMA_FATTN_GQA8_MAXROWS=4
+```
+
+`LLAMA_FATTN_GQA8_MAXROWS=4` is the opt-in row count of section 5; the 8 GB profile sets it inline as well.
+
+Every MoE profile also passes `--hybrid-moe-slow-ms 10000` and `--hybrid-moe-lean-stall-ms 10000` (log lines only; SDD D34 and D35).
+
+**8 GB VRAM profile, all experts (GTX 1070)**
+
+Measured: pp 590 tok/s, tg 33 tok/s, context 20k.
+
+```bash
+LLAMA_FATTN_GQA8_MAXROWS=4 ./build/llama-cuda/bin/llama-server \
+  -m /home/gzhel/models/qwen-3.6/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
+  --host 0.0.0.0 --port 8033 -c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 \
+  --hybrid-moe -fitt 16 \
+  --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 -ub 512 \
+  --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 \
+  --lm-prefill-slots 2 -lv 4 --device CUDA0 \
+  --hybrid-moe-prefill-free-all --lm-prefill-segment 16384
+```
+
+**Larger than 16 GB, all-MoE models (Qwen3.6-35B-A3B MTP Q8_K_XL, with MTP draft)**
+
+Measured on a GTX 5090 (mobile), which the owner reports performs the same as a GTX 3090 for this profile:
+
+| Context | pp (tok/s) | tg (tok/s) |
+|---|---|---|
+| 50k | 3600 | 77 |
+| 200k | 2350 | 66 |
+
+```bash
+C:\Development\AI\poormansllama\build\llama-cuda\bin\Release\llama-server.exe \
+  -m C:\Models\ALL\other\qwen-3.6\Qwen3.6-35B-A3B-MTP-UD-Q8_K_XL.gguf \
+  --host 0.0.0.0 --port 8033 -c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 \
+  --hybrid-moe -fitt 16 \
+  --lm-prefill --lm-prefill-ckpt-chunk 24 -b 65536 \
+  --lm-prefill-ubatch 2048 --lm-prefill-segment 65536 --hybrid-moe-prefill-ubatch 0 \
+  --lm-prefill-slots 3 -lv 4 --device CUDA0 --hybrid-moe-prefill-free-all \
+  --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 \
+  --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 --mtp-draft-vocab 32768 \
+  --lm-prefill-fuse --no-warmup
+```
+
+**16 GB all-MoE models (same MTP model)**
+
+Measured on the same GTX 5090 (mobile) / GTX 3090 equivalence: pp 2000 tok/s, tg 51 tok/s, context 200k.
+
+```bash
+C:\Development\AI\poormansllama\build\llama-cuda\bin\Release\llama-server.exe \
+  -m C:\Models\ALL\other\qwen-3.6\Qwen3.6-35B-A3B-MTP-UD-Q8_K_XL.gguf \
+  --host 0.0.0.0 --port 8033 -c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 \
+  --hybrid-moe -fitt 8 \
+  --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 \
+  --lm-prefill-ubatch 2048 --lm-prefill-segment 32768 --hybrid-moe-prefill-ubatch 0 \
+  --lm-prefill-slots 3 -lv 4 --device CUDA0 --hybrid-moe-prefill-free-all \
+  --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 \
+  --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 --mtp-draft-vocab 32768 \
+  --lm-prefill-fuse
+```
+
+Notes on these numbers:
+
+- The 8 GB and 16 GB profiles use different `-fitt` values (16 and 8). Check the unit of `-fitt` in section 3 before copying one profile onto another card.
+- The stats are the owner's own measurements in the listed sessions, not checked against the recorded evidence files. Treat them as observed, not as guaranteed on other hardware.
+- The 8 GB profile runs the Q4_K_M quant on a GTX 1070; the two 16 GB+ profiles run the Q8_K_XL quant with MTP.
+- The 16 GB profile lists `--hybrid-moe-prefill-free-all`. Section 3 recommends keeping that flag off, because it measured +0.4% to +3.5% per request. Verify it on your card before keeping it.
 
 ## 7. Multi-token prediction (`--mtp`)
 
