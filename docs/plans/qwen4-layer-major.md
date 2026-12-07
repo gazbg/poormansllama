@@ -398,3 +398,38 @@ Build: `build/llama-seam` (this tree plus the changes below). Owner settings in 
   `LLAMA_MOE_HYBRID_RESIZE_VERIFY=1` 94,040 slot read-backs showed 0 differing banks.
 - Not tested: other models, `-np` above 1, long generations (the regrow and the pool matter less there), another machine, the pool
   over hours of use.
+
+### Pool visibility as a range instead of a mask (2026-12-07)
+
+Problem: the QSA indexer took an f16 mask `[n_pool, n_tokens]` that says which 4-token key pools each token may see. `n_pool`
+grows with the history (a quarter of it): 17 MB per 2,048-token chunk at the start, 185 MB at 164k tokens. The pass built it on
+the CPU once per chunk and every one of the 10 attention layers uploaded it again (about 30 GB per 32k batch at depth). Each row
+of it is one contiguous range of visible pools.
+
+Change: `ggml_lightning_indexer` takes either the f16 mask or an i32 `[2, n_tokens]` tensor, per query the first visible key and
+one past the last; the three CUDA kernels (`lightning_indexer_mask`) and the CPU op apply it. The Vulkan backend reports the i32
+form as unsupported; Metal, SYCL, OpenCL and Hexagon already require f16. A qwen4 pass captures the ranges
+(`set_input_kpool` writes them when the tensor is i32). The ordinary path builds the dense mask as before.
+`LLAMA_LM_KPOOL_RANGE=0` restores the dense mask in the pass.
+
+Checks: `test-backend-ops -b CUDA0 -o LIGHTNING_INDEXER` 288 of 288 (48 new range cases, CUDA against CPU), host tests 87 of 87.
+
+Measured on build `build/llama-seam` (wrapper verdicts uncertified, no `-Attest`), every comparison A B B A on fresh servers,
+settings `-c 262144 -np 1 -ctk q8_0 -ctv q8_0 --hybrid-moe --hybrid-moe-pool -fitt 32 --lm-prefill --lm-prefill-prearm auto
+--lm-prefill-ckpt-chunk 24 -b 32768 --lm-prefill-segment 32768`:
+
+| prompt | before | with ranges | output |
+|---|---|---|---|
+| 198,077 tokens, cold (same binary, dense mask against ranges) | 72.5 / 69.3 s | 55.8 / 55.8 s | 128 tokens and logprobs identical |
+| 198,077 tokens, cold (old code against new code) | 69.5 / 70.2 s | 55.9 / 56.2 s | 256 tokens identical |
+| 150,000 tokens, cold (old against new) | 47.4 / 48.0 s | 40.1 / 40.1 s | identical |
+| then 5 follow-ups of 1,501 new tokens, mean | 2.64 / 2.64 s | 2.51 / 2.51 s | identical |
+
+- 198k, per 32k pass: k-pool input time 145 to 1,394 ms before, 2 to 19 ms with ranges; graph allocation up to 569 ms before, up
+  to 178 ms now; the compute time of the last full pass 10.9 s before, 9.7 s now.
+- Short follow-up turns gain little (5%): about 1 s of each is waiting for the expert banks to load.
+- Decode is unchanged: 53.9 / 53.6 t/s old code, 53.7 / 53.2 t/s new code (back to back, 256 tokens). An earlier session read
+  50.6 to 50.9 t/s for the new binary in both mask forms; that was session drift, not the change. The indexer kernel alone at the
+  decode shape (65,536 keys, one query) takes 22.2 us old and 22.3 us new.
+- Not tested: Vulkan and Metal builds (not compiled), `-np` above 1, another machine. Other models that use the indexer pass the
+  f16 mask as before.
