@@ -905,7 +905,8 @@ struct llama_dense_stream;
 struct llm_graph_lm_kpool {
     std::vector<int32_t>     pool_cells;
     std::vector<int32_t>     pool_idxs;
-    std::vector<ggml_fp16_t> pool_mask;
+    std::vector<ggml_fp16_t> pool_mask;   // [n_pool, n_tokens], empty when pool_range is used
+    std::vector<int32_t>     pool_range;  // [2, n_tokens]: the visible pools of every token, instead of the mask
     std::vector<int32_t>     tail_idxs;
     std::vector<int32_t>     new_pool_idxs;
     std::vector<int64_t>     new_pool_rep;
