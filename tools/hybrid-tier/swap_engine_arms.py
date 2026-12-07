@@ -14,10 +14,30 @@ import os
 import statistics
 import subprocess
 import sys
+import time
 
 MODE = 4
 BUDGETS = [16, 40]
 REPS, N_PREDICT = 4, 400
+# files a session writes into its directory; an earlier session's copies are moved aside, never deleted (quarantine_earlier)
+SESSION_FILES = ("hybrid.jsonl", "bench.json", "server.log", "cfg.json", "free_mib.txt")
+
+
+def quarantine_earlier(d, names):
+    """Move the files of an earlier session in session directory d into d/_prev-<YYYYmmdd-HHMMSS>/, so that reusing --out never destroys recorded
+    evidence (nothing is deleted). Returns that folder, or None when there was nothing to move."""
+    found = [f for f in names if os.path.exists(os.path.join(d, f))]
+    if not found:
+        return None
+    base = os.path.join(d, "_prev-" + time.strftime("%Y%m%d-%H%M%S"))
+    q, n = base, 1
+    while os.path.exists(q):
+        q, n = "%s-%d" % (base, n), n + 1
+    os.makedirs(q)
+    for f in found:
+        os.rename(os.path.join(d, f), os.path.join(q, f))
+    print("moved %s of an earlier session from %s into %s" % (", ".join(found), d, q), flush=True)
+    return q
 
 
 def sessions():
@@ -33,10 +53,8 @@ def run(a):
         d = os.path.abspath(os.path.join(a.out, name))
         os.makedirs(d, exist_ok=True)
         log = os.path.join(d, "hybrid.jsonl")
-        for f in ("hybrid.jsonl", "bench.json", "server.log"):
-            if os.path.exists(os.path.join(d, f)):
-                os.remove(os.path.join(d, f))
-        cfg = {"exe": os.path.abspath(a.exe),
+        quarantine_earlier(d, SESSION_FILES)
+        cfg ={"exe": os.path.abspath(a.exe),
                "args": ["-m", a.model, "-c", "8192", "-np", "1", "-fa", "on", "--hybrid-moe", "--hybrid-moe-slots", str(a.slots)],
                "env": {"LLAMA_MOE_HYBRID_SWAP_DOWN": m, "LLAMA_MOE_HYBRID_B": b, "LLAMA_MOE_HYBRID_LOG": log}}
         json.dump(cfg, open(os.path.join(d, "cfg.json"), "w"), indent=1)

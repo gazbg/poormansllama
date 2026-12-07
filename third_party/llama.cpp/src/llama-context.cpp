@@ -2808,14 +2808,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
 #ifdef LLAMA_LAYER_STREAMING
-    // G32: a batch that the layer-major prefill takes gets its resources first (so the hybrid prefill window does not open for it, and a refusal falls back to the window); they go back when decode() returns.
+    // G32: a batch that the layer-major prefill takes gets its resources first (so the hybrid prefill window does not open for it, and a refusal falls back to the window); they go back when decode() returns, unless the next decode takes them over (llama_lm_prefill_expect_more).
     // Since the llama_batch_ext change the pass and the window look at the sanitised legacy view that the allocator builds (positions filled in), so this runs behind balloc->init().
     llama_lm_plan lm_plan;
     struct lm_scope_t {
         llama_context * c;
         bool            on;
         explicit lm_scope_t(llama_context * c_) : c(c_), on(false) {}
-        ~lm_scope_t() { if (on) { c->lm_release(); } }
+        ~lm_scope_t() { if (on) { c->lm_pass_end(); } }
     } lm_scope(this);
     if (lm_state != nullptr) {
         lm_scope.on = lm_decode_begin(balloc->get_batch(), lm_plan);

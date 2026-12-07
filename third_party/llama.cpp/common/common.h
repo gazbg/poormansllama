@@ -709,7 +709,7 @@ struct common_params {
     int32_t     lm_prefill_ubatch  = 2048;    // tokens per chunk
     int32_t     lm_prefill_segment = 16384;   // tokens per activation-slab segment (a multiple of the chunk)
     int32_t     lm_prefill_slots   = 2;       // layer slots in the VRAM window
-    int32_t     lm_prefill_copy_piece = -1;   // paced bank copies: piece size in MiB (0 = off, -1 = the default: Flint 64, others off)
+    int32_t     lm_prefill_copy_piece = -1;   // paced bank copies: piece size in MiB (0 = off, -1 = the default: Flint 64, Qwen4 16, others off)
     int32_t     lm_prefill_copy_window = -1;  // paced bank copies: pieces in flight (-1 = the default, 2)
     bool        lm_prefill_bf16    = false;   // bf16 activation slab
     bool        lm_prefill_free_sched = false; // opt-in (the setup's 8g profile passes it): a pass the memory guard would decline gets the context's own compute buffers (~1 GiB) for its duration (reserved again after it)

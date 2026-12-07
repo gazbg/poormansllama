@@ -90,6 +90,7 @@ struct llama_lm_peer_worker {
 
 struct llama_lm_state {
     bool    pool_win = false;     // T-POOL-03: this pass's slot window lives in the hybrid expert pool
+    bool    reuse_on = false;     // T-POOL-01: the experts on the card are copied card to card
     bool    pass_done = false;    // T-POOL-04: the pass ran to its end (its window banks are whole)
     ~llama_lm_state();
 
@@ -193,6 +194,14 @@ struct llama_lm_state {
     int64_t                n_arm_used    = 0;
     int64_t                n_arm_wasted  = 0;
     int64_t                t_arm_us      = 0;       // time the last arm took
+
+    // the slot window, the slab and the pass scheduler kept from one decode to the next (llama_lm_prefill_expect_more)
+    int64_t                expect_n      = 0;       // the caller's hint: tokens of the decode behind the next one
+    int64_t                carry_n       = 0;       // the hint of the running decode
+    bool                   keep          = false;   // the running pass staged the first banks of the next one: the resources stay
+    bool                   carried       = false;   // the held resources come from the last pass
+    int32_t                alloc_w       = 0;       // widest chunk the room was made for
+    int64_t                n_carry       = 0;       // passes whose resources stayed
 
     // H94: the follower of a sequence split
     llama_context *                       peer_ctx = nullptr;

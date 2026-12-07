@@ -1,50 +1,82 @@
 #include "common.cuh"
 #include "mmid.cuh"
 
+#include <atomic>
+
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);     // mmq.cu
 
-// T-POOL-04: set, read and cleared by the thread that runs the graphs (the layer-major pass registers its window banks before its graphs and clears them when it releases the window)
+// T-POOL-04: the expert remaps of the banks a layer-major pass bound to its window (registered before its graphs, cleared when it releases the window).
+// One table per CUDA device: set and lookup use the table of the device that is current on the calling thread (a device's graphs run with it current),
+// so a remap registered for one device's bank is not seen by another device, and set checks the compute capability of that same device.
+// Safe publication for concurrent readers, no lock on the lookup: set writes an entry's fields first and then publishes the new count with a release
+// store; a lookup loads the count with acquire and reads only the entries below it; the map of an existing entry is replaced by one atomic store.
+// Still assumed: one writer per device at a time, and no lookup runs across a clear and the next set (a set after a clear reuses the entries;
+// the pass synchronizes its compute backend before it clears). clear empties every device's table (its caller does not select a device).
 namespace {
 struct ggml_cuda_remap_entry {
-    const void    * data;
-    int64_t         n_expert;
-    const int32_t * map;
+    std::atomic<const void *>    data{nullptr};
+    std::atomic<int64_t>         n_expert{0};
+    std::atomic<const int32_t *> map{nullptr};
 };
-constexpr int         GGML_CUDA_REMAP_MAX = 32;     // window slots (8 at most) x the three expert banks
-ggml_cuda_remap_entry g_remap[GGML_CUDA_REMAP_MAX];
-int                   g_remap_n = 0;
+constexpr int GGML_CUDA_REMAP_MAX = 32;     // window slots (8 at most) x the three expert banks
+struct ggml_cuda_remap_table {
+    ggml_cuda_remap_entry entries[GGML_CUDA_REMAP_MAX];
+    std::atomic<int>      n{0};             // published entries
+};
+ggml_cuda_remap_table g_remap[GGML_CUDA_MAX_DEVICES];
+
+// index of bank's entry among the first n entries of tab, or -1
+int ggml_cuda_remap_find(const ggml_cuda_remap_table & tab, const int n, const ggml_tensor * bank) {
+    for (int i = 0; i < n; ++i) {
+        const ggml_cuda_remap_entry & e = tab.entries[i];
+        if (e.data.load(std::memory_order_relaxed) == bank->data && e.n_expert.load(std::memory_order_relaxed) == bank->ne[2]) {
+            return i;
+        }
+    }
+    return -1;
+}
 }
 
 const int32_t * ggml_cuda_expert_remap(const ggml_tensor * bank) {
-    for (int i = 0; i < g_remap_n; ++i) {
-        if (g_remap[i].data == bank->data && g_remap[i].n_expert == bank->ne[2]) {
-            return g_remap[i].map;
-        }
+    const int device = ggml_cuda_get_device();
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return nullptr;
     }
-    return nullptr;
+    const ggml_cuda_remap_table & tab = g_remap[device];
+    const int i = ggml_cuda_remap_find(tab, tab.n.load(std::memory_order_acquire), bank);
+    return i < 0 ? nullptr : tab.entries[i].map.load(std::memory_order_acquire);
 }
 
 // exported without touching ggml-cuda.h; the declarations live in src/llama-layer-streaming.cpp. False: not a quantized bank that the quantized kernels serve, or the table is full
 extern "C" GGML_CUDA_EXPORT bool ggml_backend_cuda_set_expert_remap(const ggml_tensor * bank, const int32_t * map) {
-    if (bank == nullptr || bank->data == nullptr || map == nullptr || !ggml_is_quantized(bank->type) ||
-            !ggml_cuda_should_use_mmq(bank->type, ggml_cuda_info().devices[ggml_cuda_get_device()].cc, /*ne11=*/1, bank->ne[2])) {
+    const int device = ggml_cuda_get_device();
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES ||
+            bank == nullptr || bank->data == nullptr || map == nullptr || !ggml_is_quantized(bank->type) ||
+            !ggml_cuda_should_use_mmq(bank->type, ggml_cuda_info().devices[device].cc, /*ne11=*/1, bank->ne[2])) {
         return false;
     }
-    for (int i = 0; i < g_remap_n; ++i) {
-        if (g_remap[i].data == bank->data && g_remap[i].n_expert == bank->ne[2]) {
-            g_remap[i].map = map;
-            return true;
-        }
+    ggml_cuda_remap_table & tab = g_remap[device];
+    const int n = tab.n.load(std::memory_order_relaxed);     // this thread is the table's only writer
+    const int i = ggml_cuda_remap_find(tab, n, bank);
+    if (i >= 0) {
+        tab.entries[i].map.store(map, std::memory_order_release);
+        return true;
     }
-    if (g_remap_n >= GGML_CUDA_REMAP_MAX) {
+    if (n >= GGML_CUDA_REMAP_MAX) {
         return false;
     }
-    g_remap[g_remap_n++] = { bank->data, bank->ne[2], map };
+    ggml_cuda_remap_entry & e = tab.entries[n];
+    e.data.store(bank->data, std::memory_order_relaxed);
+    e.n_expert.store(bank->ne[2], std::memory_order_relaxed);
+    e.map.store(map, std::memory_order_relaxed);
+    tab.n.store(n + 1, std::memory_order_release);           // publishes the entry written above
     return true;
 }
 
 extern "C" GGML_CUDA_EXPORT void ggml_backend_cuda_clear_expert_remap() {
-    g_remap_n = 0;
+    for (ggml_cuda_remap_table & tab : g_remap) {
+        tab.n.store(0, std::memory_order_release);
+    }
 }
 
 // To reduce shared memory use, store "it" and "iex_used" with 22/10 bits each.

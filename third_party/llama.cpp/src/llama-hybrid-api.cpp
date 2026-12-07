@@ -5,6 +5,7 @@
 
 #ifdef LLAMA_LAYER_STREAMING
 #include "llama-moe-hybrid.h"
+#include "ggml-cuda.h"
 #include "llama-hybrid-trim.h"        // the watcher's decisions (tested on the host: tests/test-layer-streaming-trim-gate.cpp)
 extern void (*llama_kv_lazy_pressure_cb)(llama_context * lctx, int64_t commit_bytes);   // llama-kv-cache.cpp
 extern void (*llama_hybrid_decode_hook)(llama_context * ctx, int32_t n_tokens);          // llama-context.cpp
@@ -59,6 +60,16 @@ static void hybrid_setenv_default(const char * key, const char * value) {
 #endif
 }
 #endif
+
+void llama_hybrid_cpu_experts_below(int32_t n_tokens) {
+#ifdef LLAMA_LAYER_STREAMING
+    if (getenv("GGML_OP_OFFLOAD_MIN_BATCH") == nullptr) {
+        ggml_backend_cuda_set_op_offload_min_batch(n_tokens);
+    }
+#else
+    (void) n_tokens;
+#endif
+}
 
 void llama_hybrid_prepare_env(int32_t initial_slots, const char * freq_path) {
 #ifdef LLAMA_LAYER_STREAMING

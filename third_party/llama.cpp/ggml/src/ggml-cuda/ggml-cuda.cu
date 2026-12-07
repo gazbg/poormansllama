@@ -6188,6 +6188,13 @@ static const ggml_backend_reg_i ggml_backend_cuda_reg_interface = {
     /* .get_proc_address  = */ ggml_backend_cuda_reg_get_proc_address,
 };
 
+void ggml_backend_cuda_set_op_offload_min_batch(int n_tokens) {
+    auto * reg_ctx = static_cast<ggml_backend_cuda_reg_context *>(ggml_backend_cuda_reg()->context);
+    for (ggml_backend_dev_t dev : reg_ctx->devices) {
+        static_cast<ggml_backend_cuda_device_context *>(dev->context)->op_offload_min_batch_size = n_tokens;
+    }
+}
+
 // backend registry
 ggml_backend_reg_t ggml_backend_cuda_reg() {
     static ggml_backend_reg reg;

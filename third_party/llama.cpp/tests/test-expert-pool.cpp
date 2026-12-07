@@ -7,11 +7,14 @@
 #include "../src/llama-expert-pool.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -269,6 +272,140 @@ int main() {
             CHECK(p3.put(0, e, s, e3), "fill put %d: %s", e, e3.c_str());
         }
         CHECK(!p3.resident(0, 0) && p3.resident(0, 3) && p3.get_stats().evictions == 1, "put must evict the least recently used slice");
+    }
+
+    // reservations (expert swap): reserve() commits a slice whose bytes a later put() brings; an acquire waits for that put instead of reading the file, or takes the reservation over
+    // after reserve_wait_ms; cancel() gives it up. put() copies without the table mutex, so acquires of other, resident slices run next to it
+    {
+        auto src_of = [&](int layer, int e, std::vector<std::vector<char>> & v, const void * (&src)[3]) {
+            v.assign(3, std::vector<char>((size_t) SLICE));
+            for (int k = 0; k < 3; ++k) {
+                const uint64_t off = banks[(size_t) layer][(size_t) k].offset + (uint64_t) e * SLICE;
+                for (uint64_t i = 0; i < SLICE; ++i) v[(size_t) k][(size_t) i] = (char) byte_at(off + i);
+                src[k] = v[(size_t) k].data();
+            }
+        };
+        // (1) an acquire of a reserved slice waits for its put: no disk load, byte-exact
+        {
+            llama_expert_pool p4;
+            llama_expert_pool::config c4 = cfg;
+            c4.capacity_bytes  = per_expert * 4;
+            c4.reserve_wait_ms = 5000;
+            std::string e4;
+            CHECK(p4.open({ path }, N_LAYER, N_EXPERT, banks, c4, e4), "open reserve pool: %s", e4.c_str());
+            std::vector<std::vector<char>> v7;
+            const void * s7[3];
+            src_of(2, 7, v7, s7);
+            CHECK(p4.reserve(2, 7), "reserve");
+            CHECK(!p4.resident(2, 7) && !p4.reserve(2, 7) && !p4.drop(2, 7), "a reserved slice is not resident, cannot be reserved twice and cannot be dropped");
+            CHECK(p4.get_stats().resident_bytes == per_expert, "a reservation counts as resident bytes");
+            std::atomic<bool> put_ok{false};
+            std::thread putter([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                std::string e;
+                put_ok = p4.put(2, 7, s7, e);
+            });
+            const int32_t id7[] = { 7 };
+            const auto t0 = std::chrono::steady_clock::now();
+            CHECK(p4.acquire(2, id7, 1, e4), "acquire of a reserved slice: %s", e4.c_str());
+            const double waited_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            putter.join();
+            const auto st = p4.get_stats();
+            CHECK(put_ok && st.loads == 0 && st.puts == 1 && st.reserve_waits == 1 && st.reserve_takeovers == 0 && waited_ms >= 50.0 && slice_ok(p4, banks, 2, 7),
+                  "acquire must wait for the put of a reserved slice (loads %llu puts %llu waits %llu takeovers %llu waited %.1f ms)", (unsigned long long) st.loads,
+                  (unsigned long long) st.puts, (unsigned long long) st.reserve_waits, (unsigned long long) st.reserve_takeovers, waited_ms);
+            p4.release(2, id7, 1);
+            // cancel gives a reservation up
+            CHECK(p4.reserve(1, 1), "reserve 2");
+            p4.cancel(1, 1);
+            CHECK(!p4.resident(1, 1) && p4.get_stats().resident_bytes == per_expert && p4.reserve(1, 1), "cancel must free the reservation");
+            p4.cancel(1, 1);
+            // reservations fill the capacity: a put of another slice can only evict resident, unpinned slices
+            CHECK(p4.reserve(0, 0) && p4.reserve(0, 1) && p4.reserve(0, 2), "three more reservations");
+            std::vector<std::vector<char>> v9;
+            const void * s9[3];
+            src_of(0, 9, v9, s9);
+            CHECK(p4.put(0, 9, s9, e4) && !p4.resident(2, 7), "a put into a pool of reservations must evict the one resident slice: %s", e4.c_str());
+            const int32_t id9[] = { 9 };
+            CHECK(p4.acquire(0, id9, 1, e4), "pin 9: %s", e4.c_str());
+            CHECK(!p4.put(1, 9, s9, e4) && e4.find("pinned") != std::string::npos, "with only reservations and pins left a put must fail loudly (%s)", e4.c_str());
+            p4.release(0, id9, 1);
+            for (int e = 0; e < 3; ++e) {
+                p4.cancel(0, e);
+            }
+        }
+        // (2) a reservation whose put does not come is taken over after reserve_wait_ms: the acquire reads it, a later put finds it resident
+        {
+            llama_expert_pool p5;
+            llama_expert_pool::config c5 = cfg;
+            c5.capacity_bytes  = per_expert * 4;
+            c5.reserve_wait_ms = 50;
+            std::string e5;
+            CHECK(p5.open({ path }, N_LAYER, N_EXPERT, banks, c5, e5), "open takeover pool: %s", e5.c_str());
+            CHECK(p5.reserve(0, 2), "reserve for takeover");
+            const int32_t id2[] = { 2 };
+            const auto t0 = std::chrono::steady_clock::now();
+            CHECK(p5.acquire(0, id2, 1, e5), "takeover acquire: %s", e5.c_str());
+            const double waited_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            auto st = p5.get_stats();
+            CHECK(st.reserve_takeovers == 1 && st.loads == 1 && st.resident_bytes == per_expert && waited_ms >= 40.0 && slice_ok(p5, banks, 0, 2),
+                  "an unfilled reservation must be read by the acquire after the wait (takeovers %llu loads %llu resident %llu waited %.1f ms)",
+                  (unsigned long long) st.reserve_takeovers, (unsigned long long) st.loads, (unsigned long long) st.resident_bytes, waited_ms);
+            p5.release(0, id2, 1);
+            std::vector<std::vector<char>> v2;
+            const void * s2[3];
+            src_of(0, 2, v2, s2);
+            CHECK(p5.put(0, 2, s2, e5) && p5.get_stats().put_resident == 1 && p5.get_stats().resident_bytes == per_expert, "a put after a takeover must find the slice resident");
+        }
+        // (3) concurrency: one thread puts slices of layer 1 (evicting each other) while this thread acquires and checks slices of layer 0
+        {
+            llama_expert_pool p6;
+            llama_expert_pool::config c6 = cfg;
+            c6.capacity_bytes = per_expert * 6;
+            std::string e6;
+            CHECK(p6.open({ path }, N_LAYER, N_EXPERT, banks, c6, e6), "open concurrency pool: %s", e6.c_str());
+            std::vector<std::vector<std::vector<char>>> v1((size_t) N_EXPERT);
+            std::vector<std::array<const void *, 3>> s1((size_t) N_EXPERT);
+            for (int e = 0; e < N_EXPERT; ++e) {
+                const void * s[3];
+                src_of(1, e, v1[(size_t) e], s);
+                s1[(size_t) e] = { s[0], s[1], s[2] };
+            }
+            std::atomic<int> put_fail{0};
+            std::thread putter([&]() {
+                std::string e;
+                for (int i = 0; i < 300; ++i) {
+                    if (!p6.put(1, i % N_EXPERT, s1[(size_t) (i % N_EXPERT)].data(), e)) {
+                        put_fail++;
+                    }
+                    if (i % 7 == 0) {
+                        p6.drop(1, (i + 3) % N_EXPERT);
+                    }
+                }
+            });
+            int acq_fail = 0, bad = 0;
+            for (int i = 0; i < 100; ++i) {
+                const int32_t ids[] = { i % 3, (i + 1) % 3 };
+                std::string e;
+                if (!p6.acquire(0, ids, 2, e)) {
+                    acq_fail++;
+                    continue;
+                }
+                bad += slice_ok(p6, banks, 0, ids[0]) && slice_ok(p6, banks, 0, ids[1]) ? 0 : 1;
+                p6.release(0, ids, 2);
+            }
+            putter.join();
+            int res_bad = 0;
+            for (int e = 0; e < N_EXPERT; ++e) {
+                if (p6.resident(1, e) && !slice_ok(p6, banks, 1, e)) {
+                    res_bad++;
+                }
+            }
+            const auto st = p6.get_stats();
+            CHECK(put_fail == 0 && acq_fail == 0 && bad == 0 && res_bad == 0 && st.resident_bytes <= c6.capacity_bytes,
+                  "concurrent put / acquire: %d put failures, %d acquire failures, %d bad acquired slices, %d bad resident slices, resident %llu of %llu",
+                  put_fail.load(), acq_fail, bad, res_bad, (unsigned long long) st.resident_bytes, (unsigned long long) c6.capacity_bytes);
+        }
     }
 
     // invalid requests

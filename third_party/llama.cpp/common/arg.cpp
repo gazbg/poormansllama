@@ -1881,7 +1881,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_LM_DECODE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--lm-prefill-min"}, "N",
-        "smallest prompt batch, in tokens, that --lm-prefill takes (default: 1024; 256 with --lm-prefill-peer-gpu)",
+        "smallest prompt batch, in tokens, that --lm-prefill takes (default: 1024; 256 with --lm-prefill-peer-gpu; 700 for Qwen4 with --hybrid-moe, where smaller batches compute their experts on the CPU)",
         [](common_params & params, int value) {
             params.lm_prefill_min     = value;
             params.lm_prefill_min_set = true;
@@ -1920,7 +1920,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--lm-prefill-copy-piece"}, "MiB",
         "with --lm-prefill: copy each expert bank to the VRAM window in pieces of this many MiB with at most --lm-prefill-copy-window in flight, so a small copy of the compute stream is not queued behind a whole bank "
-        "(default: Flint 64, other models 0 = one copy per bank; 0 turns it off). Measured on Flint, crowded, 8.6k tokens: 8 / 16 / 32 / 64 / 128 / 256 MiB = 3,698 / 3,712 / 3,736 / 3,755 / 3,710 / 2,827 tok/s",
+        "(default: Flint 64, Qwen4 16, other models 0 = one copy per bank; 0 turns it off). Measured on Flint, crowded, 8.6k tokens: 8 / 16 / 32 / 64 / 128 / 256 MiB = 3,698 / 3,712 / 3,736 / 3,755 / 3,710 / 2,827 tok/s",
         [](common_params & params, int value) {
             params.lm_prefill_copy_piece = value;
         }
