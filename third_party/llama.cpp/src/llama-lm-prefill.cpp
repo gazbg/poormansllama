@@ -520,12 +520,12 @@ static bool lm_log_on() {
     return on;
 }
 
-// T-POOL-01 (LLAMA_LM_REUSE_RESIDENT=1): the banks are staged with the experts that the hybrid expert cache already holds copied card to card instead of over PCIe. The cache is held (no resize)
+// T-POOL-01 (LLAMA_LM_REUSE_RESIDENT=1, on by default for Qwen4): the banks are staged with the experts that the hybrid expert cache already holds copied card to card instead of over PCIe. The cache is held (no resize)
 // from the moment its table is built until the copies out of it have completed. LLAMA_LM_REUSE_CORRUPT=1 (test of the equivalence check): in every bank one resident expert's source is
 // another resident expert's slice.
-static bool lm_reuse_on() {
-    static const bool on = getenv("LLAMA_LM_REUSE_RESIDENT") != nullptr && atoi(getenv("LLAMA_LM_REUSE_RESIDENT")) != 0;
-    return on;
+static bool lm_reuse_on(const llama_model & model) {
+    static const char * env = getenv("LLAMA_LM_REUSE_RESIDENT");
+    return env != nullptr ? atoi(env) != 0 : model.arch == LLM_ARCH_QWEN4EXP;
 }
 
 // T-POOL-04 (LLAMA_LM_POOL_INPLACE=1): in a pool window the resident experts are not copied into the window: the matmul reads them from their cache units (expert remap). Only the banks
@@ -547,7 +547,7 @@ static bool lm_inplace_wanted(const llama_model & model) {
 
 // T-POOL: with the hybrid expert pool the pass takes the experts that are on the card from the pool whether or not LLAMA_LM_REUSE_RESIDENT asks for it
 static bool lm_reuse_wanted(const llama_lm_state & S) {
-    return lm_reuse_on() || S.pool_win || llama_moe_hybrid_pool_active_impl();
+    return S.reuse_on || S.pool_win || llama_moe_hybrid_pool_active_impl();
 }
 
 static bool lm_reuse_begin(llama_lm_state & S) {
@@ -1020,7 +1020,9 @@ bool llama_context::lm_acquire(const llama_lm_plan & pl) {
             S.armed        = false;
             S.armed_batch  = false;
             S.cur_w        = wmax;
-            S.free_pre     = lm_dev_free(S.p.device) + S.slot_total + (int64_t) S.slab_halves*(int64_t) S.slab_half + (int64_t) S.slab_extra + (int64_t) S.swa_alloc_bytes;
+            // kept from the last pass: its compute buffer is allocated already, so there is nothing to measure
+            S.free_pre     = S.carried ? 0 : lm_dev_free(S.p.device) + S.slot_total + (int64_t) S.slab_halves*(int64_t) S.slab_half + (int64_t) S.slab_extra + (int64_t) S.swa_alloc_bytes;
+            S.carried      = false;
             S.t_acquire_us = 0;
             S.n_arm_used++;
             return true;
@@ -1037,6 +1039,16 @@ bool llama_context::lm_acquire(const llama_lm_plan & pl) {
             const int64_t rows_end = (int64_t) pl.c0 + pl.n_old + pl.n;
             m.attn->lazy_commit_rows((uint32_t) std::min<int64_t>(rows_end, (int64_t) m.attn->get_size()), this);
         }
+    }
+    if (S.carry_n >= S.p.min_tokens) {
+        // the next decode takes these resources over: make them big enough for it too
+        const int64_t n_alloc = std::max<int64_t>(pl.n, S.carry_n);
+        const int32_t w_alloc = std::max<int32_t>(wmax, (int32_t) std::min<int64_t>(S.carry_n, S.p.ubatch));
+        if (lm_acquire_n(n_alloc, w_alloc, true)) {
+            S.cur_w = wmax;
+            return true;
+        }
+        S.carry_n = 0;
     }
     return lm_acquire_n(pl.n, wmax, true);
 }
@@ -1308,6 +1320,7 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
     S.free_pre   = lm_dev_free(P.device);
     S.slot_total = slot_total;
     S.cur_w      = wmax;
+    S.alloc_w    = wmax;
     S.vram_hooked = vram_hook != nullptr || S.pool_win;
     if (S.pool_win) {
         S.ls->lm_window_bind = llama_moe_hybrid_window_bind_impl;
@@ -1481,9 +1494,8 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
     return true;
 }
 
-void llama_context::lm_release() {
+void llama_context::lm_pass_measure() {
     auto & S = *lm_state;
-    const int64_t t_r0 = ggml_time_us();
 
     // G40: what this pass really took on the device besides the slot window and the slab (the next pass asks for it)
     if (S.live && S.free_pre > 0) {
@@ -1506,7 +1518,10 @@ void llama_context::lm_release() {
     }
     S.free_pre = 0;
     S.est_pass = 0;
+}
 
+void llama_context::lm_pass_sched_out() {
+    auto & S = *lm_state;
     if (S.sched_swapped) {
         ggml_backend_sched_synchronize(sched.get());
         S.sched_est = 0;
@@ -1517,9 +1532,44 @@ void llama_context::lm_release() {
         }
         std::swap(sched, S.sched_pp);
         S.sched_swapped = false;
-        S.sched_pp.reset();     // frees the pass's compute buffer
     }
-    S.sched_pp.reset();
+}
+
+void llama_context::lm_pass_end() {
+    auto & S = *lm_state;
+    if (!(S.keep && S.live && S.pass_done)) {
+        lm_release();
+        return;
+    }
+    // the next decode adopts the slot window (the first banks are being copied into it), the slab and the pass scheduler; the expert cache stays small
+    lm_pass_measure();
+    lm_pass_sched_out();
+    S.keep        = false;
+    S.pass_done   = false;
+    S.carried     = true;
+    S.armed       = true;
+    S.armed_batch = false;
+    S.armed_n     = 0;
+    S.armed_w     = S.alloc_w;
+    S.n_carry++;
+    if (lm_log_on()) {
+        LLAMA_LOG_WARN("lm-prefill: resources kept for the next pass (%lld so far)\n", (long long) S.n_carry);
+    }
+}
+
+void llama_context::lm_expect_more(int64_t n_tokens) {
+    if (lm_state != nullptr) {
+        lm_state->expect_n = n_tokens;
+    }
+}
+
+void llama_context::lm_release() {
+    auto & S = *lm_state;
+    const int64_t t_r0 = ggml_time_us();
+
+    lm_pass_measure();
+    lm_pass_sched_out();
+    S.sched_pp.reset();     // frees the pass's compute buffer
     if (S.slots_live) {
         if (S.pool_win && S.pass_done) {
             // T-POOL-04: the banks the pass left in its window slots stay usable: the cache takes experts from them instead of the host
@@ -1568,6 +1618,8 @@ void llama_context::lm_release() {
     S.live = false;
     S.armed = false;
     S.armed_batch = false;
+    S.keep = false;
+    S.carried = false;
 
     if (dstream && dstream->is_suspended()) {
         if (!dstream->resume()) {
@@ -2548,6 +2600,18 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         S.ls->lm_inplace_now = S.ls->lm_window_inplace;     // T-POOL-04: inside the decode now, also for a pass prepared in the idle time (nothing is being staged at this point)
     }
 
+    // The bank feed goes round: behind the last layers of a sweep, the first banks of the next sweep are staged into the free slots. LLAMA_LM_WRAP=0 turns this off.
+    static const bool wrap_env = getenv("LLAMA_LM_WRAP") == nullptr || atoi(getenv("LLAMA_LM_WRAP")) != 0;
+    const bool wrap_ok = wrap_env && !S.bank && role == 0 && !lm_follower;
+    // another decode follows right behind: its first banks are staged behind the last layers of this one, and the resources stay
+    const bool carry = wrap_ok && S.carry_n >= P.min_tokens && !S.pool_win && !S.main_freed && !S.hslab_on && S.peer_ctx == nullptr && !(dstream && dstream->is_suspended());
+    S.keep = false;
+    if (wrap_ok && (n_segs > 1 || carry) && lmem.attn != nullptr && lmem.attn->is_lazy()) {
+        // all KV rows of the batch (and of the next one) now: a commit is slow while bank copies run
+        const int64_t rows_end = (int64_t) pl.c0 + pl.n_old + chunk_t0[n_chunks - 1] + pl.widths[n_chunks - 1] + (carry ? S.carry_n : 0);
+        lmem.attn->lazy_commit_rows((uint32_t) std::min<int64_t>(rows_end, (int64_t) lmem.attn->get_size()), this);
+    }
+
     // statistics for the caller (llama_lm_prefill_set_progress)
     const auto progress = [&](int layers_done, int seg, double fraction, double seconds, bool done) {
         if (S.progress_cb == nullptr || lm_follower) {
@@ -2570,6 +2634,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         const int c1 = seg_first[(size_t) seg + 1];
 
         epf.join();     // the previous segment's prefetch reads its chunks' contexts: it stops before they go
+        ls.af_new_sweep();
 
         // the previous segment is complete for every layer: its memory contexts go, the next chunks are applied behind it (KV cells and recurrent state continue where it left them)
         for (int c = 0; c < c0; ++c) {
@@ -3161,9 +3226,20 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                     while (next < n_layer && is_native(next)) {
                         next += ls.n_slots;
                     }
+                    bool next_sweep = false;
+                    if (next >= n_layer && wrap_ok && (seg + 1 < n_segs || carry)) {
+                        int w = il % ls.n_slots;
+                        while (w < il && is_native(w)) {
+                            w += ls.n_slots;
+                        }
+                        if (w < il) {
+                            next = w;
+                            next_sweep = true;
+                        }
+                    }
                     if (next < n_layer) {
                         if (ls.af) {
-                            ls.af_push(next);
+                            ls.af_push(next, next_sweep);
                         } else {
                             bool c2 = false;
                             if (!ls.load_layer(next, c2)) {
@@ -3305,10 +3381,12 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         }
     }
 
-    // the feed worker and the copy stream are idle before the slot window goes
+    // the feed worker and the copy stream are idle before the slot window goes (a window that is kept goes on receiving the next pass's first banks)
     epf.join();     // the Engram prefetch thread reads the chunks' contexts: it is done before they are reset below (round-8 review: the join used to come after the reset)
-    ls.af_wait_idle();
-    ls.ls_stage_drain();
+    if (!carry) {
+        ls.af_wait_idle();
+        ls.ls_stage_drain();
+    }
     for (auto & c : chunks) {
         c.mctx.reset();
     }
@@ -3453,6 +3531,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         }
     }
     S.pass_done = true;     // T-POOL-04: the window slots hold whole banks
+    S.keep      = carry;
     return 0;
 }
 
@@ -3522,6 +3601,9 @@ bool llama_context::lm_prearm(llama_seq_id seq, int64_t n_tokens) {
     const auto & P = S.p;
     if (S.live && !S.armed) {
         return false;     // a pass is running
+    }
+    if (S.carried) {
+        lm_reuse_end(S);  // finish the copies out of the expert cache now
     }
     // H106: rollback snapshots (MTP, n_rs_seq > 0) are no reason to refuse: the pass runs the plain graphs on plane 0 (its plan declines a sequence that stands elsewhere), and a recurrent blob
     // holds the one plane the sequence stands in, so the blobs it keeps are the ones the live state would give
@@ -3607,6 +3689,11 @@ void llama_context::lm_disarm() {
 
 bool llama_context::lm_decode_begin(const llama_batch & b, llama_lm_plan & plan) {
     auto & S = *lm_state;
+    if (S.carried) {
+        lm_reuse_end(S);                   // before anything may resize the expert cache: the copies out of it complete
+    }
+    S.carry_n  = S.expect_n;
+    S.expect_n = 0;
     S.snaps.clear();                       // the snapshots of an earlier decode go
     S.ring_failed = false;                 // T-RT-2: a failure belongs to one decode
     plan = lm_make_plan(b);
@@ -3623,7 +3710,7 @@ bool llama_context::lm_decode_begin(const llama_batch & b, llama_lm_plan & plan)
         }
         return on;
     }
-    if (S.armed && (b.n_tokens <= 16 || b.n_tokens >= S.p.min_tokens)) {
+    if (S.armed && (S.carried || b.n_tokens <= 16 || b.n_tokens >= S.p.min_tokens)) {
         // a decode step (the cache must be whole again) or a big batch the pass cannot take (the prefill window may open): the prepared resources go back
         lm_disarm();
     }
@@ -3785,6 +3872,7 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
 
     auto S = std::unique_ptr<llama_lm_state, llama_lm_state_deleter>(new llama_lm_state());
     S->p        = p;
+    S->reuse_on = lm_reuse_on(model);
     S->act_type = p.act_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F32;
     S->n_layer  = (int) model.hparams.n_layer();
 
@@ -4044,7 +4132,9 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
         // Order: the parameter (--lm-prefill-copy-piece / --lm-prefill-copy-window), then LLAMA_LM_COPY_PIECE_MIB / LLAMA_LM_COPY_WINDOW, then the default. A piece of 0 turns the pacing off.
         const char * e_piece = getenv("LLAMA_LM_COPY_PIECE_MIB");
         const char * e_win   = getenv("LLAMA_LM_COPY_WINDOW");
-        const int piece_mib  = p.copy_piece_mib >= 0 ? p.copy_piece_mib : (e_piece != nullptr ? atoi(e_piece) : ((swa_moe || dsv41) ? 64 : 0));
+        // Qwen4: 16 MiB pieces; with the card reuse the prefill was 43-76% faster than without either (2k to 24k tokens, 2026-12-07)
+        const int piece_def  = (swa_moe || dsv41) ? 64 : (model.arch == LLM_ARCH_QWEN4EXP ? 16 : 0);
+        const int piece_mib  = p.copy_piece_mib >= 0 ? p.copy_piece_mib : (e_piece != nullptr ? atoi(e_piece) : piece_def);
         const int window     = p.copy_window > 0 ? p.copy_window : (e_win != nullptr ? atoi(e_win) : 2);
         if (piece_mib > 0 && p.n_slots >= 2 && !ls.set_pp_copy_pacing(((size_t) piece_mib) << 20, window)) {
             err = "layer streaming: " + ls.error_msg;
@@ -4177,6 +4267,12 @@ bool llama_lm_prefill_armed(const struct llama_context * ctx) {
     return ctx != nullptr && ctx->lm_is_armed();
 }
 
+void llama_lm_prefill_expect_more(struct llama_context * ctx, int32_t n_tokens) {
+    if (ctx != nullptr) {
+        ctx->lm_expect_more(n_tokens);
+    }
+}
+
 int64_t llama_lm_prefill_n_pass(const struct llama_context * ctx) {
     return ctx != nullptr ? ctx->lm_n_pass() : 0;
 }
@@ -4215,6 +4311,7 @@ bool llama_lm_prefill_snap_take(struct llama_context *, int32_t, std::vector<uin
 bool llama_lm_prefill_arm(struct llama_context *, llama_seq_id, int32_t) { return false; }
 void llama_lm_prefill_disarm(struct llama_context *) {}
 bool llama_lm_prefill_armed(const struct llama_context *) { return false; }
+void llama_lm_prefill_expect_more(struct llama_context *, int32_t) {}
 int64_t llama_lm_prefill_n_pass(const struct llama_context *) { return 0; }
 void llama_lm_prefill_set_progress(struct llama_context *, llama_lm_prefill_progress_cb, void *) {}
 void llama_lm_prefill_follower_scope(bool) {}

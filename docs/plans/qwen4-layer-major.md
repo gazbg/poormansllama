@@ -351,3 +351,48 @@ own base and reuse + 64 arms repeat `qwen4-ppflags-ab` within 1%.
   logs that this model does not support it). These are measurement settings, not a recommended command.
 - Not tested: `-c` above 32k or less free VRAM (fewer cache slots mean less reuse), `-fitt` other than 1024, default context
   checkpoints and prefill pre-arming, `-np` above 1, other models, another machine.
+
+### Sweep wrap-around, short batches and the expert pool for agentic turns (2026-12-07)
+
+Build: `build/llama-seam` (this tree plus the changes below). Owner settings in every run: `-c 262144 -np 1 -ctk q8_0 -ctv q8_0
+--hybrid-moe -fitt 32 --lm-prefill`.
+
+**Built**
+
+1. Feed wrap-around. Inside a pass with several segments the bank feed queues the first layers of the next sweep while the last
+   layers compute. Between decodes of one prompt the server announces the next batch (`llama_lm_prefill_expect_more`) and the pass
+   keeps its slot window, slab and scheduler, with the next pass's first banks already copying. `LLAMA_LM_WRAP=0` turns both off.
+2. Qwen4 with `--hybrid-moe`: a prompt batch below 700 tokens computes its experts on the CPU (new backend setter
+   `ggml_backend_cuda_set_op_offload_min_batch`, called through `llama_hybrid_cpu_experts_below`; `GGML_OP_OFFLOAD_MIN_BATCH` wins),
+   and the pass takes batches from 700 tokens (was 1,024).
+3. Qwen4 default: card reuse on (`LLAMA_LM_REUSE_RESIDENT=0` turns it off) and 16 MiB paced copies (`--lm-prefill-copy-piece 0`
+   turns them off).
+4. `--lm-prefill-fuse` is refused for Qwen4 at start-up: its pass takes no checkpoints inside it, so every fused batch took the
+   ordinary path with no checkpoint (a 10-turn replay took 266 s against 60 s).
+
+**Measured**
+
+- Wrap-around: identical output; gain small. Three 4k batches: 4.996 s against 5.099 s with paced copies (2%), 9.46 against 9.53
+  without. Three 4k segments in one pass: 4.94 against 4.98 s. 40k tokens in 16k batches: 11.18 against 11.21 s. A boundary costs
+  only the wait for the first bank; every sweep still copies about 20 GB of banks from the host, so small segments stay expensive
+  (12k tokens: 2.9 s in one segment, 4.9 s in three).
+- Short batches, request wall time in seconds (32 generated tokens, `--ctx-checkpoints 0`, `--lm-prefill-prearm auto`, median of 6):
+
+  | tokens | card copy (old) | experts on CPU | layer-major pass |
+  |---|---|---|---|
+  | 48 | 1.39 | 0.83 | 2.94 |
+  | 128 | 1.64 | 0.98 | 2.48 |
+  | 256 | 1.92 | 1.34 | 2.55 |
+  | 512 | 2.25 | 1.96 | 2.56 |
+  | 900 | 3.93 | 3.14 | 2.57 |
+
+- Exactness, frozen cache (96 slots), prompts of 400 / 4k / 20k / 40k tokens: from 4k up the new defaults, with and without
+  `--hybrid-moe-pool`, give the same tokens and first-token logprobs as the old settings (distance 0.0000). At 400 tokens the CPU
+  path differs by CPU-against-GPU rounding (0.11 nats at the first token), which is the path hybrid decode already uses for misses.
+- 10-turn agentic replay (`tools/server-fixtures/agentic-A.json`, tool results of 0.5k to 20k tokens, 3 s think time, two sessions
+  per arm), total request wall time: old settings 61.0 / 60.3 s, new defaults 46.3 / 46.3 s (24% less), new defaults plus
+  `--hybrid-moe-pool` 41.0 / 40.8 s (33% less). Every turn processed the same prompt tokens in all arms. The pool resizes the
+  expert cache by mapping memory instead of reallocating it (the regrow after a pass was ~0.7 s); with
+  `LLAMA_MOE_HYBRID_RESIZE_VERIFY=1` 94,040 slot read-backs showed 0 differing banks.
+- Not tested: other models, `-np` above 1, long generations (the regrow and the pool matter less there), another machine, the pool
+  over hours of use.

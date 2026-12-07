@@ -2299,6 +2299,19 @@ private:
                 if (!params_base.lm_prefill_min_set && disk_swept) {
                     params_base.lm_prefill_min = 64;
                 }
+                // Qwen4 with --hybrid-moe (32 GiB of banks in memory): copying the experts of a short batch to the card costs more than the CPU computes them (48 tokens 1.4 s against 0.8 s, 512 tokens 2.3 s against 2.0 s), and a pass costs ~2.5 s whatever its size
+                if (std::string(arch) == "qwen4exp" && params_base.hybrid_moe && params_base.gpu_instances <= 1 && params_base.hybrid_moe_gpu1.empty() && params_base.lm_prefill_peer_gpu < 0) {
+                    if (!params_base.lm_prefill_min_set) {
+                        params_base.lm_prefill_min = 700;
+                    }
+                    llama_hybrid_cpu_experts_below(700);
+                    SRV_INF("hybrid-moe: prompt batches below 700 tokens compute their experts on the CPU, layer-major prefill from %d tokens\n", params_base.lm_prefill_min);
+                }
+                // the qwen4exp pass takes no checkpoints inside it, so every fused batch would take the ordinary path and keep no checkpoint
+                if (std::string(arch) == "qwen4exp" && params_base.lm_prefill_fuse) {
+                    SRV_ERR("%s", "--lm-prefill-fuse is not available for Qwen4 (drop the flag)\n");
+                    return false;
+                }
                 // a pass sweeps every expert bank once per decode call (132 GB for the UD-IQ1_M file), and the server hands a prompt over in calls of at most n_batch tokens: a 51k-token
                 // prompt at -b 32768 took two sweeps (62.6 + 51.1 s, the second 20 s waiting for the disk) where one would do (measured 2026-11-22)
                 if (disk_swept && params_base.n_ctx_checkpoints > 0) {
@@ -4655,6 +4668,9 @@ private:
             return;
         }
         lm_req_active = false;
+        if (llama_lm_prefill_armed(ctx_tgt)) {
+            llama_lm_prefill_disarm(ctx_tgt);     // a pass kept for a batch that never came (a cancelled request)
+        }
         if (params_base.lm_prefill_prearm == 0 || !params_base.lm_prefill) {
             return;
         }
@@ -4682,6 +4698,46 @@ private:
         const bool ok = llama_lm_prefill_arm(ctx_tgt, -1, hint);
         if (getenv("LLAMA_LM_LOG") != nullptr) {
             SRV_WRN("lm-prefill: idle preparation for %d tokens (%s, history %x): %s, %.0f ms\n", (int) hint, when, (unsigned) lm_hist, ok ? "armed" : "not armed", (ggml_time_us() - t0)/1000.0);
+        }
+    }
+
+    // --lm-prefill: when the next decode continues the prompt of the one running slot, the pass keeps its resources for it and ends by copying the banks of the first layers
+    void lm_hint_next() {
+        if (!params_base.lm_prefill) {
+            return;
+        }
+        server_slot * ps = nullptr;
+        for (auto & s : slots) {
+            if (s.is_processing()) {
+                if (ps != nullptr) {
+                    return;     // the next batch would hold the tokens of another slot too
+                }
+                ps = &s;
+            }
+        }
+        if (ps == nullptr || ps->state != SLOT_STATE_PROCESSING_PROMPT || ps->task == nullptr) {
+            return;
+        }
+        // the next batch: the rest of the prompt, up to -b, cut where the checkpoints are taken (a cut at a user message makes it shorter: the kept resources are then given back)
+        const int64_t done = ps->prompt.n_tokens();
+        const int64_t rest = (int64_t) ps->task->n_tokens() - done;
+        int64_t next = rest;
+        if (params_base.lm_prefill_canonical && params_base.lm_prefill_ubatch > 0) {
+            const int64_t cut = (((int64_t) ps->task->n_tokens() - 1) / params_base.lm_prefill_ubatch) * params_base.lm_prefill_ubatch;
+            if (done < cut) {
+                next = cut - done;
+            }
+        } else if (!params_base.lm_prefill_fuse && params_base.n_ctx_checkpoints > 0 && ps->task->type == SERVER_TASK_TYPE_COMPLETION) {
+            const int64_t chunk = params_base.lm_prefill_ckpt > 0 ? params_base.lm_prefill_ckpt : llama_n_ubatch(ctx_tgt);
+            if (rest > 4 + chunk) {
+                next = rest - (4 + chunk);
+            } else if (rest > 4) {
+                next = rest - 4;
+            }
+        }
+        next = std::min<int64_t>(next, llama_n_batch(ctx_tgt));
+        if (next >= params_base.lm_prefill_min) {
+            llama_lm_prefill_expect_more(ctx_tgt, (int32_t) next);
         }
     }
 
@@ -6190,6 +6246,7 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         fuse_before_decode(off, batch.view.size());    // G42
+        lm_hint_next();
         static const bool phase_log = getenv("LLAMA_SRV_PHASE_LOG") != nullptr;   // G42
         const int64_t t_phase0 = phase_log ? ggml_time_us() : 0;
         queue_tasks.yield_to_queue([&]() {

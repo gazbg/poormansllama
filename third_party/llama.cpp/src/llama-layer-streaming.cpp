@@ -1571,6 +1571,7 @@ struct llama_layer_streaming::af_worker {
                     il = queue.front();
                     queue.pop_front();
                 }
+                il %= owner->n_layer;     // a bank of the next sweep is queued as il + n_layer
                 busy = true;
             }
             const int64_t t0 = ggml_time_us();
@@ -2823,20 +2824,36 @@ void llama_layer_streaming::af_wait_idle() {
     af->cv_stage.wait(lk, [this] { return af->queue.empty() && !af->busy; });
 }
 
-void llama_layer_streaming::af_push(int il) {
+void llama_layer_streaming::af_push(int il, bool next_sweep) {
     if (!af) {
         return;
     }
+    const int key = il + (next_sweep ? n_layer : 0);     // "smallest first" must serve the rest of the running sweep before the next one
     std::lock_guard<std::mutex> lk(af->mtx);
     const bool exact = pp_copy_piece_bytes > 0 || has_cpu_leg();
     if (!exact && af->queue.size() >= (size_t) af_depth) {
         return;
     }
-    if (exact && std::find(af->queue.begin(), af->queue.end(), il) != af->queue.end()) {
-        return;   // a layer that is already queued is not queued twice; the queue is not bounded in these modes (a request is a distinct bank)
+    if (exact) {
+        for (int & q : af->queue) {
+            if (q % n_layer == il) {
+                q = std::min(q, key);
+                return;   // a layer that is already queued is not queued twice; the queue is not bounded in these modes (a request is a distinct bank)
+            }
+        }
     }
-    af->queue.push_back(il);
+    af->queue.push_back(key);
     af->cv.notify_one();
+}
+
+void llama_layer_streaming::af_new_sweep() {
+    if (!af) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(af->mtx);
+    for (int & q : af->queue) {
+        q %= n_layer;
+    }
 }
 
 // G28: segmented layer-major prefill (see the header). Before init(): the slab is sized from it.

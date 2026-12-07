@@ -37,10 +37,16 @@ ARMS = {
     "R64": {"LLAMA_LM_REUSE_RESIDENT": "1", "LLAMA_LM_COPY_PIECE_MIB": "64", "LLAMA_LM_COPY_WINDOW": "2"},
     "R16": {"LLAMA_LM_REUSE_RESIDENT": "1", "LLAMA_LM_COPY_PIECE_MIB": "16", "LLAMA_LM_COPY_WINDOW": "2"},
 }
-LOG_KEYS = ("lm-prefill: pass ", "lm-prefill: reuse:", "lm-prefill: layer pieces:", "lm-prefill: layer trace", "paced", "lm_acquire", "no room for")
+# arm A runs the build's own defaults; for Qwen4 these are now the card reuse, 16 MiB paced copies and CPU experts below 700 tokens. OLD restores the earlier behaviour (add --lm-prefill-min 1024 with --arm-args)
+ARMS["OLD"] = {"LLAMA_LM_REUSE_RESIDENT": "0", "LLAMA_LM_COPY_PIECE_MIB": "0", "GGML_OP_OFFLOAD_MIN_BATCH": "32"}
+# the ordinary path computes the routed experts of batches below the threshold on the CPU (default 32: from 32 tokens it copies them to the card)
+ARMS["R16C"] = dict(ARMS["R16"], GGML_OP_OFFLOAD_MIN_BATCH="100000")
+# LLAMA_LM_WRAP=0: the bank feed stops at the end of every sweep and every batch (the behaviour before the wrap-around)
+ARMS.update({name + "W0": dict(env, LLAMA_LM_WRAP="0") for name, env in list(ARMS.items())})
+LOG_KEYS = ("lm-prefill: pass ", "lm-prefill: reuse:", "lm-prefill: layer pieces:", "lm-prefill: layer trace", "paced", "lm_acquire", "no room for", "lm-prefill: resources", "lm-prefill: setup")
 # text the prompts are cut from: documents at a fixed commit (editing them later must not change a prompt) plus the file used by the earlier Qwen4 sessions
 PINNED_COMMIT = "5ae1f491"
-PINNED_DOCS = ["docs/layer-residency-sdd.md", "docs/qwen38-layer-streaming-sdd.md", "docs/plans/qwen4-layer-major.md"]
+PINNED_DOCS = ["docs/layer-residency-sdd.md", "docs/qwen38-layer-streaming-sdd.md", "docs/plans/qwen4-layer-major.md", "docs/currentstate.md"]    # appended at the end: shorter prompts are unchanged
 EXTRA_FILE = "build/qwen4/webpage10k.txt"
 
 
@@ -80,6 +86,15 @@ def run(a):
     os.environ.setdefault("SERVER_GRACEFUL_STOP", "0")
     lengths = [int(x) for x in a.lengths.split(",")]
     order = a.order.split(",")
+    extra = {}
+    for spec in a.arm_args:
+        name, _, rest = spec.partition("=")
+        base, _, args_ = rest.partition(":")
+        if base not in ARMS or not name or name in ARMS:
+            print("REFUSED: bad --arm-args %r (NEWNAME=BASEARM:server args)" % spec)
+            return 2
+        ARMS[name] = dict(ARMS[base])
+        extra[name] = args_
     bad = [x for x in order if x not in ARMS]
     if bad:
         print("REFUSED: unknown arm(s) %s" % ",".join(bad))
@@ -107,9 +122,9 @@ def run(a):
             env["LLAMA_LM_LAYER_TRACE"] = "1"
         args = ["-m", a.model, "-c", str(a.ctx), "-np", "1", "-fa", "on", "-ctk", a.kv, "-ctv", a.kv, "--ctx-checkpoints", "0", "--cache-ram", "0",
                 "--hybrid-moe", "-fitt", str(a.fitt), "--lm-prefill", "--lm-prefill-prearm", "off"]
-        args += a.server_args.split()
+        args += a.server_args.split() + extra.get(arm, "").split()
         srv = Server({"exe": os.path.abspath(a.exe), "args": args, "env": env}, d, a.port)
-        res = {"arm": arm, "env": ARMS[arm], "server_args": a.server_args, "requests": []}
+        res = {"arm": arm, "env": ARMS[arm], "server_args": a.server_args + (" " + extra[arm] if arm in extra else ""), "requests": []}
         try:
             srv.start(ready_timeout=900)
             tail = LogTail(os.path.join(d, "server.log"))
@@ -157,25 +172,26 @@ def table(a):
         if os.path.exists(p):
             res = json.load(open(p, encoding="utf-8"))
             sessions.setdefault(res["arm"], []).append((name, res))
-    if "A" not in sessions:
-        print("no arm A in %s" % a.out)
+    ref_arm = a.ref
+    if ref_arm not in sessions:
+        print("no arm %s in %s" % (ref_arm, a.out))
         return 2
     lengths = sorted({r["length"] for runs in sessions.values() for _, res in runs for r in res["requests"]})
     for n in lengths:
         pick = lambda res: [r for r in res["requests"] if r["length"] == n and not r["warmup"]]
-        base_sessions = [med([r["prompt_ms"] for r in pick(res)]) for _, res in sessions["A"]]
-        base = med([r["prompt_ms"] for _, res in sessions["A"] for r in pick(res)])
-        ref_tokens = pick(sessions["A"][0][1])[0]["tokens"]
+        base_sessions = [med([r["prompt_ms"] for r in pick(res)]) for _, res in sessions[ref_arm]]
+        base = med([r["prompt_ms"] for _, res in sessions[ref_arm] for r in pick(res)])
+        ref_tokens = pick(sessions[ref_arm][0][1])[0]["tokens"]
         print("== %d tokens" % n)
-        print("%-4s %12s %8s %9s %20s %12s %10s %8s  %s" % ("arm", "prompt ms", "t/s", "vs A", "session medians ms", "decode ms/t", "wall s", "same", "verdict"))
-        for arm in sorted(sessions, key=lambda x: (x != "A", x)):
+        print("%-4s %12s %8s %9s %20s %12s %10s %8s  %s" % ("arm", "prompt ms", "t/s", "vs " + ref_arm, "session medians ms", "decode ms/t", "wall s", "same", "verdict"))
+        for arm in sorted(sessions, key=lambda x: (x != ref_arm, x)):
             reqs = [r for _, res in sessions[arm] for r in pick(res)]
             if not reqs:
                 continue
             ms = med([r["prompt_ms"] for r in reqs])
             per = [med([r["prompt_ms"] for r in pick(res)]) for _, res in sessions[arm]]
             verdict = "reference"
-            if arm != "A":
+            if arm != ref_arm:
                 if ms <= 0.95 * base and max(per) < min(base_sessions):
                     verdict = "FASTER"
                 elif ms >= 1.05 * base and min(per) > max(base_sessions):
@@ -187,13 +203,13 @@ def table(a):
                 arm, ms, 1e3 * reqs[0]["prompt_n"] / ms, 100.0 * (base / ms - 1.0), " ".join("%.0f" % x for x in per),
                 med([r["predicted_ms"] / max(1, r["predicted_n"]) for r in reqs]), med([r["wall_s"] for r in reqs]), same, len(reqs), verdict))
         # exactness view: every request of the length (warm-ups too) against every request of arm A
-        ref = [r for _, res in sessions["A"] for r in res["requests"] if r["length"] == n]
-        for arm in sorted(sessions, key=lambda x: (x != "A", x)):
+        ref = [r for _, res in sessions[ref_arm] for r in res["requests"] if r["length"] == n]
+        for arm in sorted(sessions, key=lambda x: (x != ref_arm, x)):
             reqs = [r for _, res in sessions[arm] for r in res["requests"] if r["length"] == n]
             equal = sum(1 for r in reqs if any(r["tokens"] == x["tokens"] for x in ref))
             firsts = [min(abs(top_lp(r) - top_lp(x)) for x in ref) for r in reqs if top_lp(r) is not None]
-            print("     exact %-4s: %d of %d requests equal some A request token for token; largest first-token logprob distance to the nearest A request %s" % (
-                arm, equal, len(reqs), "%.4f" % max(firsts) if firsts else "n/a"))
+            print("     exact %-4s: %d of %d requests equal some %s request token for token; largest first-token logprob distance to the nearest %s request %s" % (
+                arm, equal, len(reqs), ref_arm, ref_arm, "%.4f" % max(firsts) if firsts else "n/a"))
     return 0
 
 
@@ -221,8 +237,10 @@ def main():
     r.add_argument("--trace", action="store_true", help="also LLAMA_LM_LAYER_TRACE=1 (per-layer lines)")
     r.add_argument("--allow-noisy", action="store_true")
     r.add_argument("--server-args", default="", help="more llama-server arguments for every arm, space separated")
+    r.add_argument("--arm-args", action="append", default=[], metavar="NAME=BASE:ARGS", help="one more arm: BASE's environment plus ARGS (llama-server arguments)")
     t = sub.add_parser("table")
     t.add_argument("--out", required=True)
+    t.add_argument("--ref", default="A", help="the reference arm")
     a = ap.parse_args()
     return run(a) if a.cmd == "run" else table(a)
 

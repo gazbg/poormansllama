@@ -145,6 +145,9 @@ GGML_BACKEND_API void ggml_backend_cuda_set_hop_kernel(bool on);
 // flash attention with a quantized K/V cache: convert K and V to f16 one KV head at a time (scratch / n_head_kv). Default: LLAMA_FATTN_HEAD_TILE=1. Call before the first context is created (the reserve sizes the scratch)
 GGML_BACKEND_API void ggml_backend_cuda_set_fattn_head_tile(bool on);
 
+// smallest op batch (tokens) whose host weights are copied to the device to compute there; below it the op stays on the CPU (GGML_OP_OFFLOAD_MIN_BATCH sets the start value, default 32)
+GGML_BACKEND_API void ggml_backend_cuda_set_op_offload_min_batch(int n_tokens);
+
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 
 #ifdef  __cplusplus

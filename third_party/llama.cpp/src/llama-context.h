@@ -398,6 +398,9 @@ public:
     void lm_note(const llama_batch & b, const llama_lm_plan & pl) const;   // LLAMA_LM_LOG=1: why a big enough batch was not taken
     bool lm_acquire(const llama_lm_plan & pl);   // false: nothing is held, the batch takes the ordinary path
     void lm_release();
+    void lm_pass_end();          // decode() is done with the pass: lm_release, or keep the resources for the next pass
+    void lm_pass_measure();      // what the pass took on the device besides the slot window and the slab
+    void lm_pass_sched_out();    // the context's own scheduler comes back; the pass's is kept in lm_state->sched_pp
     bool lm_ring_ensure();           // T-RT-2: allocate the bank ring again when it was released (false: failed, the decode must fail)
     void lm_ring_drop();             // T-RT-2: free the bank ring's pinned buffers (LLAMA_LM_RING_RELEASE)
     bool lm_ring_take_failure();     // T-RT-2: true once after a failed lm_ring_ensure
@@ -412,6 +415,7 @@ public:
     void lm_sched_restore();                                         // T-DV-08j: recreate and reserve the context's scheduler after the pass dropped it
     bool lm_prearm(llama_seq_id seq, int64_t n_tokens);              // G42: see llama_lm_prefill_arm
     void lm_disarm();
+    void lm_expect_more(int64_t n_tokens);                           // see llama_lm_prefill_expect_more
     void lm_snap_request(const int32_t * cuts, int32_t n_cuts);
     int32_t lm_snap_count() const;
     int32_t lm_snap_cut(int32_t i) const;
