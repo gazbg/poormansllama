@@ -140,3 +140,10 @@ needs is itself 2.4 x slower than today on this model, because the file cache ho
 36 GiB pool and reads 4 x less from disk. Even a free swap would start from there. Recommendation: do not use; remove
 the swap code or leave it off (owner: keep it off). The verdict is about this implementation on this pool. It does not
 show that exclusive tiers cannot pay.
+
+### Qwen4 (2026-12-05)
+
+Measured on Qwen4 35B A3B q8 (`docs/plans/qwen4-layer-major.md`, section "Exclusive VRAM / RAM experts"): bytes exact
+(5,606 copy-backs, 0 differ), but S decodes 2.7x slower than today, reads about 5 GB of SSD per request where today reads none and
+leaves 10 GiB less RAM, because the layer-major pass keeps every expert bank page-locked and the pool holds a second copy. On a
+smaller-RAM proxy (23.5 GiB available) today's server does not start: the pass cannot page-lock 31.9 GiB of banks.

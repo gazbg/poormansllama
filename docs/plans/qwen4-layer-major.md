@@ -207,3 +207,194 @@ match f16 within the spread of the f16 requests).
   kernel, f16 KV with grouped heads takes the tile / MMA kernel.
 - Answers: all four codes and Paris in every run. The q8 runs first repeat the question and then answer; the f16 runs answer directly.
 - Recommendation for this model: keep the f16 KV cache at 262k. q8 KV is only worth it if VRAM is needed for something else.
+
+### Exclusive VRAM / RAM experts (the swap) on Qwen4 (2026-12-05)
+
+Owner request: look into the VRAM / RAM exclusive-expert optimisation (`LLAMA_MOE_HYBRID_SWAP`, `docs/plans/expert-swap-plan.md`)
+so that this model needs no SSD reads. Same build and flags as above (`-c 32768`, 9.7k-token prompt, 200 greedy tokens, the
+decode request prefills, one warm-up and two measured requests per session). S = T plus `LLAMA_MOE_HYBRID_POOL_MIB=20480
+LLAMA_MOE_HYBRID_SWAP=1 LLAMA_HYBRID_TRIM_AVAIL_MIB=0`; SV = S with every copy-back and every published slot compared with the
+model file. New harness pieces: `swap_ram_arms.py split` (disk reads of a request split at the end of its prefill, from the 1 Hz
+counters) and `run --ballast-gib N` (locked RAM held for the session, a smaller-RAM proxy).
+
+Where the RAM goes (counters of `qwen4-swap-sv1`, measured): right after the server is ready, before any request, T's working set
+is 36.4 GiB, of which 0.6 GiB private: the whole model file is mapped and resident. With `--lm-prefill` the pass page-locks every
+streamed expert bank at start (`register_all_pkg_sources`, 31.9 GiB), so these pages cannot be trimmed. That is also why the
+earlier N arm (pin the experts) changed nothing and reported 0.6 ms for 34 GB: the pass had pinned them already. The 23-24 GiB
+of "private bytes" is commit charge, not RAM (resident private 0.6-0.9 GiB); it follows the VRAM in use (stock `--cpu-moe` with
+less VRAM: 10.3 GiB), a WDDM effect inferred from that correlation, not looked into.
+
+Exactness (SV, verdict `qwen4-swap-sv1`): 5,606 experts copied back and compared with the model file, 0 differ; 5,558 published
+slots compared, 0 differ. The swap moves the right bytes on this model.
+
+Speed, disk and RAM, same session (verdict `qwen4-swap-sv1`, order SV S T, no ballast):
+
+| arm | decode ms/token (measured requests) | disk GB in prefill | disk GB in decode | lowest available RAM |
+|---|---|---|---|---|
+| T today | 15.57, 15.72 | 0.01 | 0.01 | 16.0-16.1 GiB |
+| S swap | 43.72, 42.00 | 0.01 | 5.09, 4.76 | 5.7-7.0 GiB |
+| SV swap + verify (timing not meaningful) | 70.91, 71.99 | 0.13-0.17 | 11.1, 10.8 | 5.6-6.3 GiB |
+
+- S is worse than T on every axis here: 2.7x slower decode, about 5 GB of SSD reads per request where T reads none, and about
+  10 GiB LESS RAM left over. The pool does not replace the mapped experts: the pass keeps all of them page-locked and the pool
+  holds a second copy of the experts that are not on the card (11.3-11.4 GiB at the end of the session and still filling).
+- The decode reads are the pool loading experts it does not hold (disk read = pool loads to within 0.04 GB): the start-up fill
+  drops what it uploads, the pool starts empty, and every cache shrink before a pass (130 -> 109 slots per layer) frees the slots
+  without copying them back, so those experts come from the disk again (1.7-2.2 GB at the first tokens after each pass). Host
+  serve per token 11.7 ms mean (T 1.4) and the gap between tokens 49.6 ms mean (T 32.3, median 7.1 against 2.1): the host leg
+  waits for those reads. Hit rate equal (92.6%); swap put 5.7 ms per token on the copy thread (Laguna 59-65 ms).
+
+Smaller-RAM proxy (verdict `qwen4-crowd-t1`, FAIL: stopped by me): a 30 GiB locked ballast left 23.5 GiB available (a ~32 GB
+machine). T did not reach the ready state: after the start-up probe decode (18.7 s) the server logged nothing more, the machine
+read the SSD at 3.4-3.5 GB/s for minutes with 0.7-1.0 GB available, and the process could only be ended after the page-locking
+returned (session 24 minutes in all). Cause, from the timing and the code, not traced inside the driver: the pass's start-up
+page-locking of 31.9 GiB of banks cannot complete in 23.5 GiB.
+
+Conclusions:
+
+- On this machine (61.7 GiB RAM) the model needs no SSD reads as it is, and the swap as built makes it worse.
+- On a machine where RAM + VRAM is about the model size, the first blocker is not the decode tier but the prefill pass: it
+  page-locks every expert bank at start and copies every bank from the mapping per pass, so it needs RAM for all 31.9 GiB.
+- What "no SSD reads with less RAM" needs (design, not built): (1) the pass must not pin the whole bank set: register or copy per
+  bank while it is staged; (2) the pass takes the experts the VRAM cache holds card to card (`LLAMA_LM_REUSE_RESIDENT`, exists) and
+  reads only the other experts from the host, so the cached experts' host pages are never touched and can be trimmed; (3) a cache
+  shrink must move the freed experts to the RAM tier instead of dropping them; (4) the RAM tier must not cost the host leg speed
+  (the pool's per-expert acquire and its disk reads are what made S slow; on Laguna the pool alone was 2.4x slower than the file
+  cache). With (1) and (2) the file cache itself may already behave as the exclusive RAM tier (the OS trims cold pages of experts
+  that sit in VRAM); whether victims and shrunk experts then come back from the SSD is the open measurement.
+- Not tested: the pool without swap (P) on this model, longer sessions (the pool was still filling), `-c 262144` with the swap.
+
+### The swap after the code-review fixes (2026-12-06)
+
+A code review of the swap commit (`b9213c7a`) found 11 defects; all were fixed in the working tree that this session ran. The ones
+that change the swap's behaviour:
+
+- A cache resize (the shrink before a pass, the regrow, the fallback path, a failed card-to-card copy) now copies every expert that
+  leaves the card back into the pool (`swap_keep_old` / `swap_keep`: copy-back into the pinned batch, then `put`) instead of dropping
+  it; swap pairs whose copy-backs had already landed are put, not discarded; the settle wait is 30 s with the swap on (was 1 s).
+- Victims are reserved in the pool when on_token queues them, and in swap mode the copy thread's batch is released at the end of
+  on_token, so the victims are put before the first host request of the next token. A host acquire of a reserved slice waits up to
+  20 ms for its put (`LLAMA_MOE_HYBRID_SWAP_RESERVE_MS`), then reads the slice itself (G5: the host thread never waits long on the
+  copy thread, which makes CUDA calls).
+- The pool's `put` copies and its `compare` reads outside the table mutex (states absent / resident / filling / reserved).
+
+Sessions, same flags as the previous subsection (order SV S, `qwen4-swapkeep-1`, PASS, provenance 1 complete / 0 refused), and a
+same-day control: the pre-fix binary side-copied to `build/llama-cuda/bin/swapkeep-ctl/` (llama.dll `a0c31cb96b4a299e`), arm S only
+(`qwen4-swapkeep-ctl`, PASS; provenance refused by design: the old binary predates the sources, run with `-AllowUnprovenanced`, so it
+is a control, not certified evidence).
+
+| arm | decode ms/token (2 measured requests) | disk GB in decode | prefill of 9.7k tokens | lowest available RAM |
+|---|---|---|---|---|
+| S fixed (`qwen4-swapkeep-1`) | 31.17, 27.71 | 2.25, 1.42 | 5.7, 5.2 s | 2.9, 1.2 GiB |
+| S pre-fix, same day (`qwen4-swapkeep-ctl`) | 42.80, 41.05 | 5.16, 4.73 | 5.0, 4.8 s | 5.7, 4.4 GiB |
+| S pre-fix, 2026-12-05 (`qwen4-swap-sv1`) | 43.72, 42.00 | 5.09, 4.76 | 5.1, 4.9 s | 7.0, 5.7 GiB |
+| T today's engine, 2026-12-05 (`qwen4-swap-sv1`) | 15.57, 15.72 | 0.01 | 4.7 s | 16.0 GiB |
+
+- Exactness (SV): 8,804 copy-backs compared with the model file (4,941 swap victims + 3,863 resize keeps), 0 differ.
+- Engine counters, S fixed against the control: experts kept at resizes 3,162 (0 failed; 1.8 s in all over the session, 0.57 ms per
+  expert, which is the +0.3-0.6 s of prefill per request); late victims (routed again before their put) 25 -> 0; discarded pairs 0;
+  a host acquire waited for a reserved slice 7 times (14 ms in all), 0 takeovers; copy-thread put time 8.6 s -> 3.7 s; pool reads
+  from disk over the session 40.7 -> 30.9 GB.
+- The fixes make S 27-33% faster in decode and cut its decode disk reads by 56-70% (same day, same flags, 2 measured requests per
+  arm). The remaining decode reads equal the pool's loads (2.21 / 1.43 GB): the pool still fills (13.5 GiB resident of a 20 GiB cap,
+  0 evictions), so experts that were never on the card or in the pool come from the disk at their first use.
+- S is still 1.8-2.0x slower than T and leaves less RAM (1.2 GiB lowest against 16.0): the pass keeps all 31.9 GiB of banks
+  page-locked and the pool holds a second copy of the experts that are not on the card. On this machine T stays the recommendation;
+  the swap only makes sense together with design points (1) and (2) above (no whole-bank page-locking, card-to-card reuse in the
+  pass), which are not built.
+- Not measured: longer sessions (whether the decode reads reach zero once the pool is full), a smaller-RAM machine, more than 2
+  measured requests per arm (the decode times of the two arms do not overlap, but the noise floor of this pair is not known).
+
+### Paced bank copies and card-to-card reuse in the layer-major pass (2026-12-07)
+
+Ideas 1 and 2 of `perf-ideas/README.md`, run on the build of `5ae1f491`. Both are existing switches: no code was changed.
+"Reuse" = `LLAMA_LM_REUSE_RESIDENT=1`: experts the hybrid cache already holds are copied inside the card instead of over PCIe.
+"Pacing" = `LLAMA_LM_COPY_PIECE_MIB` (or `--lm-prefill-copy-piece`), window 2: banks are copied in pieces, so a layer's small input
+copy is not queued behind the whole next bank. Pacing is off by default for Qwen models.
+
+Harness `tools/hybrid-tier/pp_flag_arms.py`. Server: `-c 32768 -np 1 -fa on --swa-full --ctx-checkpoints 0 --cache-ram 0
+--hybrid-moe -fitt 1024 --lm-prefill --lm-prefill-prearm off`. Fixed token prompts, every request processes the whole prompt, 32
+generated tokens, one warm-up and 3 measured requests per length and session, 2 sessions per arm in mirrored order. Rule set before
+the runs: faster = pooled median at least 5% below base and both session medians below both of base's.
+
+Cause seen in a per-layer trace (`qwen4-ppflags-smoke`, base): on the 10 attention layers (3, 7, 11, ...) the first piece takes
+about 67 ms against about 8 ms elsewhere (with pacing 64: about 20 ms). Separately, the base pass waits for banks to arrive: about
+1.7 s per pass at 4k to 16k tokens. That wait (load plus slot wait of the pass line, median) is 1.5 / 0.36 / 0.04 s at 4k / 10k /
+16k with pacing 16, 0.04 s at all three with reuse alone, and 0.58 / 0 / 0 s with both. So short prompts are limited by the bytes
+over PCIe, which reuse cuts (14.5 of 32.6 GiB per sweep move inside the card, 114 of 256 experts per layer), and long ones by the
+stall, which pacing removes.
+
+Prompt time in seconds (pooled median of 6). The first five columns are `qwen4-ppflags-ab`; the last is `qwen4-ppflags-r16`, whose
+own base and reuse + 64 arms repeat `qwen4-ppflags-ab` within 1%.
+
+| tokens | base | pacing 64 | pacing 16 | reuse | reuse + 64 | reuse + 16 | reuse + 16 vs base, tok/s |
+|---|---|---|---|---|---|---|---|
+| 2,000 | 3.23 | 2.93 | 2.98 | 2.28 | 1.95 | 1.96 | +65% |
+| 4,000 | 3.58 | 2.94 | 2.97 | 2.57 | 2.12 | 2.03 | +76% |
+| 10,000 | 4.73 | 3.33 | 3.21 | 3.70 | 3.08 | 2.88 | +65% |
+| 16,000 | 6.02 | 4.49 | 4.30 | 5.03 | 4.47 | 4.21 | +43% |
+| 24,000 (2 passes) | 10.28 | 7.51 | 7.30 | 8.28 | 7.04 | 6.56 | +56% |
+
+- Every flag arm is "faster" than base at every length by the rule. Reuse + 16 MiB is the fastest or equal-fastest; against
+  reuse + 64 it is 4-8% faster from 4k up with no overlap of session medians.
+- Decode speed (31-34 ms/token) and the lowest free VRAM (1.7-1.8 GiB) are the same in all arms.
+- Bytes: with the expert cache frozen (`--hybrid-moe-frozen --hybrid-moe-slots 96`, deterministic decode) base, pacing 16, pacing 64,
+  reuse and reuse + 64 give identical tokens and identical first-token logprob at 4k and 16k (`qwen4-ppflags-exact`), and base and
+  reuse + 16 at 4k, 16k and 24k (`qwen4-ppflags-exact-r16`). With the normal cache the 16k and 24k texts split into more than one
+  variant inside the base arm itself (near ties), and every flag-arm request equals one of base's.
+- All five verdicts PASS with the provenance gate complete.
+- How to use (opt-in, no default changed): `LLAMA_LM_REUSE_RESIDENT=1` plus `--lm-prefill-copy-piece 16`.
+- These runs are NOT at the owner's usual settings (q8_0 KV, `-fitt 32`): they used f16 KV and `-fitt 1024`. Not measured there.
+- Why the other test flags: `--ctx-checkpoints 0` keeps one pass per prompt (with default checkpoints the `4 + ubatch` tail is a
+  second pass, see the rate table above); `--lm-prefill-prearm off` stops the idle preparation from adding work between requests;
+  `--cache-ram 0` and `cache_prompt false` make every request process the whole prompt; `--swa-full` does nothing here (the server
+  logs that this model does not support it). These are measurement settings, not a recommended command.
+- Not tested: `-c` above 32k or less free VRAM (fewer cache slots mean less reuse), `-fitt` other than 1024, default context
+  checkpoints and prefill pre-arming, `-np` above 1, other models, another machine.
+
+### Sweep wrap-around, short batches and the expert pool for agentic turns (2026-12-07)
+
+Build: `build/llama-seam` (this tree plus the changes below). Owner settings in every run: `-c 262144 -np 1 -ctk q8_0 -ctv q8_0
+--hybrid-moe -fitt 32 --lm-prefill`.
+
+**Built**
+
+1. Feed wrap-around. Inside a pass with several segments the bank feed queues the first layers of the next sweep while the last
+   layers compute. Between decodes of one prompt the server announces the next batch (`llama_lm_prefill_expect_more`) and the pass
+   keeps its slot window, slab and scheduler, with the next pass's first banks already copying. `LLAMA_LM_WRAP=0` turns both off.
+2. Qwen4 with `--hybrid-moe`: a prompt batch below 700 tokens computes its experts on the CPU (new backend setter
+   `ggml_backend_cuda_set_op_offload_min_batch`, called through `llama_hybrid_cpu_experts_below`; `GGML_OP_OFFLOAD_MIN_BATCH` wins),
+   and the pass takes batches from 700 tokens (was 1,024).
+3. Qwen4 default: card reuse on (`LLAMA_LM_REUSE_RESIDENT=0` turns it off) and 16 MiB paced copies (`--lm-prefill-copy-piece 0`
+   turns them off).
+4. `--lm-prefill-fuse` is refused for Qwen4 at start-up: its pass takes no checkpoints inside it, so every fused batch took the
+   ordinary path with no checkpoint (a 10-turn replay took 266 s against 60 s).
+
+**Measured**
+
+- Wrap-around: identical output; gain small. Three 4k batches: 4.996 s against 5.099 s with paced copies (2%), 9.46 against 9.53
+  without. Three 4k segments in one pass: 4.94 against 4.98 s. 40k tokens in 16k batches: 11.18 against 11.21 s. A boundary costs
+  only the wait for the first bank; every sweep still copies about 20 GB of banks from the host, so small segments stay expensive
+  (12k tokens: 2.9 s in one segment, 4.9 s in three).
+- Short batches, request wall time in seconds (32 generated tokens, `--ctx-checkpoints 0`, `--lm-prefill-prearm auto`, median of 6):
+
+  | tokens | card copy (old) | experts on CPU | layer-major pass |
+  |---|---|---|---|
+  | 48 | 1.39 | 0.83 | 2.94 |
+  | 128 | 1.64 | 0.98 | 2.48 |
+  | 256 | 1.92 | 1.34 | 2.55 |
+  | 512 | 2.25 | 1.96 | 2.56 |
+  | 900 | 3.93 | 3.14 | 2.57 |
+
+- Exactness, frozen cache (96 slots), prompts of 400 / 4k / 20k / 40k tokens: from 4k up the new defaults, with and without
+  `--hybrid-moe-pool`, give the same tokens and first-token logprobs as with card reuse, pacing and CPU experts off (distance
+  0.0000). At 400 tokens the CPU
+  path differs by CPU-against-GPU rounding (0.11 nats at the first token), which is the path hybrid decode already uses for misses.
+- 10-turn agentic replay (`tools/server-fixtures/agentic-A.json`, tool results of 0.5k to 20k tokens, 3 s think time, two sessions
+  per arm), total request wall time: old settings (card reuse and 16 MiB paced copies already on, pass from 1,024 tokens, card
+  copy below) 61.0 / 60.3 s, new defaults 46.3 / 46.3 s (24% less), new defaults plus
+  `--hybrid-moe-pool` 41.0 / 40.8 s (33% less). The 24% is therefore the short-batch change alone. Every turn processed the same prompt tokens in all arms. The pool resizes the
+  expert cache by mapping memory instead of reallocating it (the regrow after a pass was ~0.7 s); with
+  `LLAMA_MOE_HYBRID_RESIZE_VERIFY=1` 94,040 slot read-backs showed 0 differing banks.
+- Not tested: other models, `-np` above 1, long generations (the regrow and the pool matter less there), another machine, the pool
+  over hours of use.

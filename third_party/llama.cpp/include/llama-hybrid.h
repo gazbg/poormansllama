@@ -97,6 +97,9 @@ LLAMA_API size_t  llama_lm_prefill_snap_data(struct llama_context * ctx, int32_t
 LLAMA_API bool    llama_lm_prefill_arm(struct llama_context * ctx, llama_seq_id seq_id, int32_t n_tokens);
 LLAMA_API void    llama_lm_prefill_disarm(struct llama_context * ctx);
 LLAMA_API bool    llama_lm_prefill_armed(const struct llama_context * ctx);
+// Call before a llama_decode when another decode of about n_tokens follows right behind it (a long prompt sent in batches): the pass of the first one then keeps its slot window, slab and
+// compute buffer and ends by copying the banks of the first layers, so the second one starts without waiting for them. They are given back as for an armed pass (llama_lm_prefill_arm).
+LLAMA_API void    llama_lm_prefill_expect_more(struct llama_context * ctx, int32_t n_tokens);
 
 // H94 (private fork): the sequence split of the layer-major prefill over two GPUs. The follower is a second context of the same model on the other GPU, created by the caller between
 // llama_lm_prefill_follower_scope(true) and (false) (its KV cache then does not use the lazy commit, which is process-global) and enabled with llama_lm_prefill_enable (params.device = its
@@ -142,6 +145,8 @@ LLAMA_API void llama_hybrid_bind_thread(int32_t cuda_ordinal);
 LLAMA_API void llama_model_share_mmaps(bool on);
 // CUDA flash attention (TILE / MMA kernels) with a quantized K/V cache: convert K and V to f16 one KV head at a time instead of the whole layer (scratch / n_head_kv). Before the first context is created
 LLAMA_API void llama_fattn_head_tile(bool on);
+// --hybrid-moe: a prompt batch of fewer than n_tokens computes its routed experts on the CPU instead of copying them to the GPU first (GGML_OP_OFFLOAD_MIN_BATCH in the environment wins)
+LLAMA_API void llama_hybrid_cpu_experts_below(int32_t n_tokens);
 
 #ifdef __cplusplus
 }

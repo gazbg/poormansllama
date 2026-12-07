@@ -368,6 +368,7 @@ struct moe_hybrid_engine {
     std::vector<int>              slots_l;      // [n_layer]
     std::vector<size_t>           slot_off;     // [n_layer + 1]
     std::string                   split_path;
+    std::vector<double>           split_w;      // the file's weights, read once when the engine starts (split_for runs inside the resize loops)
     double                        split_alpha = 0.5;
     int                           split_min   = 24;
     int                           split_max   = 160;
@@ -666,8 +667,100 @@ struct moe_hybrid_engine {
     std::vector<size_t>           sw_size;
     ggml_backend_buffer_t         sw_buf      = nullptr;   // the pinned spare batch
     int64_t                       sw_batches = 0, sw_back = 0, sw_discarded = 0, sw_dropped = 0, sw_drop_refused = 0, sw_checked = 0, sw_differ = 0;
-    double                        sw_wait_us = 0.0, sw_put_us = 0.0, sw_read_us = 0.0;
+    int64_t                       sw_kept = 0, sw_keep_failed = 0;   // experts put into the pool by a resize (a shrink, or the pairs a resize gives up), puts that failed
+    bool                          sw_slow_warned = false;
+    int64_t                       sw_reserved = 0;   // victims reserved in the pool at on_token (a host request waits for their put)
+    double                        sw_wait_us = 0.0, sw_put_us = 0.0, sw_read_us = 0.0, sw_keep_us = 0.0;
     int64_t                       pub_checked = 0, pub_differ = 0;   // LLAMA_MOE_HYBRID_PUBLISH_VERIFY: slots compared, banks that differ
+
+    // LLAMA_MOE_HYBRID_SWAP_VERIFY: compare the copy of expert e of layer l that came back from the card with the model file
+    void swap_verify_back(int l, int e, const void * const * back) {
+        if (!swap_verify) {
+            return;
+        }
+        std::string perr;
+        bool same = false;
+        if (!pool->compare(l, e, back, same, perr)) {
+            GGML_ABORT("moe_hybrid: swap verify: %s", perr.c_str());
+        }
+        sw_checked++;
+        if (!same) {
+            sw_differ++;
+            LLAMA_LOG_ERROR("moe_hybrid: swap verify: expert %d of layer %d copied back from the card differs from the model file\n", e, l);
+        }
+    }
+    // a resize keeps an expert that leaves the card in the pool (copied back from the card), so the pool still holds every expert that is not on the card. A failed put loses the
+    // expert to the model file again; it is counted and warned once, never fatal
+    void swap_keep_put(int l, int e, const void * const * back) {
+        swap_verify_back(l, e, back);
+        std::string perr;
+        if (pool->put(l, e, back, perr)) {
+            sw_kept++;
+            return;
+        }
+        pool->cancel(l, e);   // a reservation (on_token) that this put should have filled
+        if (sw_keep_failed++ == 0) {
+            LLAMA_LOG_WARN("%s: moe_hybrid: expert swap: expert %d of layer %d left the card and could not be kept in the pool (%s); it is read from the model file when needed\n", __func__, e, l, perr.c_str());
+        }
+    }
+    // a resize: copy the experts `es` = (expert, slot) of layer l out of the cache tensors `o` (the cache that is about to be freed or overwritten) into the pool, through the pinned
+    // spare batch (free: resize_settle has emptied it). The engine is at rest, nothing writes `o` meanwhile; the copy-backs of a chunk overlap the puts of the same chunk
+    void swap_keep(int l, const ggml_tensor * const * o, const std::vector<std::pair<int, int>> & es) {
+        if (!swap_on || es.empty()) {
+            return;
+        }
+        GGML_ASSERT(sw_pairs.empty());
+        const auto t0 = moe_clock::now();
+        const ggml_tensor * h[3] = { h_up[l], h_gate[l], h_down[l] };
+        size_t per_expert = 0;
+        for (int k = 0; k < 3; ++k) {
+            GGML_ASSERT(o[k] != nullptr && o[k]->nb[2] == h[k]->nb[2]);
+            per_expert += GGML_PAD(h[k]->nb[2], 4096);
+        }
+        const size_t chunk = ggml_backend_buffer_get_size(sw_buf) / per_expert;
+        GGML_ASSERT(chunk >= 1);
+        char * base = (char *) ggml_backend_buffer_get_base(sw_buf);
+        std::vector<void *>       dst;
+        std::vector<const void *> src;
+        std::vector<size_t>       sz;
+        for (size_t i0 = 0; i0 < es.size(); i0 += chunk) {
+            const size_t n = std::min(chunk, es.size() - i0);
+            dst.clear();
+            src.clear();
+            sz.clear();
+            size_t used = 0;
+            for (size_t i = i0; i < i0 + n; ++i) {
+                for (int k = 0; k < 3; ++k) {
+                    dst.push_back(base + used);
+                    src.push_back((const char *) o[k]->data + (size_t) es[i].second*o[k]->nb[2]);
+                    sz.push_back(h[k]->nb[2]);
+                    used += GGML_PAD(h[k]->nb[2], 4096);
+                }
+            }
+            ggml_backend_cuda_copyback(cuda, dst.data(), src.data(), sz.data(), n, 3);
+            for (size_t i = 0; i < n; ++i) {
+                ggml_backend_cuda_copyback_wait(cuda, i);
+                const void * back[3] = { dst[3*i], dst[3*i + 1], dst[3*i + 2] };
+                swap_keep_put(l, es[i0 + i].first, back);
+            }
+        }
+        sw_keep_us += moe_hybrid_us(t0);
+    }
+    // a resize: the experts of layer l that sit in the old cache (`omap`, `oslots`) and satisfy keep(e) go into the pool before that cache is freed
+    template <typename F>
+    void swap_keep_old(int l, const ggml_tensor * const * o, const std::vector<int32_t> & omap, int oslots, F keep) {
+        if (!swap_on) {
+            return;
+        }
+        std::vector<std::pair<int, int>> es;
+        for (int e = 0; e < n_expert; ++e) {
+            const int os = omap[(size_t) l*n_expert + e];
+            if (os >= 0 && os < oslots && keep(e)) {
+                es.emplace_back(e, os);
+            }
+        }
+        swap_keep(l, o, es);
+    }
 
     void swap_back_issue() {
         char * at = (char *) ggml_backend_buffer_get_base(sw_buf);
@@ -683,6 +776,7 @@ struct moe_hybrid_engine {
     }
     // copy thread (or on_token for a batch that no host request released): each upload is queued when the copy-back of its own slot has landed. No CUDA call is made with the pool's mutex held
     void submit_swap() {
+        // first every victim into the pool (a host request may be waiting for one: on_token reserved them), then the candidates
         for (size_t i = 0; i < sw_pairs.size(); ++i) {
             const swap_pair & p = sw_pairs[i];
             const auto t0 = moe_clock::now();
@@ -690,22 +784,16 @@ struct moe_hybrid_engine {
             sw_wait_us += moe_hybrid_us(t0);
             const void * back[3] = { sw_dst[3*i], sw_dst[3*i + 1], sw_dst[3*i + 2] };
             std::string perr;
-            if (swap_verify) {
-                bool same = false;
-                if (!pool->compare(p.l, p.victim, back, same, perr)) {
-                    GGML_ABORT("moe_hybrid: swap verify: %s", perr.c_str());
-                }
-                sw_checked++;
-                if (!same) {
-                    sw_differ++;
-                    LLAMA_LOG_ERROR("moe_hybrid: swap verify: expert %d of layer %d copied back from the card differs from the model file\n", p.victim, p.l);
-                }
-            }
             const auto t1 = moe_clock::now();
             if (!pool->put(p.l, p.victim, back, perr)) {
                 GGML_ABORT("moe_hybrid: swap: %s", perr.c_str());
             }
             sw_put_us += moe_hybrid_us(t1);
+        }
+        for (size_t i = 0; i < sw_pairs.size(); ++i) {
+            const swap_pair & p = sw_pairs[i];
+            const void * back[3] = { sw_dst[3*i], sw_dst[3*i + 1], sw_dst[3*i + 2] };
+            swap_verify_back(p.l, p.victim, back);   // the spare batch still holds the copy-back
             const auto t2 = moe_clock::now();
             pool_pin(p.l, p.cand);   // reads the candidate from the model file when it is not in the pool
             sw_read_us += moe_hybrid_us(t2);
@@ -734,7 +822,9 @@ struct moe_hybrid_engine {
         }
     }
 
-    // swap probe (LLAMA_MOE_HYBRID_SWAP_DOWN=1|2|4|5, see ggml_backend_cuda_swap_down_begin; 3 = time the up copies only): each promotion also copies the slot it overwrites into a pinned host ring. The data is not used
+    // swap probe (LLAMA_MOE_HYBRID_SWAP_DOWN=1|2|4|5, see ggml_backend_cuda_swap_down_begin; 3 = time the up copies only): each promotion also copies the slot it overwrites into a pinned host ring. The data is not used.
+    // Modes 1 and 5 queue the up copies on the auxiliary stream without waiting for the down copies of the same slots (two streams, unordered): they time an ordering that a real swap
+    // cannot use (the down copy may read the new expert). Mode 2 orders them on one stream, mode 4 waits on the host; the real swap (LLAMA_MOE_HYBRID_SWAP) waits for each copy-back
     // LLAMA_MOE_HYBRID_SWAP_DOWN_SEP=1: read the down copies from a separate device buffer instead
     ggml_backend_buffer_t         dn_sep     = nullptr;
     size_t                        dn_sep_off = 0;
@@ -1196,6 +1286,13 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
     main_cpu     = moe_hybrid_env_int("LLAMA_MOE_HYBRID_MAIN_CPU", -2);    // -2 = automatic (see run()), -1 = never pin
     if (const char * sp = getenv("LLAMA_MOE_HYBRID_SPLIT"); sp != nullptr && *sp != '\0') {
         split_path = sp;
+        if (FILE * f = fopen(split_path.c_str(), "r")) {
+            double v = 0.0;
+            while (fscanf(f, "%lf", &v) == 1) {
+                split_w.push_back(v);
+            }
+            fclose(f);
+        }
     }
     split_alpha  = moe_hybrid_env_double("LLAMA_MOE_HYBRID_SPLIT_ALPHA", 0.5);
     split_min    = moe_hybrid_env_int("LLAMA_MOE_HYBRID_SPLIT_MIN", 24);
@@ -1347,6 +1444,7 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
             pc.capacity_bytes = (uint64_t) pool_mib << 20;
             pc.n_readers      = std::max(1, moe_hybrid_env_int("LLAMA_MOE_HYBRID_POOL_READERS", 4));
             pc.direct         = true;
+            pc.reserve_wait_ms = std::max(0, moe_hybrid_env_int("LLAMA_MOE_HYBRID_SWAP_RESERVE_MS", 20));   // swap: how long a host request waits for a victim's put
             pool.reset(new llama_expert_pool());
             std::string perr;
             if (!pool->open(mdl.src_paths, n_layer, n_expert, banks, pc, perr)) {
@@ -1804,7 +1902,10 @@ void moe_hybrid_engine::init(const llm_graph_context & g, const llama_model & md
         if (dn_buf == nullptr) {
             GGML_ABORT("moe_hybrid: swap probe: no pinned host ring of 512 MiB");
         }
-        LLAMA_LOG_WARN("%s: moe_hybrid: swap probe mode %d: every promotion also copies the slot it overwrites to the host\n", __func__, swap_down);
+        LLAMA_LOG_WARN("%s: moe_hybrid: swap probe mode %d: every promotion also copies the slot it overwrites to the host%s\n", __func__, swap_down,
+                       swap_down == 1 || swap_down == 5 ? " (the up copy of a slot is NOT ordered after its down copy: the timing of an ordering a real swap cannot use, and the copied-down bytes may "
+                                                          "already be the new expert; a timing probe only)" : swap_down == 4 ? " (the up copies wait on the host for the down copies)" :
+                       swap_down == 2 ? " (down and up copies in order on one stream)" : " (no down copies: the up copies are timed alone)");
     }
     dma_thread_on = moe_hybrid_env_int("LLAMA_MOE_HYBRID_DMA_THREAD", 1) != 0; // default ON since G5 (see docs/plans/tg-beat-stock-8gb-262k.md)
     if (dma_thread_on) {
@@ -2291,6 +2392,8 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
             // no room for one more layer next to the old cache: give the old layer up (its slots are uploaded from the host)
             if (old_bufs[(size_t) il] != nullptr) {
                 ggml_backend_cuda_aux_synchronize(cuda);
+                const ggml_tensor * oo[3] = { old_up[(size_t) il], old_gate[(size_t) il], old_down[(size_t) il] };
+                swap_keep_old(il, oo, old_map, old_slots[(size_t) il], [](int) { return true; });   // swap: every expert of the old layer goes into the pool first
                 ggml_backend_buffer_free(old_bufs[(size_t) il]);
                 ggml_free(old_ctxs[(size_t) il]);
                 old_bufs[(size_t) il] = nullptr;
@@ -2320,6 +2423,17 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
             res.insert(res.end(), rest.begin(), rest.end());
             order.swap(res);
         }
+        if (swap_on && old_bufs[(size_t) il] != nullptr) {
+            // swap: an expert of the old layer that is not copied device to device into the new one (a shrink's evictions; all of them without RESIZE_KEEP) goes into the pool
+            // before the old layer is freed, so the pool keeps every expert that is not on the card and an expert uploaded again finds its bytes there
+            std::vector<char> stays((size_t) n_expert, 0);
+            if (have_old) {
+                for (int s = 0; s < slots_l[(size_t) il]; ++s) {
+                    stays[(size_t) order[s]] = 1;
+                }
+            }
+            swap_keep_old(il, o, old_map, old_slots[(size_t) il], [&stays](int e) { return stays[(size_t) e] == 0; });
+        }
         for (int s = 0; s < slots_l[(size_t) il]; ++s) {
             const int e = order[s];
             const int os = have_old ? old_map[(size_t) il*n_expert + e] : -1;
@@ -2348,6 +2462,14 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
         const bool d2d_failed = !cp_dst.empty() && !ggml_backend_cuda_copy_d2d_aux(cuda, cp_dst.data(), cp_src.data(), cp_size.data(), cp_dst.size());
         us_d2d += moe_hybrid_us(t_dd0);
         if (d2d_failed) {
+            if (swap_on) {
+                // the kept experts are uploaded from the host instead: put them into the pool first (they are not there while they were on the card)
+                std::vector<std::pair<int, int>> kes;
+                for (const auto & es : cp_es) {
+                    kes.emplace_back(es.first, old_map[(size_t) il*n_expert + es.first]);
+                }
+                swap_keep(il, o, kes);
+            }
             for (const auto & es : cp_es) {
                 queue_expert(il, es.first, es.second);
                 n_h2d++;
@@ -2403,8 +2525,15 @@ bool moe_hybrid_engine::resize_settle() {
         int queued = 1;
         if (st == 1 && dma_state.compare_exchange_strong(queued, 2, std::memory_order_acquire)) {
             if (!sw_pairs.empty()) {
-                // swap: the copy-backs still read the slots; the pairs are given up (a later use of a victim reads the model file)
+                // swap: the pairs are given up (their candidates stay uploads that never happened), but the victims' copy-backs have landed in the spare batch once the stream is
+                // synchronized: the victims go into the pool (map already says they are not on the card), else a later use reads them from the model file
                 ggml_backend_cuda_copyback_synchronize(cuda);
+                const auto tk = moe_clock::now();
+                for (size_t i = 0; i < sw_pairs.size(); ++i) {
+                    const void * back[3] = { sw_dst[3*i], sw_dst[3*i + 1], sw_dst[3*i + 2] };
+                    swap_keep_put(sw_pairs[i].l, sw_pairs[i].victim, back);
+                }
+                sw_keep_us += moe_hybrid_us(tk);
                 sw_discarded += (int64_t) sw_pairs.size();
                 sw_pairs.clear();
             }
@@ -2418,7 +2547,14 @@ bool moe_hybrid_engine::resize_settle() {
             dma_state.store(0, std::memory_order_release);
             break;
         }
-        if (moe_hybrid_us(tw) > (swap_on || bulk_dma.load(std::memory_order_acquire) ? 1000000.0 : 100000.0)) {   // a regrow's batch takes ~140 ms to submit; a swap batch may read the SSD
+        // a regrow's batch takes ~140 ms to submit. A swap batch pins its candidates and may read each from the SSD: it is bounded (one spare batch), so it is waited for up to 30 s
+        // (refusing the resize would decline a layer-major pass or a KV commit for a batch that is about to finish), with a warning once it took longer than 1 s
+        const double waited_us = moe_hybrid_us(tw);
+        if (swap_on && waited_us > 1000000.0 && !sw_slow_warned) {
+            sw_slow_warned = true;
+            LLAMA_LOG_WARN("%s: moe_hybrid: expert swap: a resize waits for a swap batch that has taken more than 1 s (its candidates are read from the model file)\n", __func__);
+        }
+        if (waited_us > (swap_on ? 30000000.0 : bulk_dma.load(std::memory_order_acquire) ? 1000000.0 : 100000.0)) {
             return false;
         }
         MOE_HYBRID_PAUSE();
@@ -4015,14 +4151,7 @@ void moe_hybrid_engine::watchdog() {
 void moe_hybrid_engine::split_for(int slots, std::vector<int> & out, bool log) const {
     out.assign((size_t) n_layer, slots);
     if (!split_path.empty()) {
-        std::vector<double> w;
-        if (FILE * f = fopen(split_path.c_str(), "r")) {
-            double v = 0.0;
-            while (w.size() < (size_t) n_layer && fscanf(f, "%lf", &v) == 1) {
-                w.push_back(v);
-            }
-            fclose(f);
-        }
+        const std::vector<double> w(split_w.begin(), split_w.begin() + std::min(split_w.size(), (size_t) n_layer));
         const int64_t total = (int64_t) slots*n_layer;
         const int     lo    = std::max(1, std::min(split_min, n_expert));
         const int     hi    = std::max(lo, std::min(split_max, n_expert));
@@ -4333,6 +4462,7 @@ void moe_hybrid_engine::join_scan() {
 }
 
 void moe_hybrid_engine::on_token(int n_new) {
+    bool swap_release = false;   // a swap batch was queued: the copy thread takes it at the end
 #ifdef _WIN32
     if (main_cpu >= 0 && !main_pinned) {
         main_pinned = true;
@@ -4629,6 +4759,10 @@ void moe_hybrid_engine::on_token(int n_new) {
         }
         if (swap_on && !sw_pairs.empty()) {
             swap_back_issue();              // before the token's graph: nothing reads the victims' slots any more
+            // the victims' bytes are on their way: a host request for one of them waits for its put (briefly, then reads it itself) instead of reading the model file at once
+            for (const swap_pair & p : sw_pairs) {
+                sw_reserved += pool->reserve(p.l, p.victim) ? 1 : 0;
+            }
         }
         if ((swap_down == 4 || swap_down == 5) && !dn_src.empty()) {
             swap_issue();
@@ -4637,7 +4771,11 @@ void moe_hybrid_engine::on_token(int n_new) {
             dn_early = true;
         }
         if (!pairs.empty()) {
-            dma_state.store(1, std::memory_order_release);
+            if (swap_on && dma_thread_on && !sw_pairs.empty()) {
+                swap_release = true;   // handed to the copy thread at the end of on_token (after the log line, which reads the swap counters)
+            } else {
+                dma_state.store(1, std::memory_order_release);
+            }
         }
         n_prom = (int) pairs.size();
         tF = moe_clock::now();
@@ -4730,15 +4868,16 @@ void moe_hybrid_engine::on_token(int n_new) {
                 snprintf(swp, sizeof(swp), ",\"dn_batches\":%lld,\"dn_timed\":%lld,\"dn_bytes\":%lld,\"dn_up_ms\":%.3f,\"dn_down_ms\":%.3f,\"dn_joint_ms\":%.3f,\"dn_off_ms\":%.3f,\"dn_wait_ms\":%.3f",
                          (long long) dn_batches, (long long) dn_timed, (long long) dn_bytes, dn_ms[0], dn_ms[1], dn_ms[2], dn_ms[3], dn_wait);
             }
-            char pst[640] = "";
+            char pst[1024] = "";
             if (pool) {               // sums so far
                 const auto ps = pool->get_stats();
                 int n = snprintf(pst, sizeof(pst), ",\"pool_hits\":%llu,\"pool_loads\":%llu,\"pool_read_gb\":%.3f,\"pool_res_gb\":%.3f,\"pool_evict\":%llu,\"pool_wait_ms\":%.1f",
                                  (unsigned long long) ps.hits, (unsigned long long) ps.loads, (double) ps.bytes_read/1e9, (double) ps.resident_bytes/1e9, (unsigned long long) ps.evictions, pool_wait_us/1e3);
                 if (swap_on && n > 0 && n < (int) sizeof(pst)) {
-                    snprintf(pst + n, sizeof(pst) - n, ",\"sw_back\":%lld,\"sw_late\":%llu,\"sw_drop\":%lld,\"sw_drop_refused\":%lld,\"sw_discarded\":%lld,\"sw_checked\":%lld,\"sw_differ\":%lld,\"sw_wait_ms\":%.1f,\"sw_put_ms\":%.1f,\"sw_read_ms\":%.1f",
+                    snprintf(pst + n, sizeof(pst) - n, ",\"sw_back\":%lld,\"sw_late\":%llu,\"sw_drop\":%lld,\"sw_drop_refused\":%lld,\"sw_discarded\":%lld,\"sw_checked\":%lld,\"sw_differ\":%lld,\"sw_wait_ms\":%.1f,\"sw_put_ms\":%.1f,\"sw_read_ms\":%.1f,\"sw_kept\":%lld,\"sw_keep_failed\":%lld,\"sw_keep_ms\":%.1f,\"sw_reserved\":%lld,\"pool_rwait\":%llu,\"pool_takeover\":%llu,\"pool_rwait_ms\":%.1f",
                              (long long) sw_back, (unsigned long long) ps.put_resident, (long long) sw_dropped, (long long) sw_drop_refused, (long long) sw_discarded, (long long) sw_checked, (long long) sw_differ,
-                             sw_wait_us/1e3, sw_put_us/1e3, sw_read_us/1e3);
+                             sw_wait_us/1e3, sw_put_us/1e3, sw_read_us/1e3, (long long) sw_kept, (long long) sw_keep_failed, sw_keep_us/1e3,
+                             (long long) sw_reserved, (unsigned long long) ps.reserve_waits, (unsigned long long) ps.reserve_takeovers, ps.reserve_wait_s*1e3);
                 }
             }
             if (pub_checked != 0) {
@@ -4751,6 +4890,13 @@ void moe_hybrid_engine::on_token(int n_new) {
                     span, attn, ovl, stall, hserve, rt, ydl, ml, gap, swp, pst);
             fflush(log);     // a harness reads the file between requests, and a killed server must not lose the last buffer (the first logs lost the tail)
         }
+    }
+    if (swap_release) {
+        // swap: the copy thread takes the batch now, not at the token's first host request (which may already need a victim): it puts the victims first, and a host request
+        // for a reserved victim waits for that put (briefly: the copy thread makes CUDA calls)
+        dma_state.store(3, std::memory_order_release);
+        { std::lock_guard<std::mutex> lk(dma_mtx); }   // order the notify after the waiter's predicate check
+        dma_cv.notify_one();
     }
 }
 
@@ -4803,11 +4949,14 @@ void moe_hybrid_engine::shutdown() {
     }
     if (sw_buf != nullptr) {
         ggml_backend_cuda_copyback_synchronize(cuda);
+        for (const swap_pair & p : sw_pairs) {
+            pool->cancel(p.l, p.victim);
+        }
         sw_pairs.clear();
         LLAMA_LOG_WARN("%s: moe_hybrid: expert swap: %lld batches, %lld experts copied back (%lld compared with the model file, %lld differ), %lld dropped from the pool when published "
-                       "(%lld refused), %lld pairs given up by a resize; copy thread: %.1f ms waiting for copy-backs, %.1f ms putting, %.1f ms pinning candidates\n", __func__,
+                       "(%lld refused), %lld pairs given up by a resize; copy thread: %.1f ms waiting for copy-backs, %.1f ms putting, %.1f ms pinning candidates; resizes kept %lld experts that left the card in the pool (%lld failed, %.1f ms)\n", __func__,
                        (long long) sw_batches, (long long) sw_back, (long long) sw_checked, (long long) sw_differ, (long long) sw_dropped, (long long) sw_drop_refused,
-                       (long long) sw_discarded, sw_wait_us/1e3, sw_put_us/1e3, sw_read_us/1e3);
+                       (long long) sw_discarded, sw_wait_us/1e3, sw_put_us/1e3, sw_read_us/1e3, (long long) sw_kept, (long long) sw_keep_failed, sw_keep_us/1e3);
         ggml_backend_buffer_free(sw_buf);
         sw_buf = nullptr;
     }

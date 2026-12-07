@@ -4,6 +4,7 @@
   python tools/hybrid-tier/swap_ram_arms.py run --exe EXE --model GGUF --out DIR --order T,P,S,S,P,T   (under tools/with-gpu-lock.ps1)
   python tools/hybrid-tier/swap_ram_arms.py table --out DIR
   python tools/hybrid-tier/swap_ram_arms.py paging --out DIR      where the disk reads of each decode request come from
+  python tools/hybrid-tier/swap_ram_arms.py split --out DIR        disk reads of each decode request in its prefill and in its decode
 
 Arms: T = today (experts read through the file mapping), P = engine-owned RAM expert pool (experts stay in RAM while
 in VRAM), S = pool with swapping (RAM holds only experts that are not in VRAM; an evicted expert is copied back),
@@ -18,9 +19,14 @@ counter. stdlib only.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
+import threading
 import time
+
+# files a session writes into its arm directory; an earlier session's copies are moved aside, never deleted (quarantine_earlier)
+SESSION_FILES = ("hybrid.jsonl", "result.json", "server.log", "counters.jsonl", "free_mib.txt")
 
 PROMPTS = [
     "Write a detailed explanation of how a four-stroke engine works, covering the camshaft and the crankshaft.",
@@ -70,6 +76,83 @@ def last_log(d):
     return last
 
 
+def quarantine_earlier(d, names):
+    """Move the files of an earlier session in arm directory d into d/_prev-<YYYYmmdd-HHMMSS>/, so that reusing --out never destroys recorded evidence
+    (nothing is deleted). Returns that folder, or None when there was nothing to move."""
+    found = [f for f in names if os.path.exists(os.path.join(d, f))]
+    if not found:
+        return None
+    base = os.path.join(d, "_prev-" + time.strftime("%Y%m%d-%H%M%S"))
+    q, n = base, 1
+    while os.path.exists(q):
+        q, n = "%s-%d" % (base, n), n + 1
+    os.makedirs(q)
+    for f in found:
+        os.rename(os.path.join(d, f), os.path.join(q, f))
+    print("moved %s of an earlier session from %s into %s" % (", ".join(found), d, q), flush=True)
+    return q
+
+
+def readline_timeout(stream, timeout_s):
+    """One line of a child's pipe ('' at end of file), or None when none arrives within timeout_s. The read runs on a daemon thread, so a child that
+    hangs without printing cannot block this process, which holds the GPU mutex, for longer than the timeout."""
+    box = []
+    t = threading.Thread(target=lambda: box.append(stream.readline()), daemon=True)
+    t.start()
+    t.join(max(0.0, timeout_s))
+    return box[0] if box else None
+
+
+def start_ballast(a):
+    """A smaller-RAM proxy: LOCKED memory (VirtualLock) held by a helper for the whole session. Returns the process once it holds at least
+    --ballast-gib, None (after stopping it) when it holds less, and raises when it prints no 'holding N GiB' line within --ballast-timeout."""
+    stop = os.path.abspath(os.path.join(a.out, "ballast.stop"))
+    os.makedirs(a.out, exist_ok=True)
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dsv4-probe", "ram_ballast.py")
+    ballast = subprocess.Popen([sys.executable, "-I", script, "--gib", str(a.ballast_gib), "--stop-file", stop, "--lock", "--max-seconds", "14400"],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    deadline = time.time() + a.ballast_timeout
+    held = None
+    while held is None:
+        line = readline_timeout(ballast.stdout, deadline - time.time())
+        if line is None:
+            open(stop, "w").close()
+            ballast.terminate()
+            ballast.wait(timeout=60)
+            raise RuntimeError("REFUSED: the ballast printed no 'holding N GiB' line within %.0f s (--ballast-timeout); it was terminated" % a.ballast_timeout)
+        if not line:
+            break                                   # it exited without a 'holding' line
+        print(line.strip(), flush=True)
+        m = re.search(r"holding ([0-9.]+) GiB", line)
+        if m:
+            held = float(m.group(1))
+    # ram_ballast.py takes whole GiB steps, so a fractional request is held as the next whole GiB (7.5 -> 8): require at least the request
+    if held is None or held < a.ballast_gib - 0.01:
+        open(stop, "w").close()
+        try:
+            ballast.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            ballast.terminate()
+            ballast.wait(timeout=60)
+        print("REFUSED: the ballast holds %s, %g GiB were asked" % ("nothing" if held is None else "%g GiB" % held, a.ballast_gib), flush=True)
+        return None
+    if held > a.ballast_gib + 0.01:
+        print("note: the ballast holds %g GiB for the %g GiB asked (it takes whole GiB)" % (held, a.ballast_gib), flush=True)
+    return ballast
+
+
+def stop_ballast(a, ballast):
+    open(os.path.abspath(os.path.join(a.out, "ballast.stop")), "w").close()
+    line = readline_timeout(ballast.stdout, 60)
+    print(line.strip() if line else "ballast: %s" % ("no release line within 60 s" if line is None else "had already exited"), flush=True)
+    try:
+        ballast.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        ballast.terminate()
+        ballast.wait(timeout=60)
+        print("ballast: terminated, it did not exit within 60 s of the stop file", flush=True)
+
+
 def run(a):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -77,6 +160,19 @@ def run(a):
     import win_paging_counters as wpc
 
     os.environ.setdefault("SERVER_GRACEFUL_STOP", "0")
+    ballast = None
+    if a.ballast_gib > 0:
+        ballast = start_ballast(a)
+        if ballast is None:
+            return 3
+    try:
+        return run_arms(a, wpc, Server)
+    finally:
+        if ballast:
+            stop_ballast(a, ballast)
+
+
+def run_arms(a, wpc, Server):
     q = wpc.idle_check()
     print("machine before the first arm: reads %.0f MB/s, system cache %.1f GB, available %.1f GB" % (q["read_mb_s"], q["system_cache_gb"], q["available_gb"]), flush=True)
     if not a.allow_noisy and (q["read_mb_s"] > 50 or q["system_cache_gb"] > 8):
@@ -87,9 +183,7 @@ def run(a):
         seen[arm] = seen.get(arm, 0) + 1
         d = os.path.abspath(os.path.join(a.out, "%s%d" % (arm, seen[arm])))
         os.makedirs(d, exist_ok=True)
-        for f in ("hybrid.jsonl", "result.json", "server.log"):
-            if os.path.exists(os.path.join(d, f)):
-                os.remove(os.path.join(d, f))
+        quarantine_earlier(d, SESSION_FILES)
         srv = Server(config(a, arm, d), d, a.port)
         res = {"arm": arm, "requests": []}
         sampler = None
@@ -192,6 +286,46 @@ def paging(a):
     return 0
 
 
+def split(a):
+    """Per decode request: disk reads in the prefill window (request start + the request's prompt_ms) and in the decode window (the rest), from the ~1 Hz counter series
+    (linear interpolation between samples, so each window is +-1 s), with prefill time, decode ms/token, the engine's pool loads and hit rate."""
+    def at(series, t):
+        if t <= series[0][0]:
+            return series[0][1]
+        for (t0, v0), (t1, v1) in zip(series, series[1:]):
+            if t0 <= t <= t1:
+                return v0 + (v1 - v0) * (t - t0) / max(1e-9, t1 - t0)
+        return series[-1][1]
+    print("GB of physical-disk reads per decode request, split at the end of its prefill (+-1 s: 1 Hz counters)")
+    print("%-5s %-5s %8s %9s %8s %9s %7s %9s" % ("run", "req", "prefill", "pf-disk", "ms/tok", "dec-disk", "pool", "avail-min"))
+    for name in sorted(os.listdir(a.out)):
+        p = os.path.join(a.out, name, "result.json")
+        cp = os.path.join(a.out, name, "counters.jsonl")
+        if not os.path.exists(p) or not os.path.exists(cp):
+            continue
+        series, avail = [], []
+        for line in open(cp, encoding="utf-8"):
+            try:
+                c = json.loads(line)
+            except ValueError:
+                continue
+            series.append((c["time"], c["sys"]["io_read_bytes"]))
+            avail.append((c["time"], c["sys"]["available_bytes"]))
+        if len(series) < 2:
+            continue
+        for i, r in enumerate(json.load(open(p, encoding="utf-8"))["requests"]):
+            t0, t2 = r["counters_before"]["time"], r["counters_after"]["time"]
+            t1 = min(t2, t0 + (r.get("decode_prompt_ms") or 0.0) / 1e3)
+            pf = (at(series, t1) - at(series, t0)) / 1e9
+            dec = (at(series, t2) - at(series, t1)) / 1e9
+            la, lb = r["log_after"] or {}, r["log_before"] or {}
+            pool = la.get("pool_read_gb", 0.0) - lb.get("pool_read_gb", 0.0)
+            amin = min([v for t, v in avail if t0 - 1 <= t <= t2 + 1] or [0]) / 2**30
+            print("%-5s %-5s %7.1fs %9.2f %8.2f %9.2f %7.2f %9.1f" % (name, "warm" if r["warmup"] else i, (r.get("decode_prompt_ms") or 0.0) / 1e3, pf,
+                                                               r["predicted_ms"] / r["predicted_n"], dec, pool, amin))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -201,7 +335,7 @@ def main():
     r.add_argument("--out", required=True)
     r.add_argument("--order", default="T,P,S,S,P,T")
     r.add_argument("--tokens", type=int, default=200)
-    r.add_argument("--requests", type=int, default=3)
+    r.add_argument("--requests", type=int, default=3, help="measured requests after the warm-up (at most %d with the built-in prompts, any number with --prompt-file)" % (len(PROMPTS) - 1))
     r.add_argument("--pool-mib", type=int, default=36864)
     r.add_argument("--fitt", type=int, default=1024)
     r.add_argument("--pin-mib", type=int, default=33792)
@@ -215,12 +349,23 @@ def main():
     r.add_argument("--env", action="append", default=[], help="extra NAME=VALUE for every arm")
     r.add_argument("--allow-noisy", action="store_true", help="run although the machine reads by itself or holds a large system cache")
     r.add_argument("--port", type=int, default=18080)
+    r.add_argument("--ballast-gib", type=float, default=0.0, help="hold this much LOCKED RAM for the whole session (tools/dsv4-probe/ram_ballast.py --lock): a smaller-RAM proxy")
+    r.add_argument("--ballast-timeout", type=float, default=600.0, help="seconds to wait for the ballast's 'holding N GiB' line before terminating it (the GPU mutex is held meanwhile)")
+    s = sub.add_parser("split")
+    s.add_argument("--out", required=True)
     t = sub.add_parser("table")
     t.add_argument("--out", required=True)
     g = sub.add_parser("paging")
     g.add_argument("--out", required=True)
     a = ap.parse_args()
-    return {"run": run, "table": table, "paging": paging}[a.cmd](a)
+    if a.cmd == "run":
+        # checked before any ballast or server starts: PROMPTS[: requests + 1] would silently run fewer requests than asked
+        if a.requests < 0:
+            r.error("--requests must be >= 0, got %d" % a.requests)
+        if not a.prompt_file and a.requests + 1 > len(PROMPTS):
+            r.error("--requests %d needs %d prompts, the built-in list has %d (one warm-up + at most %d measured; --prefix-file only prefixes them); "
+                    "use --requests <= %d or --prompt-file" % (a.requests, a.requests + 1, len(PROMPTS), len(PROMPTS) - 1, len(PROMPTS) - 1))
+    return {"run": run, "table": table, "paging": paging, "split": split}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -2210,7 +2210,10 @@ private:
     uint32_t paced_pieces_last  = 0;
     double   paced_wait_us_last = 0.0;
     // G22: queue a layer for the feed worker (the historical rule; with paced copies or a CPU leg a layer that is already queued is not queued twice)
-    void af_push(int il);
+    // next_sweep: the bank belongs to the sweep after the running one (it is served after the running sweep's banks)
+    void af_push(int il, bool next_sweep = false);
+    // a new sweep starts: what was queued for the next one belongs to the running one now
+    void af_new_sweep();
     // G22: wait until the feed worker has nothing queued and nothing in flight (before the slots are torn down or reused for another purpose)
     void af_wait_idle();
     // pick the next executed logical layer after il (empty exec_layers = il+1)
