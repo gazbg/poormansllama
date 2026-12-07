@@ -25,7 +25,8 @@ Order follows the goal charter: prefill speed first. "PP" = prefill (prompt proc
 | 9 | Pool hands out committed slots instead of committing and releasing pages | decode, model larger than RAM | 5-10% of token time on Laguna | large | pool, 3 |
 | 10 | Predicted read-ahead into the pool, demand reads first | decode, model larger than RAM | unknown; the same idea on the file mapping gave +9% | large | pool, 5 |
 
-Cheapest first step: ideas 1 and 2 are environment flags, so a few A B B A prefill runs on Qwen4 settle both.
+Ideas 1 and 2 were run on 2026-12-07 (results in `../qwen4-layer-major.md`): both confirmed; together (reuse + 16 MiB pieces)
+the prefill is 43-76% faster than base from 2k to 24k tokens, with identical tokens under a frozen cache.
 
 ## Checked against code and logs by the consolidating session
 

@@ -28,7 +28,7 @@ risk tail.
 ## 2026-12-05 (llama.cpp synced to upstream b13010 for Qwen4)
 
 Record: `docs/plans/upstream-sync-plan.md` section 10 (decisions, gates, untested areas).
-Qwen4 `--hybrid-moe --lm-prefill` (`qwen4-layer-major.md`): 64 t/s (48 at 250k), no disk reads; fixed swap (12-06) 29 ms/token, pre-fix 42, T 15.6: do not use.
+Qwen4 (`qwen4-layer-major.md`): 64 t/s (48 at 250k), no disk reads; swap: do not use. PP +43..76% with `LLAMA_LM_REUSE_RESIDENT=1 --lm-prefill-copy-piece 16`.
 
 ## 2026-12-04 (exclusive RAM/VRAM expert tiers: replay, probe, engine swap)
 

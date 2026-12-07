@@ -304,3 +304,45 @@ is a control, not certified evidence).
   pass), which are not built.
 - Not measured: longer sessions (whether the decode reads reach zero once the pool is full), a smaller-RAM machine, more than 2
   measured requests per arm (the decode times of the two arms do not overlap, but the noise floor of this pair is not known).
+
+### Paced bank copies and card-to-card reuse in the layer-major pass (2026-12-07)
+
+Ideas 1 and 2 of `perf-ideas/README.md`, run on the build of `5ae1f491`. Both are existing switches: no code was changed.
+"Reuse" = `LLAMA_LM_REUSE_RESIDENT=1`: experts the hybrid cache already holds are copied inside the card instead of over PCIe.
+"Pacing" = `LLAMA_LM_COPY_PIECE_MIB` (or `--lm-prefill-copy-piece`), window 2: banks are copied in pieces, so a layer's small input
+copy is not queued behind the whole next bank. Pacing is off by default for Qwen models.
+
+Harness `tools/hybrid-tier/pp_flag_arms.py`. Server: `-c 32768 -np 1 -fa on --swa-full --ctx-checkpoints 0 --cache-ram 0
+--hybrid-moe -fitt 1024 --lm-prefill --lm-prefill-prearm off`. Fixed token prompts, every request processes the whole prompt, 32
+generated tokens, one warm-up and 3 measured requests per length and session, 2 sessions per arm in mirrored order. Rule set before
+the runs: faster = pooled median at least 5% below base and both session medians below both of base's.
+
+Cause seen in a per-layer trace (`qwen4-ppflags-smoke`, base): on the 10 attention layers (3, 7, 11, ...) the first piece takes
+about 67 ms against about 8 ms elsewhere (with pacing 64: about 20 ms). Separately, the base pass waits for banks to arrive: about
+1.7 s per pass at 4k to 16k tokens. That wait (load plus slot wait of the pass line, median) is 1.5 / 0.36 / 0.04 s at 4k / 10k /
+16k with pacing 16, 0.04 s at all three with reuse alone, and 0.58 / 0 / 0 s with both. So short prompts are limited by the bytes
+over PCIe, which reuse cuts (14.5 of 32.6 GiB per sweep move inside the card, 114 of 256 experts per layer), and long ones by the
+stall, which pacing removes.
+
+Prompt time in seconds (pooled median of 6). The first five columns are `qwen4-ppflags-ab`; the last is `qwen4-ppflags-r16`, whose
+own base and reuse + 64 arms repeat `qwen4-ppflags-ab` within 1%.
+
+| tokens | base | pacing 64 | pacing 16 | reuse | reuse + 64 | reuse + 16 | reuse + 16 vs base, tok/s |
+|---|---|---|---|---|---|---|---|
+| 2,000 | 3.23 | 2.93 | 2.98 | 2.28 | 1.95 | 1.96 | +65% |
+| 4,000 | 3.58 | 2.94 | 2.97 | 2.57 | 2.12 | 2.03 | +76% |
+| 10,000 | 4.73 | 3.33 | 3.21 | 3.70 | 3.08 | 2.88 | +65% |
+| 16,000 | 6.02 | 4.49 | 4.30 | 5.03 | 4.47 | 4.21 | +43% |
+| 24,000 (2 passes) | 10.28 | 7.51 | 7.30 | 8.28 | 7.04 | 6.56 | +56% |
+
+- Every flag arm is "faster" than base at every length by the rule. Reuse + 16 MiB is the fastest or equal-fastest; against
+  reuse + 64 it is 4-8% faster from 4k up with no overlap of session medians.
+- Decode speed (31-34 ms/token) and the lowest free VRAM (1.7-1.8 GiB) are the same in all arms.
+- Bytes: with the expert cache frozen (`--hybrid-moe-frozen --hybrid-moe-slots 96`, deterministic decode) base, pacing 16, pacing 64,
+  reuse and reuse + 64 give identical tokens and identical first-token logprob at 4k and 16k (`qwen4-ppflags-exact`), and base and
+  reuse + 16 at 4k, 16k and 24k (`qwen4-ppflags-exact-r16`). With the normal cache the 16k and 24k texts split into more than one
+  variant inside the base arm itself (near ties), and every flag-arm request equals one of base's.
+- All five verdicts PASS with the provenance gate complete.
+- How to use (opt-in, no default changed): `LLAMA_LM_REUSE_RESIDENT=1` plus `--lm-prefill-copy-piece 16`.
+- Not tested: `-c` above 32k or less free VRAM (fewer cache slots mean less reuse), `-fitt` other than 1024, default context
+  checkpoints and prefill pre-arming, `-np` above 1, other models, another machine.
