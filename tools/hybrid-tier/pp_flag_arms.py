@@ -10,6 +10,10 @@ table: pooled and per-session medians of the prompt time per length and arm, aga
 Decision rule (set before the runs): an arm is FASTER at a length when its pooled median prompt time is at least 5% below arm A's
 AND both of its session medians are below both of A's; SLOWER is the mirror; anything else is "no difference seen".
 
+Defaults are the owner's usual settings: q8_0 KV (--kv) and -fitt 32 (--fitt). The sessions recorded on 2026-12-07
+(docs/plans/qwen4-layer-major.md) used --kv f16 --fitt 1024 (and --swa-full, which Qwen4 ignores). --ctx-checkpoints 0 and --lm-prefill-prearm off keep one pass per
+request and no idle work; they are measurement settings.
+
 The GPU work must run under tools/with-gpu-lock.ps1; this script does not take the lock itself.
 """
 import argparse
@@ -101,7 +105,7 @@ def run(a):
         env = dict(ARMS[arm], LLAMA_LM_LOG="1", LLAMA_MOE_HYBRID_LOG=os.path.join(d, "hybrid.jsonl"))
         if a.trace:
             env["LLAMA_LM_LAYER_TRACE"] = "1"
-        args = ["-m", a.model, "-c", str(a.ctx), "-np", "1", "-fa", "on", "--swa-full", "--ctx-checkpoints", "0", "--cache-ram", "0",
+        args = ["-m", a.model, "-c", str(a.ctx), "-np", "1", "-fa", "on", "-ctk", a.kv, "-ctv", a.kv, "--ctx-checkpoints", "0", "--cache-ram", "0",
                 "--hybrid-moe", "-fitt", str(a.fitt), "--lm-prefill", "--lm-prefill-prearm", "off"]
         args += a.server_args.split()
         srv = Server({"exe": os.path.abspath(a.exe), "args": args, "env": env}, d, a.port)
@@ -210,7 +214,8 @@ def main():
     r.add_argument("--requests", type=int, default=3, help="measured requests per length, after one warm-up")
     r.add_argument("--tokens", type=int, default=32)
     r.add_argument("--ctx", type=int, default=32768)
-    r.add_argument("--fitt", type=int, default=1024)
+    r.add_argument("--fitt", type=int, default=32, help="MiB of VRAM left free")
+    r.add_argument("--kv", default="q8_0", help="KV cache type for -ctk and -ctv")
     r.add_argument("--port", type=int, default=18091)
     r.add_argument("--pause", type=float, default=1.0, help="idle seconds between requests")
     r.add_argument("--trace", action="store_true", help="also LLAMA_LM_LAYER_TRACE=1 (per-layer lines)")

@@ -344,5 +344,10 @@ own base and reuse + 64 arms repeat `qwen4-ppflags-ab` within 1%.
   variant inside the base arm itself (near ties), and every flag-arm request equals one of base's.
 - All five verdicts PASS with the provenance gate complete.
 - How to use (opt-in, no default changed): `LLAMA_LM_REUSE_RESIDENT=1` plus `--lm-prefill-copy-piece 16`.
+- These runs are NOT at the owner's usual settings (q8_0 KV, `-fitt 32`): they used f16 KV and `-fitt 1024`. Not measured there.
+- Why the other test flags: `--ctx-checkpoints 0` keeps one pass per prompt (with default checkpoints the `4 + ubatch` tail is a
+  second pass, see the rate table above); `--lm-prefill-prearm off` stops the idle preparation from adding work between requests;
+  `--cache-ram 0` and `cache_prompt false` make every request process the whole prompt; `--swa-full` does nothing here (the server
+  logs that this model does not support it). These are measurement settings, not a recommended command.
 - Not tested: `-c` above 32k or less free VRAM (fewer cache slots mean less reuse), `-fitt` other than 1024, default context
   checkpoints and prefill pre-arming, `-np` above 1, other models, another machine.
