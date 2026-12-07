@@ -33,6 +33,8 @@ risk tail.
   Limits: qwen35moe only; draft on and off differ by up to 0.9 nats (first-token top-5), with and without the pass (replay against plain graphs).
 * **Open: the layer-major pass no longer agrees with the ordinary path on this card** (draft off, 512-token chunks both, 4,094 tokens): top token p 0.81 against 0.99, the second 36x more likely. The 2 December build agrees (0.99 / 0.99; one
   prompt). Same bytes with and without the fix above. Not root-caused: eight engine commits lie between the two builds, the b13010 sync among them.
+* Merged main `291203ed` (clean build): 42 of those requests and a five-turn two-GPU session bit-identical to before; the new sweep carry-over / wrap-around with MTP is bit-identical on and off, and a prompt cut into four passes
+  equals one pass. The gap is unchanged. A cut whose last piece is under `--lm-prefill-min` sends that piece down the ordinary path: the first token moved by 2.2 nats (one prompt).
 * `--lm-prefill-attn-int8` has no effect since the sync (the server warns).
 * H126/H127 measured with MTP off: see `docs/plans/gtx1070-moe-mtp-optimization.md`. Deep rule unchanged.
 
