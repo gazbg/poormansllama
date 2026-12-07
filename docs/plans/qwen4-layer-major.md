@@ -387,11 +387,13 @@ Build: `build/llama-seam` (this tree plus the changes below). Owner settings in 
   | 900 | 3.93 | 3.14 | 2.57 |
 
 - Exactness, frozen cache (96 slots), prompts of 400 / 4k / 20k / 40k tokens: from 4k up the new defaults, with and without
-  `--hybrid-moe-pool`, give the same tokens and first-token logprobs as the old settings (distance 0.0000). At 400 tokens the CPU
+  `--hybrid-moe-pool`, give the same tokens and first-token logprobs as with card reuse, pacing and CPU experts off (distance
+  0.0000). At 400 tokens the CPU
   path differs by CPU-against-GPU rounding (0.11 nats at the first token), which is the path hybrid decode already uses for misses.
 - 10-turn agentic replay (`tools/server-fixtures/agentic-A.json`, tool results of 0.5k to 20k tokens, 3 s think time, two sessions
-  per arm), total request wall time: old settings 61.0 / 60.3 s, new defaults 46.3 / 46.3 s (24% less), new defaults plus
-  `--hybrid-moe-pool` 41.0 / 40.8 s (33% less). Every turn processed the same prompt tokens in all arms. The pool resizes the
+  per arm), total request wall time: old settings (card reuse and 16 MiB paced copies already on, pass from 1,024 tokens, card
+  copy below) 61.0 / 60.3 s, new defaults 46.3 / 46.3 s (24% less), new defaults plus
+  `--hybrid-moe-pool` 41.0 / 40.8 s (33% less). The 24% is therefore the short-batch change alone. Every turn processed the same prompt tokens in all arms. The pool resizes the
   expert cache by mapping memory instead of reallocating it (the regrow after a pass was ~0.7 s); with
   `LLAMA_MOE_HYBRID_RESIZE_VERIFY=1` 94,040 slot read-backs showed 0 differing banks.
 - Not tested: other models, `-np` above 1, long generations (the regrow and the pool matter less there), another machine, the pool
