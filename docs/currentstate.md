@@ -25,6 +25,10 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-08 (Qwen4 on two GTX 1070, Linux)
+
+* Runs on one or two cards (`run-server-qwen4.sh`). Fixed: two-instance load, HTTP 500 at 100k and 177k, slowdown with depth. Details: `docs/plans/qwen4-layer-major.md`.
+
 ## 2026-12-07 (H126 re-run, H127; MTP with `--lm-prefill` fixed; open pass accuracy gap)
 
 * **Fixed: `--lm-prefill` with MTP aborted since b13010** (`delta-net-base.cpp:154`): the pass switched rollback off (`n_rs_seq` = 0) but not the new `rs_replay`. A replay context now keeps `n_rs_seq` in the pass, each chunk keeps its own

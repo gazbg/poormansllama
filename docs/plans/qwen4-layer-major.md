@@ -433,3 +433,96 @@ settings `-c 262144 -np 1 -ctk q8_0 -ctv q8_0 --hybrid-moe --hybrid-moe-pool -fi
   decode shape (65,536 keys, one query) takes 22.2 us old and 22.3 us new.
 - Not tested: Vulkan and Metal builds (not compiled), `-np` above 1, another machine. Other models that use the indexer pass the
   f16 mask as before.
+
+## Two GTX 1070, Linux (2026-12-08)
+
+Owner goal: "make the qwen4 run on the current machine with gtx 1070, this includes the support of the 2 GPUs for parallel
+requests". Machine: 2x GTX 1070 8 GiB, i7-4770K, 30 GiB RAM, CUDA 12.8; build `build/llama-qwen4` (`llama-server`, arch 61).
+Model `Qwen4-35B-A3B-UD-Q3_K_XL`, 28.75 GiB: expert banks 15.45, PLE table 10.73, the rest 2.6. Harness
+`tools/pascal/qwen4_check.py` (results in `build/pascal/qwen4/<label>/`); start script `run-server-qwen4.sh`.
+
+Fixed:
+
+1. `--gpu-instances 2` failed at load: `moe_hybrid: host range registration failed (16139685888 bytes): out of memory`. The PLE
+   table is above 4 GiB, so it is read lazily, and any lazy tensor switched the shared mapping off: instance 2 mapped the files
+   again and tried to page-lock a second copy of the experts. The mapping is now shared with lazy tensors too
+   (`llama-model-loader.cpp`; Linux only, no change without `--gpu-instances`).
+2. Two prompts of 100k tokens at once, flags `-c 262144 -np 1 -ctk q8_0 -ctv q8_0 -fa on --hybrid-moe -fitt 32 --lm-prefill
+   --gpu-instances 2`, failed with HTTP 500 `Compute error` (label `inst-deep`). A pass kept for the next batch is not checked
+   for room again, and the QSA mask grows with the depth. qwen4exp no longer keeps pass resources between batches (their gain on
+   this model was 0.3-2%, above). For every model: the KV rows of this and the next batch are now committed before the expert
+   cache is held for card-to-card copies (the commit could not shrink the cache), and a failed commit drops the keep.
+
+Script flags = recipe R7 without the vision file: `-fitt 16`, `--hybrid-moe-prefill-ubatch 0`, `--lm-prefill-free-sched`,
+`-b 32768 --lm-prefill-segment 16384`, `--lm-prefill-prearm always`, `--lm-prefill-ckpt-chunk 24` and the rest as written there.
+
+| check | result |
+|---|---|
+| one card, `--cpu-moe`, 2k prompt | answers right; prefill 177-187 tok/s, decode about 14.5 tok/s |
+| the same, ordinary against `--lm-prefill`, chunk 512, `--ctx-checkpoints 0` | top-1 equal, first token within 0.038 nats, 24 tokens equal, needle right; prefill 583-604 against 177-187 tok/s |
+| `test-backend-ops` on CUDA0: indexer, top-k, DeltaNet, hyper-connection and this file's matmul types | all pass (1,205 cases) |
+| two cards, script flags: chat, two four-turn conversations at once (12k first prompt, last question edited) | all answers right; every later turn reused its cache (`turns-final`) |
+| two cards, script flags, two 101k prompts at once | both right; 202 and 220 tok/s, 502 s (`r7-deep-final`) |
+| two cards, the default flags of fix 2, the same prompts | both right; 153 tok/s (`inst-deep-fix2`) |
+| `run-server-qwen4.sh` with `GPUS=0,1` and `GPUS=0` | two / one instance, chat answers right, no error lines |
+| Apex-35B Q5_K_M, pass keep on against `LLAMA_LM_WRAP=0`, frozen cache | 7 keeps; 24 tokens and logprobs bit-identical, needle right |
+| the four R7 environment switches (`LLAMA_FATTN_*`, `LLAMA_CUDA_INPUT_BATCH`), warm cache | no effect: bit-identical output, speeds within 1%; not set in the script |
+
+Memory with the script flags: 7.8 GiB of each card at most, server resident set about 25 GiB (mostly the mapped model, under
+2.7 GiB private), 25 GiB of RAM still counted available.
+
+### Long prompts (2026-12-08)
+
+Before: the 32k batches of a 101k prompt ran at 439, 225 and 151 tok/s; past about 131k the pass did not fit and the batch took
+the ordinary path (243k prompt: 146 tok/s, 28 batches declined); with the 2,048-token chunk a follow-up at 177k failed with
+HTTP 500 `failed to allocate compute pp buffers`.
+
+Changes:
+
+1. `LLAMA_FATTN_PASCAL_SPARSE=1` (the script sets it; off by default). QSA keeps 2,048 keys per token, but the CUDA code read
+   them that way only from Turing on. Without tensor cores the tile kernel (prompt batches) and the packed decode kernel now
+   read the selected keys instead of scanning the history (`ggml-cuda/fattn*.cu*`).
+2. The HTTP 500: a refused pass grew the expert cache back at once, into the memory the context's compute buffers had just
+   given up for the attempt, and their reservation then failed. The cache now grows back at the first small decode
+   (`llama-hybrid-api.cpp`; every model with `--hybrid-moe --lm-prefill`).
+3. qwen4exp sizes a pass from the history length: the QSA mask, the indexer scores and the f16 copy of one layer's K/V grow
+   with it. A pass that does not fit is retried smaller: slab segment 8192 first (the slab is 1 GiB at 16,384 tokens), then
+   chunks of 1024, 512 and 256 (`llama-lm-prefill.cpp`).
+4. The script passes `--fattn-head-tile` (half the f16 copy; 621 and 592 tok/s for the first two 32k batches against 616 and
+   567 without). One pass slot instead of two is about 8% slower, so it keeps two.
+
+| check (script flags) | before | after |
+|---|---|---|
+| 100k prompt, one card | 220 tok/s | 554 and 560 tok/s (two runs, item 1 only) |
+| two 101k prompts at once, two cards | 202 and 220 tok/s | 565 and 559 tok/s (item 1 only) |
+| 236k prompt, one card | 146 tok/s (243k) | 464 tok/s; 32k batches at 618, 565, 535, 507, 450, 382, 362 |
+| turns of 1.9k-10.9k new tokens at 236k-254k | past 237k: 75-79 tok/s (items 1-4 without chunks of 256) | 252-284 tok/s, 7-38 s a turn, answers right (`follow228-fix2`) |
+| `test-backend-ops`, sparse FLASH_ATTN_EXT cases: gather off / on, packed decode kernel off, head tile | | 66/66 each |
+| gather on against off, probes of 2k-36k | | differences of the size of a 1e-6 epsilon change; 1,120 attention calls, none selects more than the capacity |
+| two agent sessions at once on two cards, to 245k and 248k, 25 min (`agent2-fix`) | | 91 turns, all 14 recall turns list every code word, no error lines; GPU 7.8 GiB each, server RSS 27.3 GiB (5.4 private) |
+
+The narrower chunks are a different batch shape, as the ordinary path they replace is (`-ub 512`); their outputs were checked
+by the code-word answers only. In the agent sessions two passes took 20 and 31 MiB more than estimated (the margin is 176 MiB;
+the next estimates add the excess).
+
+| agent sessions, median by depth | 0-100k | 100k-200k | 200k-248k |
+|---|---|---|---|
+| prompt, turns of 2,000+ new tokens (tok/s) | 437 | 367 | 292 |
+| prompt time, turns under 1,100 new tokens (s) | 6.6 | 6.9 | 4.8 |
+| decode (tok/s) | 23.4 | 16.9 | 14.8 |
+
+Still slow:
+
+- Small turns. With two instances the pass starts at 1,024 tokens, and a 1,030-token batch took 8 s on the ordinary path while a
+  1,069-token pass took 3.8 s at 220k. A lower `--lm-prefill-min` was not measured.
+- Decode falls with depth (table). Not investigated.
+
+Observed:
+
+- With the default flags, `hybrid-moe: prefill window: reserving -ub 2048 failed` appears as an error line at depth; the window
+  switches itself off and the request goes on. The script turns the window off.
+- The first requests after a cold start are slower (the model is read from disk): 550 against 745 tok/s on a 3.6k prompt.
+
+Not tested: vision, MTP, `--hybrid-moe-pool`, hours of use, host ctest, memcheck.
+With `--gpu-instances` the Qwen4 short-batch defaults (experts on the CPU below 700 tokens, pass from 700) are not applied
+(`server-context.cpp`); the pass starts at 1,024 tokens, and which is faster on this CPU was not measured.
