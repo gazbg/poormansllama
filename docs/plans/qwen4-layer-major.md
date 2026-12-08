@@ -436,6 +436,8 @@ settings `-c 262144 -np 1 -ctk q8_0 -ctv q8_0 --hybrid-moe --hybrid-moe-pool -fi
 
 ## Two GTX 1070, Linux (2026-12-08)
 
+Commit: `d6969522` (fixes), `ef11da39` (start script, check tool, notes).
+
 Owner goal: "make the qwen4 run on the current machine with gtx 1070, this includes the support of the 2 GPUs for parallel
 requests". Machine: 2x GTX 1070 8 GiB, i7-4770K, 30 GiB RAM, CUDA 12.8; build `build/llama-qwen4` (`llama-server`, arch 61).
 Model `Qwen4-35B-A3B-UD-Q3_K_XL`, 28.75 GiB: expert banks 15.45, PLE table 10.73, the rest 2.6. Harness
