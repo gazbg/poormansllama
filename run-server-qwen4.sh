@@ -28,10 +28,17 @@ export CUDA_VISIBLE_DEVICES="$GPUS"
 export LLAMA_FATTN_PASCAL_SPARSE="${LLAMA_FATTN_PASCAL_SPARSE:-1}"
 
 INSTANCES=()
-case "$GPUS" in *,*) INSTANCES=(--gpu-instances 2) ;; esac
+# short turns. Two cards: the pass starts at 400 new tokens (the ordinary path is slower from about there), the tail batch behind the last context
+# checkpoint is 4 tokens (24 tokens cost about 0.7 s more on this CPU) and the pass is prepared in idle time only when the last requests used it.
+# One card keeps the earlier values: the others were not measured there.
+SHORT=(--lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always)
+case "$GPUS" in *,*)
+    INSTANCES=(--gpu-instances 2)
+    SHORT=(--lm-prefill-min 400 --lm-prefill-ckpt-chunk 4 --lm-prefill-prearm auto) ;;
+esac
 
 mkdir -p "$(dirname "$LOG")"
 "$EXE" -m "$MODEL" --host "$HOST" --port "$PORT" -n "$MAX_TOKENS" -c "$CTX" -ctk q8_0 -ctv q8_0 -fa on -np 1 \
     --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --hybrid-moe-slow-ms 10000 --hybrid-moe-lean-stall-ms 10000 \
-    --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-ckpt-chunk 24 --lm-prefill-free-sched --lm-prefill-prearm always \
+    --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-free-sched "${SHORT[@]}" \
     --fattn-head-tile -b 32768 -ub 512 -lv 4 "${INSTANCES[@]}" "$@" 2>&1 | tee "$LOG"

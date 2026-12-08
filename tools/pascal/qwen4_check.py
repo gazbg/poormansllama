@@ -15,6 +15,9 @@ Tests (run in the order given, one server for all):
               question (a rollback). Answers must be right and every later turn must reuse the cache
   agent:K     K long agent-like sessions at once, thinking on: tool-output-sized turns until --agent-depth tokens or --agent-minutes.
               Every sixth turn asks for all code words given so far; a turn that reprocesses more than the last exchange is counted
+  small:K     K histories (one per instance): short turns of --small-sizes new tokens, first one session alone, then all at once, at each
+              depth of --small-depths. Each turn also re-reads a ~100-token reply (as after a thinking block) and decodes 64 tokens.
+              After each depth every session must give the code word of its first document (the answer is started for it)
 Writes build/pascal/qwen4/NAME/{results.json,server.log}. Exit status 1 when a check fails or the log has an error line.
 """
 import argparse, json, os, re, shlex, signal, subprocess, sys, threading, time, urllib.request
@@ -54,6 +57,8 @@ ap.add_argument("--env", action="append", default=[])
 ap.add_argument("--par-tokens", type=int, default=6000)
 ap.add_argument("--agent-depth", type=int, default=235000)
 ap.add_argument("--agent-minutes", type=float, default=60)
+ap.add_argument("--small-depths", default="20000,150000")
+ap.add_argument("--small-sizes", default="150,350,600,850,1100")
 ap.add_argument("--port", type=int, default=8197)
 ap.add_argument("--timeout", type=int, default=3600)
 ap.add_argument("--compare", nargs=2, metavar=("A", "B"))
@@ -239,6 +244,70 @@ def agent(k, rows):
         time.sleep(2)
 
 
+def small_turn(k, msgs, code, size, offset, max_tokens=64):
+    # the reply is not what the server generated, so it is read again, from the checkpoint at the end of the last prompt
+    msgs.append({"role": "assistant", "content": "I looked at that. " + doc(90, offset=offset + 3000)})
+    msgs.append({"role": "user", "content": "Tool output:\n" + doc(max(20, size - 30), offset=offset) + "\n\nWhat is the vault code word from the first document? Reply with the code word only."})
+    s = time.time()
+    r = post("/v1/chat/completions", {"messages": msgs, "max_tokens": max_tokens, "temperature": 0, "ignore_eos": True, "chat_template_kwargs": {"enable_thinking": False}})
+    wall = time.time() - s
+    text = r["choices"][0]["message"].get("content") or ""
+    t = r.get("timings", {})
+    # "answered" is information only: the model often copies the fixed replies above ("I looked at that. ...") instead, also from an empty cache
+    return {"i": k, "size": size, "answered": code in text, "answer": text[:60], "wall_s": round(wall, 2), "prompt_ms": round(t.get("prompt_ms") or 0), "tg_ms": round(t.get("predicted_ms") or 0), **timing(r)}
+
+
+def small(n_sessions):
+    sizes = [int(x) for x in a.small_sizes.split(",")]
+    depths = [int(x) for x in a.small_depths.split(",")]
+    hist = [([], CODES[k % len(CODES)]) for k in range(n_sessions)]
+    have, turn = 0, [0] * n_sessions
+
+    def together(fn, ks):
+        threads = [threading.Thread(target=fn, args=(k,)) for k in ks]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    def one(k, size, phase, mode):
+        msgs, code = hist[k]
+        turn[k] += 1
+        row = small_turn(k, msgs, code, size, offset=300000 + 90000 * k + 5000 * turn[k])
+        results.append({"test": "small", "depth": phase, "mode": mode, **row})
+        print(f"small[{k}] depth {phase:6d} {mode:5s} size {size:5d} new {row['prompt_n']:5d} cached {row['cache_n']:6d} "
+              f"prompt {row['prompt_ms'] / 1000:5.1f} s, 64 tokens {row['tg_ms'] / 1000:4.1f} s, turn {row['wall_s']:5.1f} s", flush=True)
+
+    for depth in depths:
+        def grow(k):
+            msgs, code = hist[k]
+            if not msgs:
+                msgs.append({"role": "user", "content": needle_prompt(depth, k, code)[0]})
+            else:
+                msgs.append({"role": "user", "content": "Here is another file:\n\n" + doc(depth - have, offset=120000 + 150000 * k) + "\n\nWhat is the vault code word from the first document? Reply with the code word only."})
+            r, text = ask(msgs)
+            msgs.append({"role": "assistant", "content": text})
+            msgs.append({"role": "user", "content": "Thanks. Wait for the next tool output."})
+            r, text = ask(msgs)
+
+        together(grow, range(n_sessions))
+        have = depth
+        for size in sizes[:1] + sizes:     # the first one warms up and is marked as such
+            time.sleep(3)
+            one(0, size, depth, "warm" if turn[0] == 0 or results[-1].get("depth") != depth else "solo")
+        for size in sizes:
+            time.sleep(3)
+            together(lambda k: one(k, size, depth, "pair"), range(n_sessions))
+        for k, (msgs, code) in enumerate(hist):     # not part of the history that is kept
+            r, text = ask(msgs + [{"role": "assistant", "content": "I looked at that."}, {"role": "user", "content": "What is the vault code word from the first document?"},
+                                  {"role": "assistant", "content": "The vault code word from the first document is"}])
+            ok = code in text
+            results.append({"test": "small-check", "i": k, "depth": depth, "ok": ok, "answer": text[:80], **timing(r)})
+            print(f"small[{k}] depth {depth:6d} check {'ok ' if ok else 'BAD'} {text.strip()[:30]!r}  new {results[-1]['prompt_n']}, cached {results[-1]['cache_n']}", flush=True)
+            if not ok:
+                failures.append(f"small[{k}] depth {depth}: code word {code} missing from {text[:80]!r}")
+
+
 def needle_prompt(n_tokens, k, code=None):
     text = doc(n_tokens, offset=k * 9000)
     cut = text.find("\n", int(len(text) * (0.2 + 0.1 * (k % 5))))
@@ -373,6 +442,8 @@ try:
                 bad = [row["turn"] for row in conv if row["missing"]]
                 if bad:
                     failures.append(f"agent[{i}]: code words missing at turns {bad}")
+        elif name == "small":
+            small(int(arg))
         else:
             failures.append(f"unknown test {test}")
 except Exception as e:
