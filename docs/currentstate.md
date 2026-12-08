@@ -28,6 +28,7 @@ risk tail.
 ## 2026-12-08 (Qwen4 on two GTX 1070, Linux)
 
 * Runs on one or two cards (`run-server-qwen4.sh`). Fixed: two-instance load, HTTP 500 at 100k and 177k, slowdown with depth. Details: `docs/plans/qwen4-layer-major.md`.
+* Setup wizard lists Qwen4 (SDD D36); its three builds are not run, `setup.ps1` not run.
 
 ## 2026-12-07 (H126 re-run, H127; MTP with `--lm-prefill` fixed; open pass accuracy gap)
 

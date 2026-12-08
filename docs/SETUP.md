@@ -57,7 +57,7 @@ Run the wizard from outside a checkout and it clones the repository itself
    and tells you; the flag-capability check below then decides which rows the
    resulting binary can run.
 3. **Settings (asked BEFORE anything heavy runs)** — model + quant
-   (qwen38 / qwen36 / flint / apex35, each in its default quant or an alt build: `q5k_xl`, `q8k_xl`, and for apex35 `q5k_m`,
+   (qwen38 / qwen36 / flint / apex35 / qwen4, each in its default quant or an alt build: `q5k_xl`, `q8k_xl`, for apex35 `q5k_m`, for qwen4 `q4k_xl`, `iq4_xs`,
    via `-Quant`/`--quant`), the local model path (other `*.gguf` files in the
    directory are offered), a disk-space check, the VRAM target, and the
    context. **An unmeasured model/VRAM/context combination is refused HERE
@@ -88,8 +88,8 @@ Run the wizard from outside a checkout and it clones the repository itself
 ## Models (SDD table D7/D13/D19)
 
 Flat (model, quant) table; `-Model` picks the model, `-Quant`/`--quant`
-(`q4k_m`, `q5k_xl`, `q8k_xl`; apex35: `q5k_m`) picks the quant (default = the model's
-default entry), and numeric picks `1-7` address the rows directly:
+(`q4k_m`, `q5k_xl`, `q8k_xl`; apex35: `q5k_m`; qwen4: `q4k_m`, `q4k_xl`, `iq4_xs`) picks the quant (default = the model's
+default entry), and numeric picks `1-10` address the rows directly:
 
 | #  | key    | quant       | Hugging Face repo            | file                                | size    | type        |
 |----|--------|-------------|------------------------------|-------------------------------------|---------|-------------|
@@ -100,6 +100,11 @@ default entry), and numeric picks `1-7` address the rows directly:
 | 5  | qwen36 | q5k_xl (alt)| unsloth/Qwen3.6-35B-A3B-GGUF | Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf     | 24.7 GiB| MoE (A3B)   |
 | 6  | qwen36 | q8k_xl (alt, MTP)| unsloth/Qwen3.6-35B-A3B-MTP-GGUF | Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf | 36.4 GiB| MoE (A3B) + MTP head |
 | 7  | apex35 | q5k_m (def) | Apexintelligence-AI/Apex-35B-V1.0-GGUF | Apex-35B-V1.0-Q5_K_M.gguf   | 23.6 GiB| MoE (qwen35moe) + MTP head |
+| 8  | qwen4  | q4k_m (def) | unsloth/Qwen4-35B-A3B-GGUF   | UD-Q4_K_M/ (2 files)                | 32.8 GiB| MoE (qwen4exp) |
+| 9  | qwen4  | q4k_xl (alt)| unsloth/Qwen4-35B-A3B-GGUF   | UD-Q4_K_XL/ (2 files)               | 33.8 GiB| MoE (qwen4exp) |
+| 10 | qwen4  | iq4_xs (alt)| unsloth/Qwen4-35B-A3B-GGUF   | UD-IQ4_XS/ (2 files)                | 29.8 GiB| MoE (qwen4exp) |
+
+A Qwen4 build is split into two files; both are downloaded into `models/qwen4/<build>/` and the server is given the first.
 
 Recipe rows are keyed on the MODEL only (their flags do not depend on the
 quant) and were measured on the default entries; picking an alt quant prints
@@ -123,9 +128,13 @@ file (e.g. a different quant); the recipe is still chosen by `-Model`.
 | R8  | qwen36 | 16g  | 262k | RTX 5090 Laptop 24 GiB (q4k_m, G42)  | TG 3.0-3.7x stock, PP 3.65-4.11x stock (USAGE.md) |
 | R9  | apex35 | full | 262k | RTX 5090 Laptop 24 GiB (measured on Apex Q5_K_S, not on q5k_m) | TG ~100-110 tok/s, PP ~3,900 t/s at 20.7k (2026-11-09, Windows); 16g is refused (exit 3); 8g uses the shared MoE profile R7 (D24) |
 | R7 (shared) | apex35 | 8g | 262k | 8 GiB card (q5k_m, Apex-35B-V1.0-Q5_K_M.gguf) | PP 537.42 t/s on a 51,885-token prompt (96.5 s), TG 30.88 t/s over 1,400 tokens (32.39 ms per token) (owner log, 2026-11-09, Linux; card model not recorded) |
+| R10 | qwen4  | 8g   | 262k | 2 x GTX 1070 8 GiB, Linux (measured on UD-Q3_K_XL, none of the offered builds) | prefill 554-560 t/s at 100k, decode 23 t/s up to 100k and 15 t/s past 200k |
+| R11 | qwen4  | full | 262k | RTX 5090 Laptop 24 GiB, Windows (measured on UD-Q8_K_XL, none of the offered builds) | 10-turn agent replay 46.3 s |
+
+**Qwen4 (D36)** has rows of its own and never takes the shared 8g profile; `16g` and `128k` are refused. None of the three offered builds has been run: read the two rows as the closest measured settings. The builds are 30-34 GiB and the experts and the embedding table stay in system RAM, so use a machine with more RAM than the file size (the wizard warns otherwise).
 
 **8g is one profile for every MoE model (D24).** At the `8g` target, 262k, a MoE
-model (qwen36, flint, apex35, and any added later) takes R7 whatever its name
+model (qwen36, flint, apex35, and any added later without a row of its own: qwen4 has R10) takes R7 whatever its name
 and whether or not it has its own benchmark; the wizard prints a warning that
 R7's numbers were measured on qwen36 (GTX 1070); for apex35 q5k_m the wizard also
 prints the owner's own run of that model through R7 (table above). `full` and `16g` keep their
@@ -167,7 +176,7 @@ loudly on unknown options.
 | context                    | -Context       | --context             |
 | port / bind                | -Port, -Bind   | --port, --host        |
 | CUDA device (R5/R6/R7)     | -Device        | --device              |
-| several cards (8g profile R7, Linux only) | (not available) | --gpus 0,1 or all |
+| several cards (8g profiles R7 and R10, Linux only) | (not available) | --gpus 0,1 or all |
 | model dir / explicit file  | -ModelDir, -ModelFile | --model-dir, --model-file |
 | vision (every model but flint) | -NoVision, -MmprojFile | --no-vision, --mmproj-file |
 | clone target / branch / url| -CloneDir, -Branch, -RepoUrl | --clone-dir, --branch, --repo-url |
@@ -262,7 +271,7 @@ No: the current `run-server.*` is moved to `run-server.last.*` first.
 
 On a machine with two or more NVIDIA cards, `setup.sh` (interactive) lists them with the memory that is free right now and marks the cards that have room for the chosen profile (96% of the card size the row was measured on: 7,864 MiB free for `8g`). Pick one number for one card (`--device CUDAn`, as before), or several numbers (`0 1`) or `all` for one server instance per card inside the one server process (`--gpu-instances N`; each card has its own context window, `-np` counts per instance). The same choice without the menu: `--gpus 0,1` (or `all`); `--device N` keeps meaning one card; a non-interactive run without either keeps the automatic single-card pick. For several cards the script also exports `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES=<the cards>`, so the numbers are the ones `nvidia-smi` shows.
 
-Several cards are offered for the 8g profile (R7) only: that is the configuration measured with two GTX 1070. The server build must have `--gpu-instances` (pull request 34 of this repository); the wizard checks the row's flags against the built binary. `setup.ps1` (Windows) has no multi-card choice: the shared model mapping that the instances rely on is Linux-only for now.
+Several cards are offered for the 8g profiles (R7 and, for Qwen4, R10) only: those are the configurations measured with two GTX 1070. With two or more cards R10 also switches to the short-turn flags (`--lm-prefill-min 400 --lm-prefill-ckpt-chunk 4 --lm-prefill-prearm auto`). The server build must have `--gpu-instances` (pull request 34 of this repository); the wizard checks the row's flags against the built binary. `setup.ps1` (Windows) has no multi-card choice: the shared model mapping that the instances rely on is Linux-only for now.
 
 ## Web UI of the server
 

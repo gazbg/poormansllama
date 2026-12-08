@@ -566,3 +566,14 @@ token 0.01-0.66 nats behind). One first-token difference of 2.8 nats (preparatio
 
 Next lever, not built: one batch per turn (`--lm-prefill-fuse`) is refused for qwen4exp because its pass takes no context
 checkpoints inside it. It would remove the reply batch and the tail batches; expected 0.5-1.5 s a turn.
+
+### Setup wizard and a vision check (2026-12-08)
+
+`setup.sh` / `setup.ps1` list Qwen4 with UD-Q4_K_M, UD-Q4_K_XL and UD-IQ4_XS (`docs/setup-wizard-sdd.md` D36). None of the three
+was run: their tensor types, read from the file headers, are all ones this engine already runs (K-quants, IQ4_XS, IQ4_NL), and
+the second file is the same in all three. The 8 GiB row is `run-server-qwen4.sh`'s command.
+
+Vision, once, on UD-Q3_K_XL with the two-card flags plus `--mmproj mmproj-BF16.gguf --mmproj-on-demand`: a newspaper photo's
+headline and year read correctly, the headline again on top of a 24k-token history, text requests before and after, no error
+lines. The wizard's generated script (vision on) started, and answered one request and two at once. Not tested: several images,
+long image sessions, Windows.

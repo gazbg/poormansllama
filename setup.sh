@@ -9,8 +9,8 @@
 # combo refusal (exit 3) happens BEFORE any build or download. The build
 # (llama-server with GGML_CUDA=ON, LLAMA_LAYER_STREAMING=ON) and the model
 # download (Hugging Face, resume-capable) then run IN PARALLEL with one
-# combined status line, fail-fast. One of the seven MEASURED recipe rows
-# (R1-R7) is emitted as a ready-to-run run-server.sh in the repo root.
+# combined status line, fail-fast. One of the MEASURED recipe rows
+# (R1-R11) is emitted as a ready-to-run run-server.sh in the repo root.
 # Optionally starts the server.
 #
 # Mirror of setup.ps1 (Windows). Design: docs/setup-wizard-sdd.md
@@ -41,7 +41,7 @@ DEVICE=''     # CUDA index for device-pinned rows R5/R7; empty = auto (SDD D17)
 GPUS=''       # --gpus LIST: the cards to run on (0,1 or all); two or more = --gpu-instances (SDD D30)
 GPU_SEL=''    # the chosen cards, comma list; empty = the automatic single-card pick
 GPU_COUNT=1
-QUANT=''      # q4k_m|q5k_xl|q8k_xl|q5k_m (SDD D19, D23); empty = the model's default
+QUANT=''      # q4k_m|q5k_xl|q8k_xl|q5k_m|q4k_xl|iq4_xs (SDD D19, D23, D36); empty = the model's default
 MODEL_FILE=''
 MODEL_DIR=''
 CLONE_DIR=''   # empty = in-repo detection / default path (see invoke_clone)
@@ -75,14 +75,14 @@ BUILD_PID=''
 usage() {
     cat <<'EOF'
 usage: setup.sh [options]
-  --model qwen38|qwen36|flint|apex35   model to use (asked if omitted)
-  --quant q4k_m|q5k_xl|q8k_xl|q5k_m   quant build (qwen38/qwen36: q4k_m q5k_xl q8k_xl; apex35: q5k_m; default: the row's own)
+  --model qwen38|qwen36|flint|apex35|qwen4   model to use (asked if omitted)
+  --quant NAME                  quant build (qwen38/qwen36: q4k_m q5k_xl q8k_xl; flint: q5k_xl; apex35: q5k_m; qwen4: q4k_m q4k_xl iq4_xs; default: the row's own)
   --vram full|16g|8g            VRAM target (asked if omitted)
   --context 262k|128k           context size (asked if omitted)
   --port N                      server port (default 8090, asked if omitted; D22)
   --host ADDR                   bind address (default: the recipe row's own)
   --device N                    CUDA index for device-pinned rows R5/R7 (default: auto)
-  --gpus LIST                   cards to run on, e.g. 0,1 or all (8g profile R7: two or more cards = one llama-server process with one model context per card, --gpu-instances; asked when the machine has several cards)
+  --gpus LIST                   cards to run on, e.g. 0,1 or all (8g profiles R7 and R10: two or more cards = one llama-server process with one model context per card, --gpu-instances; asked when the machine has several cards)
   --model-file PATH             explicit local GGUF (still needs --model)
   --mmproj-file PATH            local multimodal projector GGUF (implies vision)
   --no-vision                   no vision support (no projector download, no --mmproj flags)
@@ -204,20 +204,25 @@ ask_choice() {
 # SDD D23 (2026-11-09): entry 7 is Apex-35B-V1.0 Q5_K_M (qwen35moe, 1 MTP layer); its size and the
 # resolve-endpoint Content-Length were checked against the Hugging Face API (25,347,532,640 bytes).
 # The Q6_K_L build was entry 8 and was removed on 2026-11-09.
-M_KEYS=(qwen38 qwen36 flint qwen38 qwen36 qwen36 apex35)
-M_QUANTS=(q4k_m q4k_m q5k_xl q5k_xl q5k_xl q8k_xl q5k_m)
-M_REPOS=('unsloth/Qwen3.8-27B-GGUF' 'unsloth/Qwen3.6-35B-A3B-GGUF' 'unsloth/flint-GGUF' 'unsloth/Qwen3.8-27B-GGUF' 'unsloth/Qwen3.6-35B-A3B-GGUF' 'unsloth/Qwen3.6-35B-A3B-MTP-GGUF' 'Apexintelligence-AI/Apex-35B-V1.0-GGUF')
-M_FILES=('Qwen3.8-27B-UD-Q4_K_M.gguf' 'Qwen3.6-35B-A3B-UD-Q4_K_M.gguf' 'flint-UD-Q5_K_XL.gguf' 'Qwen3.8-27B-UD-Q5_K_XL.gguf' 'Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf' 'Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf' 'Apex-35B-V1.0-Q5_K_M.gguf')
-M_SIZES_GIB=(15.4 20.6 27.9 19.4 24.7 36.4 23.6)
-M_SIZES_GIB_INT=(16 21 28 20 25 37 24)
-M_KINDS=('dense hybrid' 'MoE' 'SWA MoE' 'dense hybrid' 'MoE' 'MoE + MTP' 'MoE + MTP')
-M_DIRS=("$HOME/models/qwen-3.8" "$HOME/models/qwen-3.6" "$HOME/models/flint" "$HOME/models/qwen-3.8" "$HOME/models/qwen-3.6" "$HOME/models/qwen-3.6" "$HOME/models/apex")
-M_DEFAULTS=(1 1 1 0 0 0 1)
+# SDD D36 (2026-12-08): entries 8-10 are Qwen4-35B-A3B (qwen4exp). Each build is two files in a folder of its repo;
+# M_FILES holds the first (the one the server is given), M_MORE_FILES the rest, M_HF_DIRS the folder. Sizes read from
+# the Hugging Face tree API on 2026-12-08 (the second file is the same in the three builds).
+M_KEYS=(qwen38 qwen36 flint qwen38 qwen36 qwen36 apex35 qwen4 qwen4 qwen4)
+M_QUANTS=(q4k_m q4k_m q5k_xl q5k_xl q5k_xl q8k_xl q5k_m q4k_m q4k_xl iq4_xs)
+M_REPOS=('unsloth/Qwen3.8-27B-GGUF' 'unsloth/Qwen3.6-35B-A3B-GGUF' 'unsloth/flint-GGUF' 'unsloth/Qwen3.8-27B-GGUF' 'unsloth/Qwen3.6-35B-A3B-GGUF' 'unsloth/Qwen3.6-35B-A3B-MTP-GGUF' 'Apexintelligence-AI/Apex-35B-V1.0-GGUF' 'unsloth/Qwen4-35B-A3B-GGUF' 'unsloth/Qwen4-35B-A3B-GGUF' 'unsloth/Qwen4-35B-A3B-GGUF')
+M_FILES=('Qwen3.8-27B-UD-Q4_K_M.gguf' 'Qwen3.6-35B-A3B-UD-Q4_K_M.gguf' 'flint-UD-Q5_K_XL.gguf' 'Qwen3.8-27B-UD-Q5_K_XL.gguf' 'Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf' 'Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf' 'Apex-35B-V1.0-Q5_K_M.gguf' 'Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf' 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf' 'Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf')
+M_HF_DIRS=('' '' '' '' '' '' '' 'UD-Q4_K_M' 'UD-Q4_K_XL' 'UD-IQ4_XS')
+M_MORE_FILES=('' '' '' '' '' '' '' 'Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf' 'Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf' 'Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf')
+M_SIZES_GIB=(15.4 20.6 27.9 19.4 24.7 36.4 23.6 32.8 33.8 29.8)
+M_SIZES_GIB_INT=(16 21 28 20 25 37 24 33 34 30)
+M_KINDS=('dense hybrid' 'MoE' 'SWA MoE' 'dense hybrid' 'MoE' 'MoE + MTP' 'MoE + MTP' 'MoE' 'MoE' 'MoE')
+M_DIRS=("$HOME/models/qwen-3.8" "$HOME/models/qwen-3.6" "$HOME/models/flint" "$HOME/models/qwen-3.8" "$HOME/models/qwen-3.6" "$HOME/models/qwen-3.6" "$HOME/models/apex" "$HOME/models/qwen4/UD-Q4_K_M" "$HOME/models/qwen4/UD-Q4_K_XL" "$HOME/models/qwen4/UD-IQ4_XS")
+M_DEFAULTS=(1 1 1 0 0 0 1 1 0 0)
 # VOD-6: the vision projector of each entry (same repo as the model file; sizes read from the Hugging
 # Face tree API on 2026-11-09). Empty = no projector published (flint is text-only; SDD D27).
-M_MMPROJ=('mmproj-BF16.gguf' 'mmproj-BF16.gguf' '' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf' 'mmproj-Apexintelligence-AI_Apex-35B-V1.0-bf16.gguf')
-M_MMPROJ_BYTES=(931146432 902822624 0 931146432 902822624 902822528 902822560)
-M_MMPROJ_REPOS=('' '' '' '' '' '' 'bartowski/Apexintelligence-AI_Apex-35B-V1.0-GGUF')   # empty = the model's own repo
+M_MMPROJ=('mmproj-BF16.gguf' 'mmproj-BF16.gguf' '' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf' 'mmproj-Apexintelligence-AI_Apex-35B-V1.0-bf16.gguf' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf')
+M_MMPROJ_BYTES=(931146432 902822624 0 931146432 902822624 902822528 902822560 902822144 902822144 902822144)
+M_MMPROJ_REPOS=('' '' '' '' '' '' 'bartowski/Apexintelligence-AI_Apex-35B-V1.0-GGUF' '' '' '')   # empty = the model's own repo
 
 # vision_offered: is vision offered for the chosen model entry and recipe row? Needs a projector in the
 # table and a recipe that does not carry --mmproj itself (the MTP / draft rows are included since D27: the
@@ -229,11 +234,12 @@ vision_offered() {
 }
 
 mi() {  # mi KEY [QUANT] | NUM -> sets MI_IDX or exits 1 (SDD D19)
+    local n=${#M_KEYS[@]} choose="choose qwen38, qwen36, flint, apex35, qwen4, or 1-${#M_KEYS[@]}"
+    if [[ "$1" =~ ^[1-9][0-9]*$ ]] && [ "$1" -le "$n" ]; then MI_IDX=$(( $1 - 1 )); return 0; fi
     case "$1" in
-        1|2|3|4|5|6|7) MI_IDX=$(( $1 - 1 )) ;;
-        qwen38|qwen36|flint|apex35)
+        qwen38|qwen36|flint|apex35|qwen4)
             local k="$1" i q="${2:-}" avail=''
-            for i in 0 1 2 3 4 5 6; do
+            for i in "${!M_KEYS[@]}"; do
                 [ "${M_KEYS[$i]}" = "$k" ] || continue
                 if [ -z "$q" ]; then
                     [ "${M_DEFAULTS[$i]}" = 1 ] && { MI_IDX=$i; return 0; }
@@ -241,11 +247,11 @@ mi() {  # mi KEY [QUANT] | NUM -> sets MI_IDX or exits 1 (SDD D19)
                 avail="$avail ${M_QUANTS[$i]}"
             done
             if [ -z "$q" ]; then
-                fail "unknown model '$k' (choose qwen38, qwen36, flint, apex35, or 1-7)" 1
+                fail "unknown model '$k' ($choose)" 1
             else
                 fail "no '$q' build for $k (available:$avail)" 1
             fi ;;
-        *) fail "unknown model '$1' (choose qwen38, qwen36, flint, apex35, or 1-7)" 1 ;;
+        *) fail "unknown model '$1' ($choose)" 1 ;;
     esac
 }
 
@@ -255,6 +261,7 @@ mi() {  # mi KEY [QUANT] | NUM -> sets MI_IDX or exits 1 (SDD D19)
 # rows are keyed on the quant too). recipe_for adds the default-quant fallback.
 recipe_exact() {
     R_ID=''; R_FLAGS=''; R_BIND=''; R_MEASURED=''; R_NOTE=''; R_ENV=''; R_DEVICE=''
+    R_AS_MEASURED=0   # 1 = the flag completion adds no D22 flags to this row (SDD D36)
     local m="$1" v="$2" c="$3" q="$4"
     if [ "$m" = qwen38 ] && [ "$v" = full ] && [ "$c" = 262k ] && [ "$q" = q4k_m ]; then
         R_ID=R1; R_BIND=127.0.0.1
@@ -329,7 +336,38 @@ recipe_exact() {
         R_NOTE='measured on Apex-35B-V1.0-Q5_K_S.gguf, NOT on the offered Q5_K_M (same architecture qwen35moe, 41 blocks with 1 MTP layer; the offered file carries the blk.40.nextn tensors, GGUF header read 2026-11-09). Windows only, one MoE family'
         return 0
     fi
+    # SDD D36: Qwen4-35B-A3B. The builds the two rows were measured on (UD-Q3_K_XL, UD-Q8_K_XL) are not the three the
+    # wizard offers, so every offered quant takes the same row and the note says what was measured.
+    if [ "$m" = qwen4 ] && [ "$v" = full ] && [ "$c" = 262k ] && qwen4_quant "$q"; then
+        R_ID=R11; R_BIND=0.0.0.0; R_AS_MEASURED=1
+        R_FLAGS='-c 262144 -np 1 -ctk q8_0 -ctv q8_0 --hybrid-moe -fitt 32 --lm-prefill'
+        R_DEVICE=auto
+        R_MEASURED='10-turn agent replay 46.3 s in all, tool results of 0.5k to 20k tokens (2026-12-07, RTX 5090 Laptop 24 GiB, Windows, UD-Q8_K_XL)'
+        R_NOTE='measured on UD-Q8_K_XL, none of the offered builds, on Windows; Linux with a large card is not measured'
+        return 0
+    fi
+    if [ "$m" = qwen4 ] && [ "$v" = 8g ] && [ "$c" = 262k ] && qwen4_quant "$q"; then
+        R_ID=R10; R_BIND=0.0.0.0; R_AS_MEASURED=1
+        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-free-sched --lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always --fattn-head-tile -b 32768 -ub 512 -lv 4'
+        R_DEVICE=auto
+        R_ENV='LLAMA_FATTN_PASCAL_SPARSE=1'
+        R_MEASURED='prefill 554-560 t/s at 100k tokens, decode 23 t/s up to 100k and 15 t/s past 200k (2026-12-08, GTX 1070 8 GiB, Linux, UD-Q3_K_XL)'
+        R_NOTE='measured on UD-Q3_K_XL (28.8 GiB), none of the offered builds, with 30 GiB of system RAM, mostly with two cards (one instance each); one card has only short checks. Windows is not measured'
+        return 0
+    fi
     return 1
+}
+
+qwen4_quant() { case "$1" in q4k_m|q4k_xl|iq4_xs) return 0 ;; esac; return 1; }
+
+# multi_card_row ID -> 0 when the row was measured with one server instance per card (SDD D30, D36)
+multi_card_row() { case "$1" in R7|R10) return 0 ;; esac; return 1; }
+
+# SDD D36: with two or more cards R10 takes the short-turn flags that were measured with two instances (a layer-major pass
+# from 400 new tokens, a 4-token tail batch, the pass prepared only when the last requests used it). Edits R_FLAGS.
+card_count_flags() {
+    [ "$R_ID" = R10 ] && [ "${GPU_COUNT:-1}" -ge 2 ] || return 0
+    R_FLAGS="${R_FLAGS/--lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always/--lm-prefill-min 400 --lm-prefill-ckpt-chunk 4 --lm-prefill-prearm auto}"
 }
 
 # recipe_for MODEL VRAM CTX [QUANT] -> recipe_exact, else the model's default-quant
@@ -344,7 +382,7 @@ recipe_for() {
         R_QUANT="$dq"; R_QUANT_FALLBACK=1; return 0
     fi
     # SDD D24: a MoE model with no row of its own at 8g takes the shared 8g MoE profile
-    if is_moe_model "$m" && moe_class_row "$v" "$c"; then
+    if [ "$m" != qwen4 ] && is_moe_model "$m" && moe_class_row "$v" "$c"; then
         R_CLASS_FALLBACK=1; return 0
     fi
     return 1
@@ -352,7 +390,7 @@ recipe_for() {
 
 is_moe_model() {  # is_moe_model KEY -> 0 when any table entry of the model says MoE (SDD D24)
     local i
-    for i in 0 1 2 3 4 5 6; do
+    for i in "${!M_KEYS[@]}"; do
         if [ "${M_KEYS[$i]}" = "$1" ]; then
             case "${M_KINDS[$i]}" in *MoE*) return 0 ;; esac
         fi
@@ -372,26 +410,28 @@ moe_class_row() {
 
 default_quant() {  # default_quant MODEL -> the model's default-quant (SDD D19)
     local i
-    for i in 0 1 2 3 4 5 6; do
+    for i in "${!M_KEYS[@]}"; do
         if [ "${M_KEYS[$i]}" = "$1" ] && [ "${M_DEFAULTS[$i]}" = 1 ]; then echo "${M_QUANTS[$i]}"; return 0; fi
     done
     return 1
 }
 
 recipe_avail() {  # recipe_avail MODEL -> prints the available rows (all quants)
-    local m="$1" v c q
+    local m="$1" v c q seen=' '
     say "no measured recipe for $m / $VRAM / $CONTEXT / ${QUANT:-default quant} - available rows for $m:"
     for v in full 16g 8g; do
         for c in 262k 128k; do
-            for q in q4k_m q5k_xl q8k_xl q5k_m; do
+            for q in q4k_m q5k_xl q8k_xl q5k_m q4k_xl iq4_xs; do
                 if recipe_exact "$m" "$v" "$c" "$q"; then
-                    printf '    %-3s %-5s %-6s %-7s %s\n' "$R_ID" "$v" "$c" "$q" "$R_MEASURED"
+                    case "$seen" in *" $R_ID "*) continue ;; esac
+                    seen="$seen$R_ID "
+                    printf '    %-3s %-5s %-6s %-7s %s\n' "$R_ID" "$v" "$c" "$([ "$m" = qwen4 ] && echo any || echo "$q")" "$R_MEASURED"
                 fi
             done
         done
     done
     # SDD D24: every MoE model also has the shared 8g profile
-    if is_moe_model "$m" && moe_class_row 8g 262k; then
+    if [ "$m" != qwen4 ] && is_moe_model "$m" && moe_class_row 8g 262k; then
         printf '    %-3s %-5s %-6s %-7s %s\n' "$R_ID" 8g 262k 'any MoE' "(shared 8g profile of every MoE model) $R_MEASURED"
     fi
 }
@@ -703,17 +743,20 @@ complete_row_flags() {
     # emitted config - it stays, and nothing is appended; otherwise the
     # flag is appended. AN APPROXIMATION (int8 Q per 32 values): the
     # caller prints a D22 note when the flag was added.
-    # $1 flags, $2 row env (KEY=V ...), $3 compute cap ('' = unavailable).
+    # $1 flags, $2 row env (KEY=V ...), $3 compute cap ('' = unavailable), $4 = 1: vision, $5 = 1: keep the row as
+    # measured (SDD D36: no D22 changes; the log settings and the vision flags still apply).
     # Echoes the completed flags; sets D22_ADDED_INT8=1 when the flag was
     # say goes to stderr: the caller runs this in a command substitution, so
     # the caller derives 'was the flag added' from the output itself.
-    local f="$1" env="$2" cc="${3:-}" maj min
-    case "$f" in
-        *'--lm-prefill-prearm off'*)   f="${f/--lm-prefill-prearm off/--lm-prefill-prearm always}" ;;
-        *'--lm-prefill-prearm always'*) f="${f/--lm-prefill-prearm always/--lm-prefill-prearm always}" ;;
-        *'--lm-prefill-prearm auto'*)  f="${f/--lm-prefill-prearm auto/--lm-prefill-prearm always}" ;;
-        *) f="$f --lm-prefill-prearm always" ;;
-    esac
+    local f="$1" env="$2" cc="${3:-}" keep="${5:-0}" maj min
+    if [ "$keep" != 1 ]; then
+        case "$f" in
+            *'--lm-prefill-prearm off'*)   f="${f/--lm-prefill-prearm off/--lm-prefill-prearm always}" ;;
+            *'--lm-prefill-prearm always'*) f="${f/--lm-prefill-prearm always/--lm-prefill-prearm always}" ;;
+            *'--lm-prefill-prearm auto'*)  f="${f/--lm-prefill-prearm auto/--lm-prefill-prearm always}" ;;
+            *) f="$f --lm-prefill-prearm always" ;;
+        esac
+    fi
     # D34: every hybrid-MoE profile emits --hybrid-moe-slow-ms 10000 (ms: the engine logs a host expert request or DMA submission only
     # when it takes longer than 10 s, so the 'slow host request' warnings stay out of the console; an explicit value in the row is kept,
     # and a re-completed output does not gain a second copy). Dense rows have no expert-cache engine and are left alone.
@@ -727,7 +770,7 @@ complete_row_flags() {
         *' --hybrid-moe-lean-stall-ms '*) ;;
         *' --hybrid-moe '*) f="$f --hybrid-moe-lean-stall-ms 10000" ;;
     esac
-    if [[ "$cc" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+    if [ "$keep" != 1 ] && [[ "$cc" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
         maj="${BASH_REMATCH[1]}"; min="${BASH_REMATCH[2]}"
         if [ "$maj" -lt 6 ] || { [ "$maj" -eq 6 ] && [ "$min" -le 1 ]; }; then
             local has_env=0 tok
@@ -850,7 +893,7 @@ pick_model() {
         return 0
     fi
     local i qtag opts=()
-    for i in 0 1 2 3 4 5 6; do
+    for i in "${!M_KEYS[@]}"; do
         qtag="${M_QUANTS[$i]}"
         [ "${M_DEFAULTS[$i]}" = 1 ] || qtag="$qtag (alt)"
         opts+=("$(printf '%s: %s - %s, %s GiB [Q: %s]' "${M_KEYS[$i]}" "${M_KINDS[$i]}" "${M_FILES[$i]}" "${M_SIZES_GIB[$i]}" "$qtag")")
@@ -858,16 +901,22 @@ pick_model() {
     if [ "$NI" = 1 ]; then MI_IDX=1; return 0; fi   # default: qwen36 q4k_m (the vehicle model)
     local sel
     sel=$(ask_choice 'Which model (and quant)?' "$(printf '%s' "${opts[1]}")" "${opts[@]}")
-    case "$sel" in
-        *qwen38*Q5_K_XL*) MI_IDX=3 ;;
-        *qwen36*Q5_K_XL*) MI_IDX=4 ;;
-        *qwen36*Q8_K_XL*) MI_IDX=5 ;;
-        *apex35*Q5_K_M*) MI_IDX=6 ;;
-        *qwen38*) MI_IDX=0 ;;
-        *qwen36*) MI_IDX=1 ;;
-        *flint*)  MI_IDX=2 ;;
-        *) fail "could not parse model choice '$sel'" 1 ;;
-    esac
+    for i in "${!opts[@]}"; do
+        [ "$sel" = "${opts[$i]}" ] && { MI_IDX=$i; return 0; }
+    done
+    fail "could not parse model choice '$sel'" 1
+}
+
+# model_missing DIR -> the files of the chosen entry that DIR does not have, one per line (SDD D36: split builds)
+model_missing() {
+    local f
+    for f in ${M_FILES[$MI_IDX]} ${M_MORE_FILES[$MI_IDX]}; do
+        [ -f "$1/$f" ] || echo "$f"
+    done
+}
+
+model_url() {  # model_url FILE -> its download address in the chosen entry's repo
+    echo "https://huggingface.co/${M_REPOS[$MI_IDX]}/resolve/main/${M_HF_DIRS[$MI_IDX]:+${M_HF_DIRS[$MI_IDX]}/}$1"
 }
 
 resolve_model_file() {
@@ -884,9 +933,15 @@ resolve_model_file() {
         ok "model: $LOCAL_FILE (--model-file)"
         return 0
     fi
-    if [ -f "$file" ]; then
+    if [ -z "$(model_missing "$dir")" ]; then
         LOCAL_FILE="$file"
         ok "model: $LOCAL_FILE"
+        return 0
+    fi
+    if [ -f "$file" ]; then
+        say "model: $file is there, but not all of its parts; the rest is downloaded"
+        LOCAL_FILE=''
+        MODEL_FILE_TARGET="$file"
         return 0
     fi
     if [ ! -d "$dir" ]; then
@@ -992,16 +1047,16 @@ build_kill() {
     fi
 }
 
-download_start() {
-    local dir="$1"
-    DL_FILE="$dir/${M_FILES[$MI_IDX]}"
+download_start() {  # download_start DIR FILE
+    local dir="$1" name="$2"
+    DL_FILE="$dir/$name"
     DL_PART="$DL_FILE.part"
-    DL_URL="https://huggingface.co/${M_REPOS[$MI_IDX]}/resolve/main/${M_FILES[$MI_IDX]}"
+    DL_URL=$(model_url "$name")
     DL_MAXBYTES=0
     [ "$MAX_DL_MIB" -gt 0 ] && DL_MAXBYTES=$(( MAX_DL_MIB * 1048576 ))
     if [ "$SKIP_DOWNLOAD" = 1 ]; then fail '--skip-download set but no local model found (expected '$DL_FILE')' 5; fi
     command -v curl >/dev/null 2>&1 || fail 'curl is required for the download (install it: sudo apt install curl; manual: '$DL_URL')' 5
-    say "model: downloading ${M_FILES[$MI_IDX]} (${M_SIZES_GIB[$MI_IDX]} GiB) from Hugging Face"
+    say "model: downloading $name (the model is ${M_SIZES_GIB[$MI_IDX]} GiB) from Hugging Face"
     say "$DL_URL"
     if [ -s "$DL_PART" ]; then
         say "resuming: $(( $(stat -c %s "$DL_PART" 2>/dev/null || echo 0) / 1048576 )) MiB already in .part"
@@ -1060,7 +1115,7 @@ poll_download() {
             got=$(stat -c %s "$DL_PART" 2>/dev/null || echo 0)
             if [ "$got" -gt "$DL_MAXBYTES" ]; then truncate -s "$DL_MAXBYTES" "$DL_PART"; got=$DL_MAXBYTES; fi
             printf '\n'
-            warn "test hook stopped transfer at $(( got / 1048576 )) MiB (expected full ${M_SIZES_GIB[$MI_IDX]} GiB)"
+            warn "test hook stopped transfer at $(( got / 1048576 )) MiB (the model is ${M_SIZES_GIB[$MI_IDX]} GiB)"
             say 'leaving .part in place to verify resume; NOT renaming to the final name.'
             LOCAL_FILE="$DL_PART"
             return 2
@@ -1096,6 +1151,18 @@ download_finalize() {
     mv "$part" "$file"
     ok "model ready: $file"
     LOCAL_FILE="$file"
+}
+
+download_model() {  # download_model DIR: every missing file of the entry, one after the other; 2 = the test hook stopped it
+    local dir="$1" f rc
+    for f in $(model_missing "$dir"); do
+        download_start "$dir" "$f"
+        poll_download
+        rc=$?
+        [ "$rc" = 0 ] || return "$rc"
+        download_finalize
+    done
+    LOCAL_FILE="$dir/${M_FILES[$MI_IDX]}"
 }
 
 download_mmproj() {
@@ -1224,19 +1291,23 @@ select_gpus() {
             read -r a || a=''
             a="${a:-$def}"
             gpu_parse_selection "$a" "$vram" || continue
-            if [ "$GPU_COUNT" -ge 2 ] && [ "$R_ID" != R7 ]; then
+            if [ "$GPU_COUNT" -ge 2 ] && ! multi_card_row "$R_ID"; then
                 echo "  (several cards are offered for the 8g profile only; recipe $R_ID runs on one card)" >&2; continue
             fi
             break
         done
     fi
-    if [ "$GPU_COUNT" -ge 2 ] && [ "$R_ID" != R7 ]; then
-        fail "several cards (--gpus $GPUS) are measured for the 8g profile (recipe R7) only; the chosen recipe is $R_ID" 2
+    if [ "$GPU_COUNT" -ge 2 ] && ! multi_card_row "$R_ID"; then
+        fail "several cards (--gpus $GPUS) are measured for the 8g profile (recipes R7 and R10) only; the chosen recipe is $R_ID" 2
     fi
     DEVICE="${GPU_SEL%%,*}"
     if [ "$GPU_COUNT" -ge 2 ]; then
         say "cards CUDA${GPU_SEL//,/, CUDA}: one llama-server process (one port) with one model context per card (--gpu-instances $GPU_COUNT), $GPU_COUNT request slots in total, each card with its own context window"
-        say 'measured with the qwen36 Q5_K_XL build on 2 x GTX 1070 (Linux): two requests at once decode ~48-57 tok/s together (one card: ~37-50), two 262k prompts at once fit; other models, quants and Windows are not measured with several cards'
+        if [ "$R_ID" = R10 ]; then
+            say 'measured with the Qwen4 UD-Q3_K_XL build on 2 x GTX 1070 (Linux): two agent sessions at once to 245k tokens each; the offered builds and Windows are not measured with several cards'
+        else
+            say 'measured with the qwen36 Q5_K_XL build on 2 x GTX 1070 (Linux): two requests at once decode ~48-57 tok/s together (one card: ~37-50), two 262k prompts at once fit; other models, quants and Windows are not measured with several cards'
+        fi
         say 'needs a server build that has --gpu-instances (it is in this repository since pull request 34; an older checkout refuses the flag)'
     fi
 }
@@ -1272,6 +1343,13 @@ pick_recipe() {
     [ -n "$R_NOTE" ] && say "note: $R_NOTE"
     # SDD D30: which cards (menu with the free memory of each, or --gpus / --device)
     if [ -n "$R_DEVICE" ]; then select_gpus "$VRAM"; elif [ -n "$GPUS" ]; then warn "--gpus is ignored: recipe $R_ID does not pin a card"; fi
+    card_count_flags
+    if [ "${M_KEYS[$MI_IDX]}" = qwen4 ] && [ -z "$MODEL_FILE" ]; then
+        local ram_gib
+        ram_gib=$(awk '/MemTotal/ {print int($2/1048576)}' /proc/meminfo 2>/dev/null)
+        [ -n "$ram_gib" ] && [ "$ram_gib" -lt "${M_SIZES_GIB_INT[$MI_IDX]}" ] && \
+            warn "this build is ${M_SIZES_GIB[$MI_IDX]} GiB and the machine has $ram_gib GiB of RAM: the server will read parts of the model from disk while it runs (not measured)"
+    fi
     # D12: warning only, threshold by VRAM target. D17: device-pinned rows
     # check the card they will actually use, not nvidia-smi's first line.
     local gpu_mib need=0 card='a 24 GiB card' gpu_line="$GPU_LINE"
@@ -1287,7 +1365,7 @@ pick_recipe() {
         16g)  need=10240 ;;
         8g)   need=8192 ;;
     esac
-    if [ "$R_ID" = R7 ]; then card='an 8 GiB card (GTX 1070)'; fi
+    if multi_card_row "$R_ID"; then card='an 8 GiB card (GTX 1070)'; fi
     if [ -n "$gpu_mib" ] && [ "$gpu_mib" -gt 0 ] && [ "$gpu_mib" -lt "$need" ]; then
         warn "GPU has $gpu_mib MiB; row $R_ID was measured on $card (SDD D12: warning only, the server's memory guard fails loudly)"
     fi
@@ -1372,7 +1450,7 @@ emit_run_script() {
         if [ "$VISION" = 1 ]; then
             echo "MMPROJ=\"$MMPROJ_PATH\""
             echo '# vision (not part of the measured row): --mmproj-on-demand keeps the projector (~0.84 GiB) in host RAM and on the GPU only while a request'\''s images are encoded (docs/plans/vision-on-demand-results.md). For a text-only server remove `--mmproj "$MMPROJ" --mmproj-on-demand` below.'
-            case "${M_KEYS[$MI_IDX]}" in qwen36|apex35) ;; *) echo '# vision on this model is NOT measured: --mmproj-on-demand was measured on Qwen3.6-35B-A3B only (apex35 shares its architecture). The first image request on this model is the test; to go back to text only, remove the two vision flags below.' ;; esac
+            case "$R_ID:${M_KEYS[$MI_IDX]}" in *:qwen36|*:apex35) ;; R10:qwen4) echo '# vision on Qwen4 had a short check only (2 x GTX 1070, Linux, UD-Q3_K_XL: one photo read correctly, alone and after a 24k-token prompt). Other builds and cards: the first image request is the test.' ;; *) echo '# vision on this model is NOT measured: --mmproj-on-demand was measured on Qwen3.6-35B-A3B only (apex35 shares its architecture). The first image request on this model is the test; to go back to text only, remove the two vision flags below.' ;; esac
         fi
         echo "PORT=$PORT"
         echo "LOG=\"$log\""
@@ -1491,11 +1569,11 @@ if [ "$SKIP_MODEL" = 1 ] && [ -z "$MODEL" ]; then
     # there is no download leg to run in parallel with.
     invoke_build
     ok "done: environment + repository + build (model/recipe steps skipped: --skip-model without --model)"
-    ok "next: re-run with --model qwen38|qwen36|flint|apex35 to pick a recipe and emit run-server.sh"
+    ok "next: re-run with --model qwen38|qwen36|flint|apex35|qwen4 to pick a recipe and emit run-server.sh"
     exit 0
 fi
 if [ -n "$MODEL_FILE" ] && [ -z "$MODEL" ]; then
-    fail '--model-file requires --model (qwen38|qwen36|flint|apex35) for recipe selection' 1
+    fail '--model-file requires --model (qwen38|qwen36|flint|apex35|qwen4) for recipe selection' 1
 fi
 
 # --- settings (SDD D20): every question BEFORE the heavy work --------------
@@ -1569,7 +1647,7 @@ if GPU_CC=$(detect_gpu_arch); then
 else
     say 'compute capability unavailable (nvidia-smi); the row flags stay as measured (no D22 additions)'
 fi
-R_FLAGS_OUT=$(complete_row_flags "$R_FLAGS" "$R_ENV" "$GPU_CC" "$VISION")
+R_FLAGS_OUT=$(complete_row_flags "$R_FLAGS" "$R_ENV" "$GPU_CC" "$VISION" "$R_AS_MEASURED")
 # the note is about the flag being ADDED (the subshell above cannot set
 # globals): present in the output and absent from the measured row
 D22_ADDED_INT8=0
@@ -1600,6 +1678,7 @@ if [ "$DRY_RUN" = 1 ]; then
     fi
     if [ -n "$MODEL_FILE_TARGET" ]; then
         say '(dry-run: not downloading)'
+        for f in $(model_missing "$(dirname "$MODEL_FILE_TARGET")"); do say "(dry-run: would fetch $(model_url "$f"))"; done
         # the emitted script must name the file the real run would produce
         LOCAL_FILE="$MODEL_FILE_TARGET"
     fi
@@ -1607,11 +1686,9 @@ if [ "$DRY_RUN" = 1 ]; then
 elif [ "$build_needed" = 1 ] && [ -n "$MODEL_FILE_TARGET" ]; then
     step 'Build + download (in parallel; Ctrl-C keeps the .part for resume)'
     build_start
-    download_start "${MODEL_DIR:-${M_DIRS[$MI_IDX]}}"
-    poll_download
+    download_model "${MODEL_DIR:-${M_DIRS[$MI_IDX]}}"
     prc=$?
     if [ "$prc" = 0 ]; then
-        download_finalize
         download_mmproj      # VOD-6: the projector follows the model while the build leg keeps running
     fi
     # prc = 2: test-hook cap tripped, LOCAL_FILE is the .part (D33 semantics)
@@ -1624,11 +1701,7 @@ else
     # build fresh/skipped; download only (no combined line needed)
     if [ -n "$MODEL_FILE_TARGET" ]; then
         step 'Download model (Hugging Face; Ctrl-C keeps the .part for resume)'
-        local_dir="${MODEL_DIR:-${M_DIRS[$MI_IDX]}}"
-        download_start "$local_dir"
-        poll_download
-        prc=$?
-        if [ "$prc" = 0 ]; then download_finalize; fi
+        download_model "${MODEL_DIR:-${M_DIRS[$MI_IDX]}}"
     fi
     download_mmproj          # VOD-6
 fi

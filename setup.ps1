@@ -26,8 +26,8 @@
 param(
     [switch]$DryRun,
     [switch]$NonInteractive,
-    [string]$Model = '',            # qwen38 | qwen36 | flint | apex35 | 1-7
-    [string]$Quant = '',            # q4k_m | q5k_xl | q8k_xl | q5k_m (SDD D19, D23); default = the model's row quant
+    [string]$Model = '',            # qwen38 | qwen36 | flint | apex35 | qwen4 | 1-10
+    [string]$Quant = '',            # q4k_m | q5k_xl | q8k_xl | q5k_m | q4k_xl | iq4_xs (SDD D19, D23, D36); default = the model's row quant
     [ValidateSet('full', '16g', '8g')][string]$Vram = '',
     [ValidateSet('262k', '128k')][string]$Context = '',
     [string]$Port = '',            # '' = ask (default 8090); an explicit value suppresses the question (D22)
@@ -281,7 +281,24 @@ $script:MODELS = @(
     [pscustomobject]@{ Key='apex35'; Quant='q5k_m'; Label='Apex-35B-V1.0 MoE + MTP (Apexintelligence-AI Q5_K_M)'
         Repo='Apexintelligence-AI/Apex-35B-V1.0-GGUF'; File='Apex-35B-V1.0-Q5_K_M.gguf'; SizeGib=23.6
         MmprojRepo='bartowski/Apexintelligence-AI_Apex-35B-V1.0-GGUF'; Mmproj='mmproj-Apexintelligence-AI_Apex-35B-V1.0-bf16.gguf'; MmprojBytes=902822560
-        DefaultDir='C:/Models/ALL/other/apex'; Kind='moe-mtp'; Default=$true }
+        DefaultDir='C:/Models/ALL/other/apex'; Kind='moe-mtp'; Default=$true },
+    # SDD D36 (2026-12-08): Qwen4-35B-A3B (qwen4exp). Each build is two files in a folder of the repo: File is the first (the one
+    # the server is given), MoreFiles the rest, HfDir the folder. Sizes from the Hugging Face tree API on 2026-12-08.
+    [pscustomobject]@{ Key='qwen4'; Quant='q4k_m'; Label='Qwen4-35B-A3B MoE (unsloth UD Q4_K_M, 2 files)'
+        Repo='unsloth/Qwen4-35B-A3B-GGUF'; File='Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf'; SizeGib=32.8
+        HfDir='UD-Q4_K_M'; MoreFiles=@('Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf')
+        Mmproj='mmproj-BF16.gguf'; MmprojBytes=902822144
+        DefaultDir='C:/Models/ALL/other/qwen4/UD-Q4_K_M'; Kind='moe'; Default=$true },
+    [pscustomobject]@{ Key='qwen4'; Quant='q4k_xl'; Label='Qwen4-35B-A3B MoE (unsloth UD Q4_K_XL, 2 files)'
+        Repo='unsloth/Qwen4-35B-A3B-GGUF'; File='Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'; SizeGib=33.8
+        HfDir='UD-Q4_K_XL'; MoreFiles=@('Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf')
+        Mmproj='mmproj-BF16.gguf'; MmprojBytes=902822144
+        DefaultDir='C:/Models/ALL/other/qwen4/UD-Q4_K_XL'; Kind='moe'; Default=$false },
+    [pscustomobject]@{ Key='qwen4'; Quant='iq4_xs'; Label='Qwen4-35B-A3B MoE (unsloth UD IQ4_XS, 2 files)'
+        Repo='unsloth/Qwen4-35B-A3B-GGUF'; File='Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf'; SizeGib=29.8
+        HfDir='UD-IQ4_XS'; MoreFiles=@('Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf')
+        Mmproj='mmproj-BF16.gguf'; MmprojBytes=902822144
+        DefaultDir='C:/Models/ALL/other/qwen4/UD-IQ4_XS'; Kind='moe'; Default=$false }
 )
 
 # Recipe rows: MEASURED, verbatim (SDD section 4.6, decision D4/D11).
@@ -332,7 +349,18 @@ $script:RECIPES = @(
     [pscustomobject]@{ Id='R9'; Model='apex35'; Vram='full'; Ctx='262k'; Quant='q5k_m'
         Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 65536 --lm-prefill-ubatch 2048 --lm-prefill-segment 65536 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --hybrid-moe-prefill-free-all --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 --mtp-draft-vocab 32768 --lm-prefill-fuse --no-warmup'
         Device='auto'; Bind='0.0.0.0'; Measured='TG ~100-110 tok/s (600-token greedy reply), PP ~3,900 t/s on a 20.7k-token prompt (2026-11-09, RTX 5090 Laptop 24 GiB, Windows, on Apex-35B-V1.0-Q5_K_S.gguf)'
-        Note='measured on Apex-35B-V1.0-Q5_K_S.gguf, NOT on the offered Q5_K_M (same architecture qwen35moe, 41 blocks with 1 MTP layer; the offered file carries the blk.40.nextn tensors, GGUF header read 2026-11-09). Windows only, one MoE family' }
+        Note='measured on Apex-35B-V1.0-Q5_K_S.gguf, NOT on the offered Q5_K_M (same architecture qwen35moe, 41 blocks with 1 MTP layer; the offered file carries the blk.40.nextn tensors, GGUF header read 2026-11-09). Windows only, one MoE family' },
+    # SDD D36: Qwen4-35B-A3B. Quant='any': the builds the two rows were measured on (UD-Q3_K_XL, UD-Q8_K_XL) are not the three
+    # the wizard offers. AsMeasured: the flag completion adds no D22 flags.
+    [pscustomobject]@{ Id='R11'; Model='qwen4'; Vram='full'; Ctx='262k'; Quant='any'; AsMeasured=$true
+        Flags='-c 262144 -np 1 -ctk q8_0 -ctv q8_0 --hybrid-moe -fitt 32 --lm-prefill'
+        Device='auto'; Bind='0.0.0.0'; Measured='10-turn agent replay 46.3 s in all, tool results of 0.5k to 20k tokens (2026-12-07, RTX 5090 Laptop 24 GiB, Windows, UD-Q8_K_XL)'
+        Note='measured on UD-Q8_K_XL, none of the offered builds, on Windows; Linux with a large card is not measured' },
+    [pscustomobject]@{ Id='R10'; Model='qwen4'; Vram='8g'; Ctx='262k'; Quant='any'; AsMeasured=$true
+        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-free-sched --lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always --fattn-head-tile -b 32768 -ub 512 -lv 4'
+        Device='auto'; Bind='0.0.0.0'; Measured='prefill 554-560 t/s at 100k tokens, decode 23 t/s up to 100k and 15 t/s past 200k (2026-12-08, GTX 1070 8 GiB, Linux, UD-Q3_K_XL)'
+        Env=@{ 'LLAMA_FATTN_PASCAL_SPARSE' = '1' }
+        Note='measured on UD-Q3_K_XL (28.8 GiB), none of the offered builds, with 30 GiB of system RAM, on Linux, mostly with two cards; one card has only short checks. Windows is not measured' }
 )
 
 function DefaultQuant([string]$m) {
@@ -363,8 +391,11 @@ function RecipeFor([string]$m, [string]$v, [string]$c, [string]$q) {
         $hit = $script:RECIPES | Where-Object { $_.Model -eq $m -and $_.Vram -eq $v -and $_.Ctx -eq $c -and $_.Quant -eq $dq } | Select-Object -First 1
         if ($hit) { return $hit }
     }
-    # SDD D24: a MoE model with no row of its own at 8g takes the shared 8g MoE profile
-    if (IsMoeModel $m) { return (MoeClassRow $v $c) }
+    # SDD D36: a row that holds for any quant of its model
+    $hit = $script:RECIPES | Where-Object { $_.Model -eq $m -and $_.Vram -eq $v -and $_.Ctx -eq $c -and $_.Quant -eq 'any' } | Select-Object -First 1
+    if ($hit) { return $hit }
+    # SDD D24: a MoE model with no row of its own at 8g takes the shared 8g MoE profile (not qwen4: it has rows of its own, D36)
+    if ((IsMoeModel $m) -and $m -ne 'qwen4') { return (MoeClassRow $v $c) }
     return $null
 }
 
@@ -441,7 +472,8 @@ function Detect-GpuArch {
 }
 
 function Complete-RowFlags {
-    param([string]$Flags, $EnvText, [string]$ComputeCap, [bool]$Vision = $false)
+    param([string]$Flags, $EnvText, [string]$ComputeCap, [bool]$Vision = $false, [bool]$AsMeasured = $false)
+    # SDD D36: with $AsMeasured the row gets no D22 changes (the log settings and the vision flags still apply)
     # VOD-6 (docs/plans/vision-on-demand-plan.md): with $Vision the vision flags are appended,
     # ' --mmproj $mmproj --mmproj-on-demand', where $mmproj is the variable the emitted script
     # defines next to $model (so a path with spaces needs no quoting here). Exactly once; the row's
@@ -459,10 +491,12 @@ function Complete-RowFlags {
     # caller prints a D22 note when the flag was added.
     # Returns [pscustomobject]@{ Flags; AddedInt8 }.
     $f = $Flags
-    if ($f -match '(?<!-)--lm-prefill-prearm\s+(?:off|always|auto)') {
-        $f = $f -replace '(?<!-)--lm-prefill-prearm\s+(?:off|always|auto)', '--lm-prefill-prearm always'
-    } else {
-        $f = $f + ' --lm-prefill-prearm always'
+    if (-not $AsMeasured) {
+        if ($f -match '(?<!-)--lm-prefill-prearm\s+(?:off|always|auto)') {
+            $f = $f -replace '(?<!-)--lm-prefill-prearm\s+(?:off|always|auto)', '--lm-prefill-prearm always'
+        } else {
+            $f = $f + ' --lm-prefill-prearm always'
+        }
     }
     # D34: every hybrid-MoE profile emits --hybrid-moe-slow-ms 10000 (ms; the 'slow host request' warnings then stay out of the console;
     # an explicit value in the row is kept, a re-completed output does not gain a second copy). Dense rows have no expert-cache engine.
@@ -476,7 +510,7 @@ function Complete-RowFlags {
         $f = $f + ' --hybrid-moe-lean-stall-ms 10000'
     }
     $addedInt8 = $false
-    if ($ComputeCap -match '^([0-9]+)\.([0-9]+)$') {
+    if (-not $AsMeasured -and $ComputeCap -match '^([0-9]+)\.([0-9]+)$') {
         $maj = [int]$Matches[1]; $min = [int]$Matches[2]
         if ($maj -lt 6 -or ($maj -eq 6 -and $min -le 1)) {
             $envHas = $false
@@ -1038,13 +1072,13 @@ function Test-DiskSpace {
 function Pick-Model {
     param([string]$key)
     # SDD D19: flat (model, quant) entries. -Model picks the model; -Quant
-    # picks the quant (default = the model's Default entry); numeric keys 1-7
+    # picks the quant (default = the model's Default entry); numeric keys 1-10
     # address the flat list directly.
     if ($key) {
         $pool = $script:MODELS | Where-Object { $_.Key -eq $key }
         if (-not $pool) {
-            if ($key -match '^[1-7]$') { return $script:MODELS[[int]$key - 1] }
-            ExitCode 1 "unknown model '$key' (choose qwen38, qwen36, flint, apex35, or 1-7)"
+            if ($key -match '^[1-9][0-9]?$' -and [int]$key -le $script:MODELS.Count) { return $script:MODELS[[int]$key - 1] }
+            ExitCode 1 "unknown model '$key' (choose qwen38, qwen36, flint, apex35, qwen4, or 1-$($script:MODELS.Count))"
         }
         if ($Quant) {
             $m = $pool | Where-Object { $_.Quant -eq $Quant } | Select-Object -First 1
@@ -1065,6 +1099,14 @@ function Pick-Model {
     return $script:MODELS | Where-Object { ($_.Key + '-' + $_.Quant) -eq $sel } | Select-Object -First 1
 }
 
+function Get-MissingModelFiles {
+    # SDD D36: the files of the entry that $dir does not have (a split build has two). Wrap the call in @().
+    param([object]$m, [string]$dir)
+    $names = @($m.File)
+    if ($m.PSObject.Properties['MoreFiles']) { $names += $m.MoreFiles }
+    return @($names | Where-Object { -not (Test-Path (Join-Path $dir $_)) })
+}
+
 function Resolve-ModelFile {
     # D20: settings phase - decides LOCAL_FILE (an existing local file) or
     # DOWNLOAD_TARGET (the table file, to be fetched by Download-Model in the
@@ -1073,7 +1115,11 @@ function Resolve-ModelFile {
     if (-not $dir) { $dir = $m.DefaultDir }
     if (-not (Test-Path $dir)) { $null = New-Item -ItemType Directory -Path $dir -Force }
     $local = Join-Path $dir $m.File
-    if (Test-Path $local) { $script:LOCAL_FILE = $local; $script:DOWNLOAD_TARGET = $null; return }
+    if (@(Get-MissingModelFiles -m $m -dir $dir).Count -eq 0) { $script:LOCAL_FILE = $local; $script:DOWNLOAD_TARGET = $null; return }
+    if (Test-Path $local) {
+        Say "model: $local is there, but not all of its parts; the rest is downloaded"
+        $script:LOCAL_FILE = $null; $script:DOWNLOAD_TARGET = $local; return
+    }
     # offer other ggufs in the dir
     $others = Get-ChildItem -Path $dir -Filter *.gguf -File -ErrorAction SilentlyContinue
     if ($others -and $others.Count -gt 0) {
@@ -1098,7 +1144,9 @@ function Download-Model {
     param([object]$m, [string]$dir, [scriptblock]$Status = $null)
     $file = Join-Path $dir $m.File
     $part = "$file.part"
-    $url = "https://huggingface.co/$($m.Repo)/resolve/main/$($m.File)"
+    $sub = ''
+    if ($m.PSObject.Properties['HfDir'] -and $m.HfDir) { $sub = "$($m.HfDir)/" }
+    $url = "https://huggingface.co/$($m.Repo)/resolve/main/$sub$($m.File)"
     # D20: called from the parallel phase (step 5) - the phase header already
     # announced this leg; no Step() here. When a -Status callback is supplied
     # (the parallel phase), the combined build|model status line is rendered
@@ -1199,6 +1247,19 @@ function Download-Model {
     return $file
 }
 
+# SDD D36: every missing file of the entry, one after the other
+function Download-ModelFiles {
+    param([object]$m, [string]$dir, [scriptblock]$Status = $null)
+    $sub = ''
+    if ($m.PSObject.Properties['HfDir']) { $sub = $m.HfDir }
+    foreach ($name in @(Get-MissingModelFiles -m $m -dir $dir)) {
+        $one = [pscustomobject]@{ Repo = $m.Repo; File = $name; SizeGib = $m.SizeGib; HfDir = $sub }
+        $script:DL_NAME = $name   # the status line reads this file's .part
+        $null = Download-Model -m $one -dir $dir -Status $Status
+        if ($MaxDownloadMib -gt 0) { break }   # test hook: the first file only
+    }
+}
+
 # VOD-6: fetch the vision projector with the model (same Hugging Face repo, same resume / Range /
 # token logic as the model). Nothing to do without vision or when the file is already there.
 function Download-Mmproj {
@@ -1244,7 +1305,7 @@ function Pick-Recipe {
         foreach ($a in $avail) {
             Write-Host ("    {0}  {1,-5} {2,-6} {3,-7} {4}" -f $a.Id, $a.Vram, $a.Ctx, $a.Quant, $a.Measured)
         }
-        if (IsMoeModel $m.Key) {
+        if ((IsMoeModel $m.Key) -and $m.Key -ne 'qwen4') {
             $cls = MoeClassRow '8g' '262k'
             if ($cls) { Write-Host ("    {0}  {1,-5} {2,-6} {3,-7} {4}" -f $cls.Id, $cls.Vram, $cls.Ctx, 'any MoE', ('(shared 8g profile of every MoE model) ' + $cls.Measured)) }
         }
@@ -1264,7 +1325,7 @@ function Check-RecipeQuant {
             Say "measured on $($m.File) with this row (owner, 8 GiB card, Linux): prompt 51,885 tokens at 537.42 t/s (96.5 s), 1,400 generated tokens at 30.88 t/s (32.39 ms per token)"
         }
     }
-    elseif ($r.Quant -ne $m.Quant) {
+    elseif ($r.Quant -ne 'any' -and $r.Quant -ne $m.Quant) {
         Warn "row $($r.Id) was measured on quant $($r.Quant); you chose $($m.Quant) ($($m.File)) - its speed/VRAM numbers are for $($r.Quant)"
     }
     return $r
@@ -1341,7 +1402,10 @@ function Emit-RunScript {
     if ($script:Vision) {
         $lines += '$mmproj = "' + $script:MmprojPath + '"'
         $lines += '# vision (not part of the measured row): --mmproj-on-demand keeps the projector (~0.84 GiB) in host RAM and on the GPU only while a request''s images are encoded (docs/plans/vision-on-demand-results.md). For a text-only server remove "--mmproj $mmproj --mmproj-on-demand" below.'
-        if ($m.Key -notin @('qwen36', 'apex35')) {
+        if ($r.Id -eq 'R10') {
+            $lines += '# vision on Qwen4 had a short check only (2 x GTX 1070, Linux, UD-Q3_K_XL: one photo read correctly, alone and after a 24k-token prompt). Windows and the other builds: the first image request is the test.'
+        }
+        elseif ($m.Key -notin @('qwen36', 'apex35')) {
             $lines += '# vision on this model is NOT measured: --mmproj-on-demand was measured on Qwen3.6-35B-A3B only (apex35 shares its architecture). The first image request on this model is the test; to go back to text only, remove the two vision flags below.'
         }
     }
@@ -1433,7 +1497,7 @@ if ($SkipModel -and -not $Model) {
     $noAsk = $true
 }
 if ($ModelFile -and -not $Model -and -not $noAsk) {
-    ExitCode 1 '-ModelFile requires -Model (qwen38|qwen36|flint|apex35) for recipe selection'
+    ExitCode 1 '-ModelFile requires -Model (qwen38|qwen36|flint|apex35|qwen4) for recipe selection'
 }
 
 if ($noAsk) {
@@ -1441,7 +1505,7 @@ if ($noAsk) {
     # sequentially here (there is no download leg to run in parallel with).
     $exe = Invoke-Build -repo $repo
     Ok "done: environment + repository + build (model/recipe steps skipped: -SkipModel without -Model)"
-    Ok "next: re-run with -Model qwen38|qwen36|flint|apex35 to pick a recipe and emit run-server.ps1"
+    Ok "next: re-run with -Model qwen38|qwen36|flint|apex35|qwen4 to pick a recipe and emit run-server.ps1"
     exit 0
 }
 
@@ -1475,6 +1539,13 @@ else {
 }
 $r = Pick-Recipe -m $m
 $script:RecipeId = $r.Id
+if ($m.Key -eq 'qwen4' -and -not $ModelFile) {
+    $ramGib = 0
+    try { $ramGib = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 0) } catch { }
+    if ($ramGib -gt 0 -and $ramGib -lt $m.SizeGib) {
+        Warn "this build is $($m.SizeGib) GiB and the machine has $ramGib GiB of RAM: the server will read parts of the model from disk while it runs (not measured)"
+    }
+}
 Say ("recipe $($r.Id): $($r.Measured)")
 if ($r.Note) { Say ("note: $($r.Note)") }
 # D22-C: the server port, asked with the other settings (before the heavy
@@ -1531,7 +1602,8 @@ elseif (-not $NoVision -and -not $MmprojFile) {
 $script:GpuCc = Detect-GpuArch
 if (-not $script:GpuCc) { Warn 'compute capability unavailable (nvidia-smi); the row flags stay as measured (no D22 additions)' }
 else { Say "card compute capability: $script:GpuCc" }
-$script:RowFlags = Complete-RowFlags -Flags $r.Flags -EnvText $r.Env -ComputeCap $script:GpuCc -Vision $script:Vision
+$asMeasured = [bool]($r.PSObject.Properties['AsMeasured'] -and $r.AsMeasured)
+$script:RowFlags = Complete-RowFlags -Flags $r.Flags -EnvText $r.Env -ComputeCap $script:GpuCc -Vision $script:Vision -AsMeasured $asMeasured
 $script:RowFlagsAddedInt8 = $script:RowFlags.AddedInt8
 # D12 (SDD 4.6): warning only, threshold by VRAM target.
 # D17: for device-pinned rows the check runs against the card the row will
@@ -1553,7 +1625,7 @@ if ($gpuLine -match '([\d,]+)\s*MiB') {
     elseif ($r.Vram -eq '8g') { $need = 8192 }
     if ($gpuMib -gt 0 -and $gpuMib -lt $need) {
         $card = 'a 24 GiB card'
-        if ($r.Id -eq 'R7') { $card = 'an 8 GiB card (GTX 1070)' }
+        if ($r.Id -in @('R7', 'R10')) { $card = 'an 8 GiB card (GTX 1070)' }
         Warn "GPU has $gpuMib MiB; row $($r.Id) was measured on $card (SDD D12: warning only, the server's memory guard fails loudly)"
     }
 }
@@ -1632,7 +1704,7 @@ elseif ($buildNeeded -and $script:DOWNLOAD_TARGET) {
     $script:DL_NAME = $m.File
     $script:DL_T0 = $t0
     try {
-        Download-Model -m $m -dir $mdir -Status $script:DL_STATUS
+        Download-ModelFiles -m $m -dir $mdir -Status $script:DL_STATUS
     } finally {
         # download failure already exits 5 (fail-fast); stop the build leg so
         # a 22-minute build does not keep running after an aborted download.
@@ -1682,12 +1754,13 @@ else {
             ExitCode 5 '-SkipDownload set but no local model found (expected ' + $script:DOWNLOAD_TARGET + ')'
         }
         Step 'Download model (Hugging Face; Ctrl-C keeps the .part for resume)'
-        Download-Model -m $m -dir $mdir
+        Download-ModelFiles -m $m -dir $mdir
     }
     Download-Mmproj -m $m     # VOD-6
     $exe = $binPath
 }
 
+if (-not $local) { $local = $script:DOWNLOAD_TARGET }   # a downloaded model: the emitted script must name it
 Test-RowFlags -r $r -exe $exe
 Emit-RunScript -r $r -modelFile $local -repo $repo -exe $exe
 Start-ServerNow -script (Join-Path $repo 'run-server.ps1') -repo $repo
