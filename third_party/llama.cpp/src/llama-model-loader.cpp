@@ -1633,7 +1633,8 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
             {
                 std::lock_guard<std::mutex> lk(g_mmap_share_mu);
                 struct stat sb;
-                if (g_mmap_share && use_mmap && !lazy.any() && fstat(file->file_id(), &sb) == 0) {
+                // lazy tensors share too: every instance loads the same file with the same lazy ranges, and a second mapping would page-lock a second copy of the expert banks
+                if (g_mmap_share && use_mmap && fstat(file->file_id(), &sb) == 0) {
                     const std::pair<uint64_t, uint64_t> key((uint64_t) sb.st_dev, (uint64_t) sb.st_ino);
                     mapping = g_mmap_shared[key].lock();
                     if (!mapping) {

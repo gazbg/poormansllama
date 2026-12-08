@@ -2381,6 +2381,7 @@ private:
             pp.warmup      = false;
             pp.fit_params  = false;
             pp.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+            pp.lm_prefill_peer_n_rs_seq = llama_n_rs_seq(ctx_tgt);   // no draft head here, but the same recurrent state layout
             llama_lm_prefill_follower_scope(true);
             llama_init_peer = common_init_from_params(pp);
             llama_lm_prefill_follower_scope(false);

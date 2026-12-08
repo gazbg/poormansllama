@@ -189,6 +189,11 @@ struct llama_lm_state {
     bool                   armed         = false;   // slot window, slab and pass scheduler are held for the next pass (live is true too)
     bool                   armed_batch   = false;   // ... for a batch the caller decided to send whole: taken whatever its size
     int32_t                armed_w       = 0;       // widest chunk the armed room was made for
+    int32_t                ubatch_cfg    = 0;       // the configured chunk width and slab segment; p.ubatch / p.segment are lower for a pass that did not fit with them (qwen4exp)
+    int32_t                segment_cfg   = 0;
+    int64_t                acq_depth     = 0;       // qwen4exp: the history length (cells) the room held now was sized for
+    int64_t                plan_cells    = 0;       // qwen4exp: the cell behind the last token of the batch being acquired
+    int64_t                est_extra     = 0;       // qwen4exp: by how much a pass took more than its estimate (the next estimates add it)
     int64_t                armed_n       = 0;       // tokens of the batch it was armed for (armed_batch)
     int64_t                n_arm         = 0;
     int64_t                n_arm_used    = 0;

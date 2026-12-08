@@ -25,6 +25,23 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-08 (Qwen4 on two GTX 1070, Linux)
+
+* Runs on one or two cards (`run-server-qwen4.sh`). Fixed: two-instance load, HTTP 500 at 100k and 177k, slowdown with depth. Details: `docs/plans/qwen4-layer-major.md`.
+
+## 2026-12-07 (H126 re-run, H127; MTP with `--lm-prefill` fixed; open pass accuracy gap)
+
+* **Fixed: `--lm-prefill` with MTP aborted since b13010** (`delta-net-base.cpp:154`): the pass switched rollback off (`n_rs_seq` = 0) but not the new `rs_replay`. A replay context now keeps `n_rs_seq` in the pass, each chunk keeps its own
+  replay count, the pending rows go into in-pass checkpoints and across the two GPUs, and the second GPU's context gets the same `n_rs_seq`. Qwen3.6-35B-A3B Q5_K_XL, 2x GTX 1070 (`build/pascal/h126-retest/rsfix/`): one against two GPUs
+  bit-identical (11 requests, checkpoints included); disabling the replay count or the checkpoint's pending count moves the replaying requests by 0.8 - 2.2 nats, with the fix they are within 0.3 of the plain graphs; drafting 55 - 78 % accepted.
+  Limits: qwen35moe only; draft on and off differ by up to 0.9 nats (first-token top-5), with and without the pass (replay against plain graphs).
+* **Open: the layer-major pass no longer agrees with the ordinary path on this card** (draft off, 512-token chunks both, 4,094 tokens): top token p 0.81 against 0.99, the second 36x more likely. The 2 December build agrees (0.99 / 0.99; one
+  prompt). Same bytes with and without the fix above. Not root-caused: eight engine commits lie between the two builds, the b13010 sync among them.
+* Merged main `291203ed` (clean build): 42 of those requests and a five-turn two-GPU session bit-identical to before; the new sweep carry-over / wrap-around with MTP is bit-identical on and off, and a prompt cut into four passes
+  equals one pass. The gap is unchanged. A cut whose last piece is under `--lm-prefill-min` sends that piece down the ordinary path: the first token moved by 2.2 nats (one prompt).
+* `--lm-prefill-attn-int8` has no effect since the sync (the server warns).
+* H126/H127 measured with MTP off: see `docs/plans/gtx1070-moe-mtp-optimization.md`. Deep rule unchanged.
+
 ## 2026-12-05 (llama.cpp synced to upstream b13010 for Qwen4)
 
 Record: `docs/plans/upstream-sync-plan.md` section 10 (decisions, gates, untested areas).

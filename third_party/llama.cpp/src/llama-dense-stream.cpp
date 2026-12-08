@@ -14,6 +14,7 @@
 #include "ggml-cuda.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 static constexpr int32_t k_ds_magic = 0x44535452;     // 'DSTR': op_params[4] of a marker node
@@ -22,8 +23,17 @@ void llama_dense_stream_deleter::operator()(llama_dense_stream * s) const {
     delete s;
 }
 
+static int g_head_tile = -1;     // -1: the environment variable decides, as in ggml-cuda
+
 void llama_fattn_head_tile(bool on) {
+    g_head_tile = on ? 1 : 0;
     ggml_backend_cuda_set_fattn_head_tile(on);
+}
+
+bool llama_fattn_head_tile_on();     // llama-lm-prefill.cpp
+bool llama_fattn_head_tile_on() {
+    const char * e = getenv("LLAMA_FATTN_HEAD_TILE");
+    return g_head_tile >= 0 ? g_head_tile != 0 : e != nullptr && e[0] == '1';
 }
 
 // the CUDA backend has ONE mark function: a second ring in the same process would take it over

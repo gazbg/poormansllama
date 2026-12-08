@@ -747,7 +747,9 @@ static bool hybrid_lm_vram(llama_context * ctx, int64_t need_bytes, int begin) {
                            (double) need_bytes/1048576.0, (double) margin_b/1048576.0, (long long) (free0/1048576), (long long) (hybrid_free_bytes()/1048576), slots0, slots1, g_hybrid_min_slots,
                            room_ok ? "true" : "false", shrunk ? 1 : 0);
             if (shrunk) {
-                hybrid_prefill_regrow(ctx);
+                // not at once: with --lm-prefill-free-sched the caller has given the context's compute buffers back for this attempt and reserves them again now; a regrow here takes
+                // that memory and the reservation fails (HTTP 500, "failed to allocate compute pp buffers"). The cache grows back at the first small decode, as after a pass.
+                g_lm_regrow_pending = true;
             }
             return false;
         }
@@ -795,7 +797,7 @@ static bool hybrid_lm_window(llama_context * ctx, int64_t need_bytes, int window
                        window_slots, (double) need_bytes/1048576.0, (double) margin_b/1048576.0, (long long) (free0/1048576), (long long) (hybrid_free_bytes()/1048576), slots0, slots1, pass_floor);
         if (ok) {
             llama_moe_hybrid_window_leave_impl(false);
-            hybrid_prefill_regrow(ctx);
+            g_lm_regrow_pending = true;     // at the first small decode (see hybrid_lm_vram)
         }
         return false;
     }
