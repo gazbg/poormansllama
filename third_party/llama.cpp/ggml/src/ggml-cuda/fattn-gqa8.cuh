@@ -33,12 +33,14 @@ static __device__ __forceinline__ int sx8(uint32_t x, int i) {   // signed byte 
 }
 
 // exact (H46): the dot product of Q and K in f32 on the dequantized K (Q is not quantized to q8_1): slower per key than dp4a, but without the approximation
-template <bool exact>
+// sparse: one row, and only the keys of rows_[0 .. *count_) are read (a selection mask such as QSA's), the mask stays indexed by cell
+template <bool exact, bool sparse = false>
 __launch_bounds__(128, 2)
 static __global__ void kernel(
         const char * Qp_, const char * Kp_, const char * Vp_, const half * mask_,
         float * dst_, float2 * dst_meta_,
-        const float scale, const int N, const int nb01, const int nb02, const int nb11, const int nb12, const int nb21, const int nb22, const int mask_stride, const int n_head) {
+        const float scale, const int N, const int nb01, const int nb02, const int nb11, const int nb12, const int nb21, const int nb22, const int mask_stride, const int n_head,
+        const int * rows_, const int * count_) {
 #ifdef FLASH_ATTN_AVAILABLE
     // No GGML_CUDA_RESTRICT in the signature: with it, the host pass of this TEMPLATE kernel gives nvcc's generated stub a primary template whose
     // reference parameters carry __restrict__ and explicit specializations that do not, and MSVC rejects that (C2912: "explicit specialization ... is
@@ -102,13 +104,16 @@ static __global__ void kernel(
     const int vwa  = voff & ~3;
     const int vsh  = (voff & 3) * 8;                 // 16 for even blocks, 0 for odd blocks
 
-    for (int k0 = blockIdx.y * TILE; k0 < N; k0 += gridDim.y * TILE) {
-        const int key = k0 + warp * 32 + lane;
+    const int n_keys = sparse ? *count_ : N;
+    for (int k0 = blockIdx.y * TILE; k0 < n_keys; k0 += gridDim.y * TILE) {
+        const int  key  = k0 + warp * 32 + lane;
+        const bool pad  = sparse && key >= n_keys;          // past the selection: no contribution
+        const int  cell = !sparse ? key : pad ? 0 : rows_[key];
 
         // QK: one thread per key, the row (272 B) is read once as 17 x 16 B
         uint32_t w[68];
         {
-            const uint4 * rowp = (const uint4 *) (Kp + (size_t) key * nb11);
+            const uint4 * rowp = (const uint4 *) (Kp + (size_t) cell * nb11);
 #pragma unroll
             for (int g = 0; g < 17; ++g) {
                 const uint4 v = rowp[g];
@@ -171,9 +176,9 @@ static __global__ void kernel(
                 }
             }
         }
-        const float mk = __half2float(mask[key]);
+        const float mk = __half2float(mask[cell]);
 #pragma unroll
-        for (int h = 0; h < NH; ++h) S[h] += mk;
+        for (int h = 0; h < NH; ++h) S[h] = pad ? -INFINITY : S[h] + mk;
 
         // online softmax over the 32 keys of this warp's tile
         float p[NH];
@@ -196,7 +201,8 @@ static __global__ void kernel(
         const char * Vt = Vp + (size_t) (k0 + warp * 32) * nb21;
 #pragma unroll 4
         for (int kk = 0; kk < 32; ++kk) {
-            const char * vr = Vt + (size_t) kk * nb21;
+            const int    vk = k0 + warp * 32 + kk;
+            const char * vr = !sparse ? Vt + (size_t) kk * nb21 : Vp + (size_t) (vk < n_keys ? rows_[vk] : 0) * nb21;
             const float4 pa = *(const float4 *) &Pw[warp][kk * 8];
             const float4 pb = *(const float4 *) &Pw[warp][kk * 8 + 4];
             const float  dv = __half2float(*(const half *) (vr + 34 * blk));
@@ -349,14 +355,12 @@ static int ggml_cuda_fattn_gqa8_parallel_blocks(const int N, const int nkv, cons
 
 // scale is the op's own softmax scale (op_params[0]), applied to Q before it is quantized, like launch_fattn() does
 static void ggml_cuda_fattn_gqa8_launch(const char * Q, const int nb01, const int nb02, const char * K, const int nb11, const int nb12, const char * V, const int nb21, const int nb22,
-        const half * mask, const int mask_stride, float * dst, float * dst_tmp, float2 * dst_meta, const int N, const int nkv, const int nrows, const int pb, const float scale, const bool exact, cudaStream_t stream) {
-    if (exact) {
-        fattn_gqa8::kernel<true><<<dim3(nrows, pb, nkv), dim3(32, fattn_gqa8::NW, 1), 0, stream>>>(
-            Q, K, V, mask, pb > 1 ? dst_tmp : dst, dst_meta, scale, N, nb01, nb02, nb11, nb12, nb21, nb22, mask_stride, nkv * fattn_gqa8::NH);
-    } else {
-        fattn_gqa8::kernel<false><<<dim3(nrows, pb, nkv), dim3(32, fattn_gqa8::NW, 1), 0, stream>>>(
-            Q, K, V, mask, pb > 1 ? dst_tmp : dst, dst_meta, scale, N, nb01, nb02, nb11, nb12, nb21, nb22, mask_stride, nkv * fattn_gqa8::NH);
-    }
+        const half * mask, const int mask_stride, float * dst, float * dst_tmp, float2 * dst_meta, const int N, const int nkv, const int nrows, const int pb, const float scale, const bool exact, cudaStream_t stream,
+        const int * rows = nullptr, const int * count = nullptr) {
+    const auto kernel = rows ? (exact ? fattn_gqa8::kernel<true, true>  : fattn_gqa8::kernel<false, true>) :
+                               (exact ? fattn_gqa8::kernel<true, false> : fattn_gqa8::kernel<false, false>);
+    kernel<<<dim3(nrows, pb, nkv), dim3(32, fattn_gqa8::NW, 1), 0, stream>>>(
+        Q, K, V, mask, pb > 1 ? dst_tmp : dst, dst_meta, scale, N, nb01, nb02, nb11, nb12, nb21, nb22, mask_stride, nkv * fattn_gqa8::NH, rows, count);
     CUDA_CHECK(cudaGetLastError());
     if (pb > 1) {
         flash_attn_combine_results<fattn_gqa8::D><<<dim3(nrows, nkv * fattn_gqa8::NH, 1), dim3(fattn_gqa8::D, 1, 1), pb * sizeof(float2), stream>>>(dst_tmp, dst_meta, dst, pb);
@@ -364,7 +368,8 @@ static void ggml_cuda_fattn_gqa8_launch(const char * Q, const int nb01, const in
     }
 }
 
-static void ggml_cuda_flash_attn_ext_gqa8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+// sparse: the op has one row and a selection of at most op_params[4] keys (ggml_cuda_flash_attn_ext_decode_shall_use_sparse)
+static void ggml_cuda_flash_attn_ext_gqa8(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool sparse) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -381,16 +386,23 @@ static void ggml_cuda_flash_attn_ext_gqa8(ggml_backend_cuda_context & ctx, ggml_
     const int nkv   = (int) K->ne[2];
     const int nrows = (int) Q->ne[1];
     const bool exact = nrows >= ggml_cuda_fattn_gqa8_exact_rows();
-    const int pb    = ggml_cuda_fattn_gqa8_parallel_blocks(N, nkv, nrows, ggml_cuda_info().devices[ctx.device].nsm, ggml_cuda_fattn_gqa8_occupancy(ctx.device, exact));
+    const int n_sel = sparse ? ggml_get_op_params_i32(dst, 4) : 0;
+    const int pb    = ggml_cuda_fattn_gqa8_parallel_blocks(sparse ? n_sel : N, nkv, nrows, ggml_cuda_info().devices[ctx.device].nsm, ggml_cuda_fattn_gqa8_occupancy(ctx.device, exact));
 
     // the pool is a stack: allocate in declaration order so that the destructors free in reverse
+    ggml_cuda_pool_alloc<int>    selection(ctx.pool()); // n_sel keys of the row, then their number
     ggml_cuda_pool_alloc<float>  dst_tmp(ctx.pool());
     ggml_cuda_pool_alloc<float2> dst_meta(ctx.pool());
+    if (sparse) {
+        GGML_ASSERT(nrows == 1 && n_sel > 0);
+        selection.alloc((size_t) n_sel + 1);
+        ggml_cuda_flash_attn_ext_compact_mask(mask, selection.ptr, selection.ptr + n_sel, 1, 1, n_sel, ctx.stream());
+    }
     if (pb > 1) {
         dst_tmp.alloc((size_t) pb * ggml_nelements(dst));
     }
     dst_meta.alloc((size_t) pb * ggml_nrows(dst));
     ggml_cuda_fattn_gqa8_launch((const char *) Q->data, (int) Q->nb[1], (int) Q->nb[2], (const char *) K->data, (int) K->nb[1], (int) K->nb[2],
         (const char *) V->data, (int) V->nb[1], (int) V->nb[2], (const half *) mask->data, (int) (mask->nb[1] / sizeof(ggml_fp16_t)), (float *) dst->data, dst_tmp.ptr, dst_meta.ptr,
-        N, nkv, nrows, pb, scale, exact, ctx.stream());
+        N, nkv, nrows, pb, scale, exact, ctx.stream(), sparse ? selection.ptr : nullptr, sparse ? selection.ptr + n_sel : nullptr);
 }

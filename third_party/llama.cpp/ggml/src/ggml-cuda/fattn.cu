@@ -198,6 +198,50 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 
     return false;
 }
+static bool ggml_cuda_flash_attn_ext_decode_shall_use_sparse(const int, const ggml_tensor *) {
+    return false;
+}
+#else
+// Opt-in (LLAMA_FATTN_PASCAL_SPARSE=1): NVIDIA cards without tensor cores (Pascal and older) have no sparse MMA kernel, so a selection of
+// n_kv_max keys per query (QSA) is otherwise masked out of a scan of the whole cache. The tile kernel (prompt batches) and the packed
+// decode kernel (one row) gather the selected keys instead.
+static bool ggml_cuda_fattn_pascal_sparse() {
+    static const bool on = [] { const char * e = getenv("LLAMA_FATTN_PASCAL_SPARSE"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
+// the parts of the test that do not depend on the kernel: a plain selection mask over a cache much longer than the selection
+static bool ggml_cuda_fattn_pascal_sparse_mask(const int cc, const ggml_tensor * dst) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * mask = dst->src[3];
+
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    const int n_kv_max = ggml_get_op_params_i32(dst, 4);
+
+    return ggml_cuda_fattn_pascal_sparse() && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA &&
+        mask != nullptr && mask->type == GGML_TYPE_F16 && mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+        dst->src[5] == nullptr && !ggml_flash_attn_ext_bias_is_indexed(dst) && max_bias == 0.0f && logit_softcap == 0.0f &&
+        n_kv_max > 0 && K->ne[1] % FATTN_KQ_STRIDE == 0 && K->ne[1] >= 4*(int64_t) n_kv_max;
+}
+
+bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+
+    // one query row per block, so only for batches that take the dense tile kernel anyway: one or two rows keep the vector kernel, which
+    // reads a quantized cache in place (the tile kernel needs an f16 copy of all of it)
+    return DKQ == DV && (DKQ == 128 || DKQ == 256) && (Q->ne[2] / K->ne[2]) % 8 == 0 && Q->ne[1] > 2 &&
+        ggml_cuda_fattn_pascal_sparse_mask(cc, dst);
+}
+
+// one query token in the packed decode kernel (fattn-gqa8.cuh), which has the selection of that one row
+static bool ggml_cuda_flash_attn_ext_decode_shall_use_sparse(const int cc, const ggml_tensor * dst) {
+    return dst->src[0]->ne[1] == 1 && dst->src[3] != nullptr && dst->src[3]->ne[3] == 1 && ggml_cuda_fattn_pascal_sparse_mask(cc, dst);
+}
 #endif // GGML_USE_HIP
 
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
@@ -1093,7 +1137,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             break;
         case BEST_FATTN_KERNEL_VEC:
             if (ggml_cuda_fattn_gqa8_applies(dst)) {
-                ggml_cuda_flash_attn_ext_gqa8(ctx, dst);
+                ggml_cuda_flash_attn_ext_gqa8(ctx, dst, ggml_cuda_flash_attn_ext_decode_shall_use_sparse(ggml_cuda_info().devices[ctx.device].cc, dst));
             } else {
                 ggml_cuda_flash_attn_ext_vec(ctx, dst);
             }

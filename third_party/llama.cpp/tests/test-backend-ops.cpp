@@ -15576,6 +15576,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {12, 2}, 8192, 67, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
+    // Qwen4 QSA: 256/256, gqa 8, 2048 selected keys plus the tail, quantized cache, decode and prompt batches
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 2}, 8448, 1, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, false, 2052));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {4, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, false,  257));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, false,  257));
+        for (int64_t nb : {1, 3, 64, 513}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 16384, nb, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, false, 2052));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 2}, 8448, 32, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, false, 2052));
+    }
+
     // sparse mask + quantized cache
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
@@ -16650,6 +16661,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_XXS, GGML_TYPE_F32, 6144, 2048,  5120, {1, 1}, {1, 1})); // gated delta net gate
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32,  5120, 2048,  6144, {1, 1}, {1, 1})); // gated delta net out
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 12288, 2048,  5120, {1, 1}, {1, 1})); // attention q (with gate)
+    // Qwen4 QSA prompt chunk and decode at depth (2048 selected keys plus the tail, quantized cache)
+    for (int64_t kv : {16384, 102400}) {
+        for (int64_t nq : {1, 512}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2052));
+        }
+    }
     // sparse decode at long context
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,    0));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));

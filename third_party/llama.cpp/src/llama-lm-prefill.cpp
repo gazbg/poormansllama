@@ -45,6 +45,8 @@
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
 
+bool llama_fattn_head_tile_on();     // llama-dense-stream.cpp
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1016,7 +1018,8 @@ bool llama_context::lm_acquire(const llama_lm_plan & pl) {
     }
     if (S.armed) {
         // G42: the resources were prepared (in the idle time, or for this very batch): adopt them when they are big enough, else give them back and acquire again (the cache is shrunk already: no new shrink)
-        if (S.slab_tokens >= std::min<int64_t>(pl.n, S.p.segment) && S.armed_w >= wmax) {
+        const bool deep_enough = model.arch != LLM_ARCH_QWEN4EXP || (int64_t) pl.c0 + pl.n_old + pl.n <= S.acq_depth;
+        if (S.slab_tokens >= std::min<int64_t>(pl.n, S.p.segment) && S.armed_w >= wmax && deep_enough) {
             S.armed        = false;
             S.armed_batch  = false;
             S.cur_w        = wmax;
@@ -1031,6 +1034,7 @@ bool llama_context::lm_acquire(const llama_lm_plan & pl) {
         lm_release();
     }
     S.plan_depth = (int64_t) pl.p0 + pl.n;     // T-DV-08: the V4.1 compute buffer grows with the depth of the batch's last token
+    S.plan_cells = (int64_t) pl.c0 + pl.n_old + pl.n;
     if (lm_window_wanted()) {
         // T-POOL-03: the KV rows of the whole batch are committed before the window is taken, so that the cache size chosen for the pass accounts for them (a commit that needs memory
         // shrinks the cache; the chunks' apply() would commit the same rows one chunk at a time)
@@ -1277,7 +1281,29 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
         }
         sched_est = est;
     }
-    S.est_pass = mem_.dsv4 != nullptr ? sched_est : 0;
+    // qwen4exp: every attention layer builds the QSA selection mask [n_kv, chunk] (f16) and the pooled indexer scores [n_kv/4, chunk] (f32), and a quantized KV cache is read through an f16 copy of
+    // one layer's K and V (one KV head at a time with --fattn-head-tile). That grows with history x chunk, so the footprint of the last (shallower) pass is no guide and a pass that runs out of device
+    // memory half way cannot recover: size it from the history. On GTX 1070 the formula was 8..180 MiB above every footprint measured from 32k to 196k tokens (docs/plans/qwen4-layer-major.md).
+    if (model.arch == LLM_ARCH_QWEN4EXP && mem_.attn != nullptr) {
+        // in a decode the end of the batch is known; an idle preparation expects its tokens behind what sequence 0 holds now (lm_acquire checks that the batch is not deeper)
+        const int64_t depth = (in_decode ? std::max<int64_t>(S.plan_cells, n_tokens) : (int64_t) memory->seq_pos_max(0) + 1 + n_tokens) + 256;
+        int64_t kv_per_cell = 0;     // bytes of one cell in the attention cache: lazily committed rows come out of the free device memory while the pass runs
+        int64_t n_head_kv   = 1;
+        for (int il = 0; il < (int) model.hparams.n_layer(); ++il) {
+            if (!model.hparams.is_recr(il)) {
+                kv_per_cell += (int64_t) (ggml_row_size(mem_.attn->type_k(), model.hparams.n_embd_k_gqa(il)) + ggml_row_size(mem_.attn->type_v(), model.hparams.n_embd_v_gqa(il)));
+                n_head_kv    = std::max<int64_t>(n_head_kv, model.hparams.n_head_kv(il));
+            }
+        }
+        int64_t copy_per_cell = (ggml_is_quantized(mem_.attn->type_k()) ? 2*(int64_t) model.hparams.n_embd_k_gqa_max() : 0) +
+                                (ggml_is_quantized(mem_.attn->type_v()) ? 2*(int64_t) model.hparams.n_embd_v_gqa_max() : 0);
+        if (llama_fattn_head_tile_on()) {
+            copy_per_cell /= n_head_kv;
+        }
+        sched_est = (int64_t) ((48.0 + 0.135*(double) wmax)*1048576.0) + depth*(3*(int64_t) wmax + copy_per_cell) + (mem_.attn->is_lazy() ? n_tokens*kv_per_cell : 0) + S.est_extra;
+        S.acq_depth = depth;
+    }
+    S.est_pass = mem_.dsv4 != nullptr || model.arch == LLM_ARCH_QWEN4EXP ? sched_est : 0;
     const int64_t need = slot_total + (int64_t) n_halves*(int64_t) half + swa_total + (int64_t) dsv4_carry_bytes + sched_est + (int64_t) 64*1048576;
 
     auto * const vram_hook = lm_follower ? nullptr : llama_lm_vram_hook;     // H94: the follower's GPU has no hybrid expert cache
@@ -1510,6 +1536,9 @@ void llama_context::lm_pass_measure() {
         }
         if (lm_log_on()) {
             LLAMA_LOG_WARN("lm-prefill: footprint beyond the slot window and the slab: %.0f MiB (widest chunk %d)\n", (double) var/1048576.0, (int) S.cur_w);
+        }
+        if (S.est_pass > 0 && var > S.est_pass && model.arch == LLM_ARCH_QWEN4EXP) {
+            S.est_extra += var - S.est_pass;
         }
         if (S.est_pass > 0 && var > S.est_pass) {
             LLAMA_LOG_WARN("lm-prefill: the pass took %.0f MiB beyond its compute-buffer estimate of %.0f MiB (widest chunk %d, depth %lld): the device rows and a keep-free margin were sized on the estimate\n",
@@ -2602,6 +2631,22 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         }
     }
 
+    // The bank feed goes round: behind the last layers of a sweep, the first banks of the next sweep are staged into the free slots. LLAMA_LM_WRAP=0 turns this off.
+    static const bool wrap_env = getenv("LLAMA_LM_WRAP") == nullptr || atoi(getenv("LLAMA_LM_WRAP")) != 0;
+    const bool wrap_ok = wrap_env && !S.bank && role == 0 && !lm_follower;
+    // another decode follows right behind: its first banks are staged behind the last layers of this one, and the resources stay.
+    // Not for qwen4exp: its attention mask grows with the depth, and a kept pass is not checked for room again (it failed on 8 GiB cards)
+    bool carry = wrap_ok && S.carry_n >= P.min_tokens && !S.pool_win && !S.main_freed && !S.hslab_on && S.peer_ctx == nullptr && !(dstream && dstream->is_suspended()) &&
+        model.arch != LLM_ARCH_QWEN4EXP;
+    S.keep = false;
+    if (wrap_ok && (n_segs > 1 || carry) && lmem.attn != nullptr && lmem.attn->is_lazy()) {
+        // all KV rows of the batch (and of the next one) now: a commit is slow while bank copies run, and the expert cache cannot shrink once the staging copies from it
+        const int64_t rows_end = (int64_t) pl.c0 + pl.n_old + chunk_t0[n_chunks - 1] + pl.widths[n_chunks - 1] + (carry ? S.carry_n : 0);
+        if (!lmem.attn->lazy_commit_rows((uint32_t) std::min<int64_t>(rows_end, (int64_t) lmem.attn->get_size()), this)) {
+            carry = false;
+        }
+    }
+
     // T-POOL-01: the experts that the expert cache holds are copied from the card. The KV rows of the whole batch are committed first (a commit that needs memory shrinks the cache,
     // which must not happen while the staging copies from it); the chunks' apply() would commit the same rows one chunk at a time.
     if (lm_reuse_wanted(S) && !lm_follower && lm_role == 0 && lmem.dsv4 == nullptr && !S.bank) {
@@ -2615,18 +2660,6 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         lm_reuse_end(S);
         lm_reuse_begin(S);
         S.ls->lm_inplace_now = S.ls->lm_window_inplace;     // T-POOL-04: inside the decode now, also for a pass prepared in the idle time (nothing is being staged at this point)
-    }
-
-    // The bank feed goes round: behind the last layers of a sweep, the first banks of the next sweep are staged into the free slots. LLAMA_LM_WRAP=0 turns this off.
-    static const bool wrap_env = getenv("LLAMA_LM_WRAP") == nullptr || atoi(getenv("LLAMA_LM_WRAP")) != 0;
-    const bool wrap_ok = wrap_env && !S.bank && role == 0 && !lm_follower;
-    // another decode follows right behind: its first banks are staged behind the last layers of this one, and the resources stay
-    const bool carry = wrap_ok && S.carry_n >= P.min_tokens && !S.pool_win && !S.main_freed && !S.hslab_on && S.peer_ctx == nullptr && !(dstream && dstream->is_suspended());
-    S.keep = false;
-    if (wrap_ok && (n_segs > 1 || carry) && lmem.attn != nullptr && lmem.attn->is_lazy()) {
-        // all KV rows of the batch (and of the next one) now: a commit is slow while bank copies run
-        const int64_t rows_end = (int64_t) pl.c0 + pl.n_old + chunk_t0[n_chunks - 1] + pl.widths[n_chunks - 1] + (carry ? S.carry_n : 0);
-        lmem.attn->lazy_commit_rows((uint32_t) std::min<int64_t>(rows_end, (int64_t) lmem.attn->get_size()), this);
     }
 
     // statistics for the caller (llama_lm_prefill_set_progress)
@@ -3641,6 +3674,8 @@ bool llama_context::lm_prearm(llama_seq_id seq, int64_t n_tokens) {
     if (S.carried) {
         lm_reuse_end(S);  // finish the copies out of the expert cache now
     }
+    S.p.ubatch  = S.ubatch_cfg;
+    S.p.segment = S.segment_cfg;
     // H106: rollback snapshots (MTP, n_rs_seq > 0) are no reason to refuse: the pass runs the plain graphs on plane 0 (its plan declines a sequence that stands elsewhere), and a recurrent blob
     // holds the one plane the sequence stands in, so the blobs it keeps are the ones the live state would give. An rs_replay blob also holds the pending rows and their count at the cut.
     if (cparams.embeddings || cparams.embeddings_nextn || !sampling.samplers.empty() || !cparams.causal_attn || !cparams.flash_attn ||
@@ -3732,14 +3767,38 @@ bool llama_context::lm_decode_begin(const llama_batch & b, llama_lm_plan & plan)
     S.expect_n = 0;
     S.snaps.clear();                       // the snapshots of an earlier decode go
     S.ring_failed = false;                 // T-RT-2: a failure belongs to one decode
+    S.p.ubatch  = S.ubatch_cfg;            // the last pass may have run with a shorter segment or narrower chunks
+    S.p.segment = S.segment_cfg;
     plan = lm_make_plan(b);
+    bool on = plan.ok && lm_acquire(plan);
+    // qwen4exp: a long history may leave no room for the pass (its memory grows with history x chunk width, see lm_acquire_n), so smaller ones are tried before the ordinary path. A shorter slab
+    // segment goes first: its HC state is 4 x n_embd per token (1 GiB for 16k tokens in f32) and it costs only one more sweep of the banks, while a narrower chunk costs compute speed.
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        const std::pair<int32_t, int32_t> steps[] = { { 1, 2 }, { 2, 2 }, { 4, 2 }, { 4, 4 }, { 8, 4 }, { 8, 8 } };     // divisors of the chunk width and of the segment
+        for (const auto & step : steps) {
+            const int32_t ub  = S.ubatch_cfg/step.first;
+            const int32_t seg = S.segment_cfg/step.second;
+            const bool same = ub == S.p.ubatch && std::min<int64_t>(b.n_tokens, seg) == std::min<int64_t>(b.n_tokens, S.p.segment);
+            if (on || !plan.ok || same || ub < 256 || seg < ub || seg % ub != 0) {
+                continue;
+            }
+            S.p.ubatch  = ub;
+            S.p.segment = seg;
+            llama_lm_plan smaller = lm_make_plan(b);
+            if (!smaller.ok) {
+                break;
+            }
+            LLAMA_LOG_WARN("lm-prefill: trying chunks of %d tokens, segments of %d\n", (int) ub, (int) seg);
+            plan = std::move(smaller);
+            on = lm_acquire(plan);
+        }
+    }
     S.snap_req.clear();                    // a request holds for one decode
     if (!plan.ok) {
         S.armed_batch = false;             // the batch armed for was not this one
     }
     lm_note(b, plan);
     if (plan.ok) {
-        const bool on = lm_acquire(plan);
         plan.ok = on;
         if (!on) {
             lm_ring_drop();                // T-RT-2: a declined batch holds nothing
@@ -3908,6 +3967,8 @@ bool llama_context::lm_prefill_enable(const llama_lm_prefill_params & p, std::st
 
     auto S = std::unique_ptr<llama_lm_state, llama_lm_state_deleter>(new llama_lm_state());
     S->p        = p;
+    S->ubatch_cfg = p.ubatch;
+    S->segment_cfg = p.segment;
     S->reuse_on = lm_reuse_on(model);
     S->act_type = p.act_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F32;
     S->n_layer  = (int) model.hparams.n_layer();
