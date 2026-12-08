@@ -51,6 +51,11 @@ Choose the model only:
    5) qwen36: MoE - Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf, 24.7 GiB [Q: q5k_xl (alt)]
    6) qwen36: MoE + MTP - Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf, 36.4 GiB [Q: q8k_xl (alt)]
    7) apex35: MoE + MTP - Apex-35B-V1.0-Q5_K_M.gguf, 23.6 GiB [Q: q5k_m]
+   8) qwen4: MoE - Qwen4-35B-A3B-UD-Q4_K_M (2 files), 32.8 GiB [Q: q4k_m]
+   9) qwen4: MoE - Qwen4-35B-A3B-UD-Q4_K_XL (2 files), 33.8 GiB [Q: q4k_xl (alt)]
+  10) qwen4: MoE - Qwen4-35B-A3B-UD-IQ4_XS (2 files), 29.8 GiB [Q: iq4_xs (alt)]
+
+Qwen4 has settings for `8g` and `full` only, measured on other builds of the same model (docs/SETUP.md).
 
 You should not see a difference in speed between Q4 and Q5 models , the main difference is how much free RAM will it leave when loaded for your needs. 
 

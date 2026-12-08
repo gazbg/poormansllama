@@ -515,8 +515,7 @@ the next estimates add the excess).
 
 Still slow:
 
-- Small turns. With two instances the pass starts at 1,024 tokens, and a 1,030-token batch took 8 s on the ordinary path while a
-  1,069-token pass took 3.8 s at 220k. A lower `--lm-prefill-min` was not measured.
+- Small turns (next section; the flags there came after this run).
 - Decode falls with depth (table). Not investigated.
 
 Observed:
@@ -526,5 +525,55 @@ Observed:
 - The first requests after a cold start are slower (the model is read from disk): 550 against 745 tok/s on a 3.6k prompt.
 
 Not tested: vision, MTP, `--hybrid-moe-pool`, hours of use, host ctest, memcheck.
-With `--gpu-instances` the Qwen4 short-batch defaults (experts on the CPU below 700 tokens, pass from 700) are not applied
-(`server-context.cpp`); the pass starts at 1,024 tokens, and which is faster on this CPU was not measured.
+
+### Short turns, two cards (2026-12-08)
+
+A turn is read in up to four batches: the previous reply, the new text, and two tail batches behind the context checkpoints
+(24 and 4 tokens before). The ordinary path took 1.25-1.7 s for 75-130 tokens and 5-6 s for 800-900; a pass takes about 2.5 s
+whatever its size (it copies all 40 expert banks); the 24-token batch 0.75-1.3 s.
+
+Test `small:2`: two histories, turns of 150-900 new tokens of tool output at 20k and 150k, one session and then both at once,
+24 turns. Prompt time summed over the turns, against the earlier script flags in the same sweep:
+
+| setting | prompt time | note |
+|---|---|---|
+| `--lm-prefill-min 700`; `256` | 0.94x; 0.90x | helps only batches above the value |
+| `GGML_OP_OFFLOAD_MIN_BATCH=700` (experts on the CPU, the one-card default); with min 700 | 1.82x; 1.54x | four cores for two instances |
+| `--lm-prefill-prearm off` | 0.96x | an unused preparation costs a 0.5 s reload of the expert cache |
+| second sweep: min 400, prearm auto | 0.89x | |
+| second sweep: min 400, prearm auto, `--lm-prefill-ckpt-chunk 4` | 0.75x | 0.2-3.7 s less per turn, median 1.2 s |
+
+The script now passes the last row's flags with two cards (`--lm-prefill-min 400 --lm-prefill-prearm auto
+--lm-prefill-ckpt-chunk 4`). One card keeps the earlier flags: not measured there.
+
+Check with two agent sessions to 70k, thinking on, new flags and old in one run each (`final-new`, `final-current`):
+
+| | old | new |
+|---|---|---|
+| turns that re-read more than the previous reply | 0 of 27 | 0 of 27 |
+| prompt time, 8 turns under 1,100 new tokens | 54.2 s | 38.9 s |
+| prompt time, 14 turns over 3,600 | 281 s | 283 s |
+| decode (different replies) | 23.7 tok/s | 24.6 tok/s |
+| recall turns with every code word | 4 of 4 | 4 of 4 |
+
+Limit of the 4-token tail: a client that changes the 9th to 28th token from the end of the previous prompt would make the
+server re-read the last message. Not seen in these flows.
+
+Answers in `small:2`: the model often copies the test's fixed replies instead of giving the code word, also from an empty cache
+with the pass and the new attention code off, so the test now asks for the word after each depth with the answer started.
+Nine turns, cached against from an empty cache, idle preparation on and off: the texts split only at near-ties (the cached
+token 0.01-0.66 nats behind). One first-token difference of 2.8 nats (preparation on) did not come back in a rerun (0.003).
+
+Next lever, not built: one batch per turn (`--lm-prefill-fuse`) is refused for qwen4exp because its pass takes no context
+checkpoints inside it. It would remove the reply batch and the tail batches; expected 0.5-1.5 s a turn.
+
+### Setup wizard and a vision check (2026-12-08)
+
+`setup.sh` / `setup.ps1` list Qwen4 with UD-Q4_K_M, UD-Q4_K_XL and UD-IQ4_XS (`docs/setup-wizard-sdd.md` D36). None of the three
+was run: their tensor types, read from the file headers, are all ones this engine already runs (K-quants, IQ4_XS, IQ4_NL), and
+the second file is the same in all three. The 8 GiB row is `run-server-qwen4.sh`'s command.
+
+Vision, once, on UD-Q3_K_XL with the two-card flags plus `--mmproj mmproj-BF16.gguf --mmproj-on-demand`: a newspaper photo's
+headline and year read correctly, the headline again on top of a 24k-token history, text requests before and after, no error
+lines. The wizard's generated script (vision on) started, and answered one request and two at once. Not tested: several images,
+long image sessions, Windows.

@@ -64,11 +64,11 @@ kase flint  q5k_xl full 262k R4
 kase qwen36 q4k_m  16g  262k R8
 kase qwen36 q8k_xl full 262k R5
 
-# D25: the apex35 Q6_K_L build is no longer offered (the flat list has 7 entries, picks are 1-7)
-[ "${#M_KEYS[@]}" = 7 ] && [ "${#M_QUANTS[@]}" = 7 ] && [ "${#M_FILES[@]}" = 7 ] && [ "${#M_REPOS[@]}" = 7 ] && [ "${#M_SIZES_GIB[@]}" = 7 ] && [ "${#M_SIZES_GIB_INT[@]}" = 7 ] && [ "${#M_KINDS[@]}" = 7 ] && [ "${#M_DIRS[@]}" = 7 ] && [ "${#M_DEFAULTS[@]}" = 7 ]; check 'model table: 7 entries in every array' $?
+# D25: the apex35 Q6_K_L build is no longer offered. D36 added the three Qwen4 builds: 10 entries, picks are 1-10
+[ "${#M_KEYS[@]}" = 10 ] && [ "${#M_QUANTS[@]}" = 10 ] && [ "${#M_FILES[@]}" = 10 ] && [ "${#M_REPOS[@]}" = 10 ] && [ "${#M_SIZES_GIB[@]}" = 10 ] && [ "${#M_SIZES_GIB_INT[@]}" = 10 ] && [ "${#M_KINDS[@]}" = 10 ] && [ "${#M_DIRS[@]}" = 10 ] && [ "${#M_DEFAULTS[@]}" = 10 ] && [ "${#M_HF_DIRS[@]}" = 10 ] && [ "${#M_MORE_FILES[@]}" = 10 ]; check 'model table: 10 entries in every array' $?
 case " ${M_QUANTS[*]} " in *" q6k_l "*) false ;; *) true ;; esac; check 'model table: no q6k_l entry' $?
 OUT=$( (mi apex35 q6k_l) 2>&1 ); echo "$OUT" | grep -q "no 'q6k_l' build for apex35 (available: q5k_m)"; check "mi apex35 q6k_l is refused with the available list" $?
-OUT=$( (mi 8) 2>&1 ); echo "$OUT" | grep -q "or 1-7"; check 'mi 8 is refused (picks are 1-7)' $?
+OUT=$( (mi 11) 2>&1 ); echo "$OUT" | grep -q "or 1-10"; check 'mi 11 is refused (picks are 1-10)' $?
 
 # dense models are not MoE: their 8g row stays R3 (128k only)
 kase qwen38 q4k_m  8g 128k R3
