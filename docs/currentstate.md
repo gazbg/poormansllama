@@ -25,6 +25,17 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-08 (Qwen4: 200k prefill, pool, vision; not committed)
+
+`docs/plans/qwen4-deep-prefill-pool-vision.md`.
+
+* 200k at full chunk and segment with bf16. Images work at 236k.
+* Pool works with two cards; only 0.5% faster than slots at best.
+* The per-layer embedding table can read from SSD (6.8 s per 32k tokens): compare timings at equal cache state.
+* 12-09: it is now read ahead, on by default (`docs/plans/qwen4-ple-readahead.md`): cold 32k prompt 61.6 -> 55.6 s.
+* 12-09: wizard: every MoE profile adds `--hybrid-moe-pool` (SDD D39).
+* Old Linux test failures: `test-expert-pool`, `test-moe-lean-expert`, `test-d22.sh`.
+
 ## 2026-12-08 (Qwen4 on two GTX 1070, Linux)
 
 * Runs on one or two cards (`run-server-qwen4.sh`). Fixed: two-instance load, HTTP 500 at 100k and 177k, slowdown with depth. Details: `docs/plans/qwen4-layer-major.md`.

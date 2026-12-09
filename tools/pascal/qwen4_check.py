@@ -10,6 +10,8 @@ Tests (run in the order given, one server for all):
   deep:N      the code word question at about N tokens, then a 200-token follow-up (decode speed at depth)
   follow:N    the same history, then four turns that each add 2k to 12k tokens of new text
   needle:N    a code word hidden in a prompt of about N tokens; the answer must contain it
+  needles:N   three code words at 5%, 50% and 90% of a prompt of about N tokens; the answer must list all three (and not a word that was never stated)
+  image:N     a code word in a history of about N tokens, then an image question that needs the history too, then two images in one request
   par:K       K needle prompts of --par-tokens tokens sent at once, each with its own code word
   turns:K     K conversations of four turns at once (first prompt of --par-tokens tokens): add a document, ask again, then edit the last
               question (a rollback). Answers must be right and every later turn must reuse the cache
@@ -20,7 +22,7 @@ Tests (run in the order given, one server for all):
               After each depth every session must give the code word of its first document (the answer is started for it)
 Writes build/pascal/qwen4/NAME/{results.json,server.log}. Exit status 1 when a check fails or the log has an error line.
 """
-import argparse, json, os, re, shlex, signal, subprocess, sys, threading, time, urllib.request
+import argparse, base64, json, os, re, shlex, signal, subprocess, sys, threading, time, urllib.request
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 OUT = os.path.join(REPO, "build/pascal/qwen4")
@@ -128,13 +130,13 @@ def finish():
     text = open(log_path, errors="replace").read()
     errors = [l.strip()[:200] for l in text.splitlines() if ERRORS.search(l)]
     passes = len(re.findall(r"lm-prefill: pass \d+:", text))
-    declines = len(re.findall(r"no room for|takes the ordinary path", text))
+    retries = len(re.findall(r"lm-prefill: trying chunks of", text))     # a pass that was tried again smaller
     if errors:
         failures.append(f"{len(errors)} error lines in the log, first: {errors[0]}")
-    json.dump({"cmd": cmd, "env": a.env, "gpus": a.gpus, "results": results, "peak": peak, "passes": passes, "declines": declines, "failures": failures},
+    json.dump({"cmd": cmd, "env": a.env, "gpus": a.gpus, "results": results, "peak": peak, "passes": passes, "retries": retries, "failures": failures},
               open(os.path.join(out, "results.json"), "w"), indent=1)
     print(f"peak GPU MiB {peak['gpu_mib']}, server RSS {peak['rss_gib']:.1f} GiB (private {peak['anon_gib']:.1f}), lowest free RAM {peak['avail_min_gib']:.1f} GiB; "
-          f"layer-major passes {passes}, declined {declines}")
+          f"layer-major passes {passes}, retried smaller {retries}")
     print("RESULT:", "OK" if not failures else "FAIL: " + "; ".join(failures))
     sys.exit(1 if failures else 0)
 
@@ -316,6 +318,20 @@ def needle_prompt(n_tokens, k, code=None):
     return body + "\n\nQuestion: what is the vault code word stated in the document above? Reply with the code word only.", code
 
 
+def needles_prompt(n_tokens):
+    text = doc(n_tokens)
+    names = ("ALPHA", "BRAVO", "CHARLIE")
+    cuts = [text.find("\n", int(len(text) * f)) for f in (0.05, 0.5, 0.9)]
+    for name, code, cut in reversed(list(zip(names, CODES, cuts))):
+        text = text[:cut] + f"\n\nIMPORTANT NOTE: the {name} vault code word is {code}. Remember it.\n\n" + text[cut:]
+    return text + "\n\nQuestion: what are the ALPHA, BRAVO and CHARLIE vault code words stated in the document above? Reply with the three code words only.", list(CODES[:3])
+
+
+def image_part():
+    data = open(os.path.join(REPO, "third_party/llama.cpp/tools/mtmd/test-1.jpeg"), "rb").read()
+    return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(data).decode()}}
+
+
 try:
     for test in a.tests.split(","):
         name, _, arg = test.partition(":")
@@ -343,6 +359,36 @@ try:
             print(f"{test:13s} {'ok ' if ok else 'BAD'} {text.strip()[:40]!r}  {results[-1]['prompt_n']} tokens, prefill {results[-1]['pp_tps']} t/s, tg {results[-1]['tg_tps']} t/s", flush=True)
             if not ok:
                 failures.append(f"{test}: code word {code} missing from {text[:80]!r}")
+        elif name == "needles":
+            prompt, codes = needles_prompt(int(arg))
+            r, text = chat(prompt, 64)
+            missing = [c for c in codes if c not in text]
+            control = CODES[3] in text     # never stated: finding it would mean the check cannot fail
+            ok = not missing and not control
+            results.append({"test": test, "codes": codes, "answer": text, "ok": ok, **timing(r)})
+            print(f"{test:13s} {'ok ' if ok else 'BAD'} {3 - len(missing)}/3 {text.strip()[:60]!r}  {results[-1]['prompt_n']} tokens, prefill {results[-1]['pp_tps']} t/s, tg {results[-1]['tg_tps']} t/s", flush=True)
+            if not ok:
+                failures.append(f"{test}: missing {missing}, control word present {control}: {text[:120]!r}")
+        elif name == "image":
+            prompt, code = needle_prompt(int(arg), 0)
+            msgs = [{"role": "user", "content": prompt}]
+            steps = [("history", None, code, 48),
+                     ("one image", [image_part(), {"type": "text", "text": "What is the main headline of this newspaper, and what is the vault code word from the document above?"}], None, 96),
+                     ("two images", [image_part(), image_part(), {"type": "text", "text": "In which year were these two newspaper pages printed? Reply with the year only."}], "1969", 24),
+                     ("text after", "Repeat the vault code word from the document above, nothing else.", code, 48)]
+            for step, content, expect, n_max in steps:
+                if content is not None:
+                    msgs.append({"role": "user", "content": content})
+                t0 = time.time()
+                r = post("/v1/chat/completions", {"messages": msgs, "max_tokens": n_max, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}})
+                text = r["choices"][0]["message"].get("content") or ""
+                ok = (expect in text) if expect else (code in text and "walk on moon" in text.lower())
+                results.append({"test": test, "step": step, "answer": text, "ok": ok, "seconds": round(time.time() - t0, 1), **timing(r)})
+                x = results[-1]
+                print(f"{test:13s} {step:10s} {'ok ' if ok else 'BAD'} {x['seconds']:6.1f} s  {x['prompt_n']} new, {x['cache_n']} cached  {text.strip()[:60]!r}", flush=True)
+                if not ok:
+                    failures.append(f"{test}/{step}: {text[:120]!r}")
+                msgs.append({"role": "assistant", "content": text})
         elif name == "follow":      # tool-output sized turns on top of a deep history
             prompt, code = needle_prompt(int(arg), 0)
             msgs = [{"role": "user", "content": prompt}]
