@@ -227,7 +227,8 @@ export LLAMA_FATTN_GQA8_MAXROWS=4
 
 `LLAMA_FATTN_GQA8_MAXROWS=4` is the opt-in row count of section 5; the 8 GB profile sets it inline as well.
 
-Every MoE profile also passes `--hybrid-moe-slow-ms 10000` and `--hybrid-moe-lean-stall-ms 10000` (log lines only; SDD D34 and D35).
+Every MoE profile also passes `--hybrid-moe-slow-ms 10000` and `--hybrid-moe-lean-stall-ms 10000` (log lines only; SDD D34 and D35) and
+`--hybrid-moe-pool` (SDD D39; delete it from the generated command to go back to expert copies per pass).
 
 **8 GB VRAM profile, all experts (GTX 1070)**
 

@@ -124,6 +124,19 @@ dr flint full 262k q5k_xl
 dr flint full 262k q5k_xl --mmproj-file "${TMPDIR:-/tmp}/swz-vod-missing.gguf"
 [ "$RC" = 1 ]; check 'dry run flint --mmproj-file: exit 1' $?
 
+# --- the yes/no question (the vision question is one): the capital letter is what Enter does
+ask() { # ask DEFAULT TYPED -> 'prompt|answer'
+    local a
+    if printf '%s\n' "$2" | ( NI=0; confirm 'Q?' "$1" > "$ASK_OUT" ); then a=yes; else a=no; fi
+    echo "$(sed 's/^ *Q? *//; s/ *$//' "$ASK_OUT")|$a"
+}
+ASK_OUT=$(mktemp)
+[ "$(ask y '')"  = '[Y/n]|yes' ]; check 'default yes: shows [Y/n], Enter = yes' $?
+[ "$(ask y n)"   = '[Y/n]|no' ];  check 'default yes: n = no' $?
+[ "$(ask n '')"  = '[y/N]|no' ];  check 'default no: shows [y/N], Enter = no' $?
+[ "$(ask n y)"   = '[y/N]|yes' ]; check 'default no: y = yes' $?
+rm -f "$ASK_OUT"
+
 echo
 if [ "$FAIL" -gt 0 ]; then echo "VOD sh: $FAIL of $N check(s) FAILED"; exit 1; fi
 echo "VOD sh: all $N checks passed"

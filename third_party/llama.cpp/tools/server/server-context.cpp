@@ -1752,8 +1752,6 @@ private:
             const char * why = nullptr;
             if (!params.hybrid_moe) {
                 why = "--hybrid-moe-pool needs --hybrid-moe";
-            } else if (params.gpu_instances > 1) {
-                why = "--hybrid-moe-pool does not work with --gpu-instances";
             } else if (!params.hybrid_moe_gpu1.empty()) {
                 why = "--hybrid-moe-pool does not work with --hybrid-moe-gpu1 (a second expert tier)";
             } else {
@@ -4739,6 +4737,14 @@ private:
         next = std::min<int64_t>(next, llama_n_batch(ctx_tgt));
         if (next >= params_base.lm_prefill_min) {
             llama_lm_prefill_expect_more(ctx_tgt, (int32_t) next);
+        }
+        // its tokens, up to the first image
+        llama_tokens upcoming;
+        for (int64_t i = done; i < done + next && ps->task->tokens[i] != LLAMA_TOKEN_NULL; ++i) {
+            upcoming.push_back(ps->task->tokens[i]);
+        }
+        if (!upcoming.empty()) {
+            llama_lm_prefill_next_tokens(ctx_tgt, upcoming.data(), (int32_t) upcoming.size());
         }
     }
 

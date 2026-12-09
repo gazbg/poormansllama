@@ -6,6 +6,7 @@
 #        cmake --build build/llama-qwen4 --target llama-server --parallel 8
 # Environment: HOST (default 0.0.0.0, as run-server.sh; set 127.0.0.1 to keep it off the network), PORT (8090),
 # GPUS (0,1; one card: GPUS=0), CTX (262144), MODEL, BIN, LLAMA_FATTN_PASCAL_SPARSE (1). Extra arguments go to llama-server.
+# The lookup table of the model is read ahead in the background during a prompt (on with --lm-prefill); LLAMA_LM_PLE_PF=0 turns it off.
 
 set -u
 set -o pipefail
@@ -39,6 +40,6 @@ esac
 
 mkdir -p "$(dirname "$LOG")"
 "$EXE" -m "$MODEL" --host "$HOST" --port "$PORT" -n "$MAX_TOKENS" -c "$CTX" -ctk q8_0 -ctv q8_0 -fa on -np 1 \
-    --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --hybrid-moe-slow-ms 10000 --hybrid-moe-lean-stall-ms 10000 \
-    --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-free-sched "${SHORT[@]}" \
+    --hybrid-moe --hybrid-moe-pool -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --hybrid-moe-slow-ms 10000 --hybrid-moe-lean-stall-ms 10000 \
+    --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched "${SHORT[@]}" \
     --fattn-head-tile -b 32768 -ub 512 -lv 4 "${INSTANCES[@]}" "$@" 2>&1 | tee "$LOG"

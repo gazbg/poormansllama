@@ -37,9 +37,12 @@ void llama_moe_hybrid_release(ggml_backend_t backend);
 // before the new one is allocated and the new one is refilled from the frequency prior. Keeps env LLAMA_MOE_HYBRID in step.
 // Returns false and changes nothing when there is no engine or the slot count is invalid.
 bool llama_moe_hybrid_resize_impl(int n_slot);
+// give the whole expert cache back (a layer-major pass does not read it); false: this cache cannot be released, nothing changed
+bool llama_moe_hybrid_release_cache_impl();
 
 // H104: while on, a growing resize queues its host uploads and returns; the new slots are published when their copy has completed (LLAMA_MOE_HYBRID_REGROW_ASYNC must also be set)
 void llama_moe_hybrid_set_async_fill(bool on);
+void llama_moe_hybrid_set_grow_keep(bool on);    // a grow keeps the experts that are on the device (env LLAMA_MOE_HYBRID_REGROW_KEEP=0: off)
 // --gpu-instances: this thread serves one instance, so its engine count is its own: the process-wide env value LLAMA_MOE_HYBRID (the slot count at engine creation) is neither written nor compared
 void llama_moe_hybrid_set_instance_thread(bool on);
 
@@ -87,7 +90,7 @@ void llama_moe_hybrid_window_leave_impl(bool compact_now);
 // T-POOL-04: called before leave by a pass that completed: window slot s still holds the whole bank of the layer whose host up bank is slot_up_bank[s] (nullptr: nothing)
 void llama_moe_hybrid_window_keep_impl(const ggml_tensor * const * slot_up_bank, int n);
 
-bool llama_moe_hybrid_make_room_impl(int64_t need_free_bytes, int64_t slack_bytes, int min_slots, bool * shrunk);
+bool llama_moe_hybrid_make_room_impl(int64_t need_free_bytes, int64_t slack_bytes, int min_slots, bool * shrunk, bool keep_only = false);
 
 // G31: resize the cache so that keep_free_bytes + safety_bytes of device memory stay free (slots clamp to [min_slots, max_slots]); between decodes only. False when there is no engine or the resize failed.
 bool llama_moe_hybrid_auto_resize_impl(int64_t keep_free_bytes, int64_t safety_bytes, int min_slots, int max_slots, int * slots_before, int * slots_after, int64_t * free_before_bytes);

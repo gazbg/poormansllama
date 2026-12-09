@@ -1809,7 +1809,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_HYBRID_MOE_THREADS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--hybrid-moe-prefill-free-all"},
-        "with --hybrid-moe and --lm-prefill: a layer-major prompt pass frees the expert cache to its floor (2 slots per layer) before it starts, whatever it needs, so no KV commit inside the pass shrinks the cache. The cache regrows at the first small decode. Experimental",
+        "with --hybrid-moe and --lm-prefill: a layer-major prompt pass releases the whole expert cache before it starts (where that is not possible it shrinks to its floor of 2 slots per layer), whatever it needs, so no KV commit inside the pass shrinks the cache. The cache regrows at the first small decode. Experimental",
         [](common_params & params) {
             params.hybrid_moe_prefill_free_all = true;
         }

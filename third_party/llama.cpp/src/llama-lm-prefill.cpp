@@ -522,6 +522,12 @@ static bool lm_log_on() {
     return on;
 }
 
+// qwen4exp: the attention group size of the running pass (0: whole chunks); LLAMA_LM_QSA_GROUP=N forces one, to compare the answers with and without groups
+static int32_t lm_qsa_group(const llama_lm_state & S) {
+    static const int32_t forced = getenv("LLAMA_LM_QSA_GROUP") != nullptr ? atoi(getenv("LLAMA_LM_QSA_GROUP")) : 0;
+    return forced > 0 ? forced : S.qsa_group;
+}
+
 // T-POOL-01 (LLAMA_LM_REUSE_RESIDENT=1, on by default for Qwen4): the banks are staged with the experts that the hybrid expert cache already holds copied card to card instead of over PCIe. The cache is held (no resize)
 // from the moment its table is built until the copies out of it have completed. LLAMA_LM_REUSE_CORRUPT=1 (test of the equivalence check): in every bank one resident expert's source is
 // another resident expert's slice.
@@ -1076,6 +1082,14 @@ void llama_context::lm_main_sched_free() {
     LLAMA_LOG_WARN("lm-prefill: gave the context's compute buffers back for the pass: free %lld -> %lld MiB\n", (long long) (f0/1048576), (long long) (lm_dev_free(S.p.device)/1048576));
 }
 
+bool llama_context::lm_idle_sched_free() {
+    if (lm_state == nullptr || lm_state->p.free_main_sched == 0 || lm_state->main_freed || lm_state->armed || lm_state->live || sched_need_reserve || !sched) {
+        return false;
+    }
+    lm_main_sched_free();
+    return true;
+}
+
 void llama_context::lm_main_sched_back() {
     auto & S = *lm_state;
     if (!S.main_freed) {
@@ -1284,6 +1298,7 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
     // qwen4exp: every attention layer builds the QSA selection mask [n_kv, chunk] (f16) and the pooled indexer scores [n_kv/4, chunk] (f32), and a quantized KV cache is read through an f16 copy of
     // one layer's K and V (one KV head at a time with --fattn-head-tile). That grows with history x chunk, so the footprint of the last (shallower) pass is no guide and a pass that runs out of device
     // memory half way cannot recover: size it from the history. On GTX 1070 the formula was 8..180 MiB above every footprint measured from 32k to 196k tokens (docs/plans/qwen4-layer-major.md).
+    int64_t qsa_cell = 0;     // qwen4exp: bytes of the estimate that each query token of an attention group costs
     if (model.arch == LLM_ARCH_QWEN4EXP && mem_.attn != nullptr) {
         // in a decode the end of the batch is known; an idle preparation expects its tokens behind what sequence 0 holds now (lm_acquire checks that the batch is not deeper)
         const int64_t depth = (in_decode ? std::max<int64_t>(S.plan_cells, n_tokens) : (int64_t) memory->seq_pos_max(0) + 1 + n_tokens) + 256;
@@ -1302,23 +1317,49 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
         }
         sched_est = (int64_t) ((48.0 + 0.135*(double) wmax)*1048576.0) + depth*(3*(int64_t) wmax + copy_per_cell) + (mem_.attn->is_lazy() ? n_tokens*kv_per_cell : 0) + S.est_extra;
         S.acq_depth = depth;
+        qsa_cell    = 3*depth;
     }
-    S.est_pass = mem_.dsv4 != nullptr || model.arch == LLM_ARCH_QWEN4EXP ? sched_est : 0;
-    const int64_t need = slot_total + (int64_t) n_halves*(int64_t) half + swa_total + (int64_t) dsv4_carry_bytes + sched_est + (int64_t) 64*1048576;
+    int64_t need = slot_total + (int64_t) n_halves*(int64_t) half + swa_total + (int64_t) dsv4_carry_bytes + sched_est + (int64_t) 64*1048576;
+
+    // qwen4exp: when there is no room for whole chunks, the attention of each layer piece takes its queries in groups (the score and mask tables then exist for one group only). A query token
+    // selects and attends on its own, so groups compute the same attention; each group reads the cache again, so the largest group that fits is taken.
+    S.qsa_group = 0;
+    std::vector<int32_t> groups;
+    for (const int32_t g : { 1024, 512, 256, 128 }) {
+        // not for an idle preparation: in a decode the context's compute buffers can be given back first, which costs no speed
+        if (qsa_cell > 0 && g < wmax && in_decode) {
+            groups.push_back(g);
+        }
+    }
+    const int64_t need_whole  = need;
+    const int64_t sched_whole = sched_est;
+    const auto use_group = [&](int32_t g) {     // 0: whole chunks
+        const int64_t less = g > 0 ? qsa_cell*(int64_t) (wmax - g) : 0;
+        need        = need_whole  - less;
+        sched_est   = sched_whole - less;
+        S.qsa_group = g;
+    };
 
     auto * const vram_hook = lm_follower ? nullptr : llama_lm_vram_hook;     // H94: the follower's GPU has no hybrid expert cache
     static const int64_t dev_rows_env = getenv("LLAMA_LM_DEV_ROWS") != nullptr ? (int64_t) atoll(getenv("LLAMA_LM_DEV_ROWS")) : -1;
     const auto take_room = [&]() { return S.pool_win ? llama_lm_window_hook(this, need, P.n_slots, 1) : vram_hook(this, need, 1); };
     if ((S.pool_win || vram_hook != nullptr) && !take_room()) {
-        bool made = false;
+        bool made  = false;
+        bool freed = false;
         if (P.free_main_sched != 0 && in_decode && !S.main_freed && !sched_need_reserve && sched) {
             lm_main_sched_free();
+            freed = true;
+            made  = take_room();
+        }
+        for (size_t i = 0; i < groups.size() && !made; ++i) {
+            use_group(groups[i]);
             made = take_room();
-            if (!made) {
-                lm_main_sched_back();
-            }
         }
         if (!made) {
+            use_group(0);
+            if (freed) {
+                lm_main_sched_back();
+            }
             // review 2026-11-22: device rows through the hybrid hook (ask for need + rows, fall back to need) sized the rows from all free memory after a refusal (inside the server's keep-free
             // margin) and cost a shrink, a regrow and a second shrink per pass; with the hook the rows stay on the host until that path can be validated
             LLAMA_LOG_WARN("%s: lm-prefill: could not make %.0f MiB of device memory available; this batch takes the ordinary path\n", __func__, (double) need/1048576.0);
@@ -1333,11 +1374,19 @@ bool llama_context::lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode)
         const int64_t margin = std::max<int64_t>((int64_t) 96*1048576, keep_free);
         const int64_t held   = dstream ? (int64_t) dstream->held_bytes() : 0;     // the decode ring of slots gives its memory back for the pass
         const int64_t free_b = lm_dev_free(P.device) + held;
+        for (size_t i = 0; i < groups.size() && free_b < need + margin; ++i) {
+            use_group(groups[i]);
+        }
         if (free_b < need + margin) {
             LLAMA_LOG_WARN("%s: lm-prefill: %.0f MiB of device memory are free, the pass needs %.0f MiB (slot window %.0f + slab %.0f + compute buffer %.0f + margin %.0f); this batch takes the ordinary path\n",
                            __func__, (double) free_b/1048576.0, (double) (need + margin)/1048576.0, (double) slot_total/1048576.0, 2*(double) half/1048576.0, (double) sched_est/1048576.0, (double) (margin + 64*1048576)/1048576.0);
             return false;
         }
+    }
+    S.est_pass = mem_.dsv4 != nullptr || model.arch == LLM_ARCH_QWEN4EXP ? sched_est : 0;
+    if (S.qsa_group > 0 && lm_log_on()) {
+        LLAMA_LOG_WARN("%s: lm-prefill: the attention takes %d query tokens at a time (%.0f MiB less than with chunks of %d)\n", __func__, (int) S.qsa_group,
+                       (double) (need_whole - need)/1048576.0, (int) wmax);
     }
     if (dstream && dstream->held_bytes() > 0) {
         dstream->suspend();
@@ -1590,6 +1639,25 @@ void llama_context::lm_expect_more(int64_t n_tokens) {
     if (lm_state != nullptr) {
         lm_state->expect_n = n_tokens;
     }
+}
+
+void llama_context::lm_ple_hint(const llama_token * tokens, int64_t n_tokens, bool next) {
+    // a few tokens read few rows: the input of the graph asks for them in time
+    if (lm_state == nullptr || lm_follower || tokens == nullptr || n_tokens < 64) {
+        return;
+    }
+    static const bool on = getenv("LLAMA_LM_PLE_PF") == nullptr || atoi(getenv("LLAMA_LM_PLE_PF")) != 0;
+    if (!on || model.arch != LLM_ARCH_QWEN4EXP || model.per_layer_tok_embd == nullptr || model.can_prefetch.count(model.per_layer_tok_embd) == 0) {
+        return;
+    }
+    auto & S = *lm_state;
+    if (!S.ple_ra) {
+        const auto * m = static_cast<const llama_model_qwen4exp *>(&model);
+        S.ple_ra = std::make_unique<llama_ple_readahead>(model.per_layer_tok_embd,
+                [m](const llama_token * t, size_t i0, size_t i1, std::vector<int32_t> & rows) { m->ple_rows(t, i0, i1, rows); }, lm_log_on());
+    }
+    // rows that are read long before they are used can leave the cache again, so one job is bounded
+    S.ple_ra->hint(tokens, (size_t) std::min<int64_t>(n_tokens, 65536), next);
 }
 
 void llama_context::lm_release() {
@@ -3069,6 +3137,7 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
                     lmi.layer      = &layer_of(il);
                     if (model.arch == LLM_ARCH_QWEN4EXP) {
                         lmi.kpool = &chunks[c].kpool;
+                        lmi.qsa_group = lm_qsa_group(S);
                     }
                     lmi.act_buf    = S.slab.get();
                     lmi.act_type   = S.act_type;
@@ -3557,9 +3626,10 @@ int llama_context::lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all) {
         LLAMA_LOG_WARN("lm-prefill: ilv timeline (role %d; layer:start/slot-ready/hop-done/end ms):%s\n", role, tl.c_str());
     }
     if (lm_log_on()) {
-        LLAMA_LOG_WARN("lm-prefill: pass %lld: %d tokens at position %d in %d chunks / %d segments: %.3f s (%.0f t/s); embed %.0f ms, load wait %.0f ms, slot wait %.0f ms, head %.0f ms, %lld launches: build %.0f ms, alloc %.0f ms, inputs %.0f ms, compute %.0f ms (sum), recurrent prep %lld, hop wait %.0f ms, hop copy %.0f ms, first layer at %.0f ms\n",
+        LLAMA_LOG_WARN("lm-prefill: pass %lld: %d tokens at position %d in %d chunks / %d segments: %.3f s (%.0f t/s); embed %.0f ms, load wait %.0f ms, slot wait %.0f ms, head %.0f ms, %lld launches: build %.0f ms, alloc %.0f ms, inputs %.0f ms, compute %.0f ms (sum), recurrent prep %lld, hop wait %.0f ms, hop copy %.0f ms, first layer at %.0f ms%s\n",
                        (long long) S.n_pass, (int) pl.n, (int) pl.p0, n_chunks, n_segs, wall_s, (double) pl.n/wall_s, t_embed/1e3, t_loadwait/1e3, t_slotwait/1e3, t_head/1e3, (long long) n_launch,
-                       t_build/1e3, t_alloc/1e3, t_inputs/1e3, t_compute/1e3, (long long) n_recurrent_prep, t_hopwait/1e3, t_hopcopy/1e3, t_first/1e3);
+                       t_build/1e3, t_alloc/1e3, t_inputs/1e3, t_compute/1e3, (long long) n_recurrent_prep, t_hopwait/1e3, t_hopcopy/1e3, t_first/1e3,
+                       lm_qsa_group(S) > 0 ? (", attention in groups of " + std::to_string(lm_qsa_group(S))).c_str() : "");
         lm_reuse_log(S);
         if (S.hslab_on) {
             LLAMA_LOG_WARN("lm-prefill: row store: %lld rows, %lld on the device (%.1f MiB, copies %.0f ms), from row %lld in the host slab (%.1f MiB pinned), host copies %.0f ms; pipelined %s (%lld pieces, waited %.0f ms)\n",
@@ -3769,6 +3839,7 @@ bool llama_context::lm_decode_begin(const llama_batch & b, llama_lm_plan & plan)
     S.ring_failed = false;                 // T-RT-2: a failure belongs to one decode
     S.p.ubatch  = S.ubatch_cfg;            // the last pass may have run with a shorter segment or narrower chunks
     S.p.segment = S.segment_cfg;
+    lm_ple_hint(b.token, b.n_tokens, false);   // before the room is made: the reads run beside it
     plan = lm_make_plan(b);
     bool on = plan.ok && lm_acquire(plan);
     // qwen4exp: a long history may leave no room for the pass (its memory grows with history x chunk width, see lm_acquire_n), so smaller ones are tried before the ordinary path. A shorter slab
@@ -4370,6 +4441,12 @@ void llama_lm_prefill_expect_more(struct llama_context * ctx, int32_t n_tokens) 
     }
 }
 
+void llama_lm_prefill_next_tokens(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens) {
+    if (ctx != nullptr) {
+        ctx->lm_ple_hint(tokens, n_tokens, true);
+    }
+}
+
 int64_t llama_lm_prefill_n_pass(const struct llama_context * ctx) {
     return ctx != nullptr ? ctx->lm_n_pass() : 0;
 }
@@ -4409,6 +4486,7 @@ bool llama_lm_prefill_arm(struct llama_context *, llama_seq_id, int32_t) { retur
 void llama_lm_prefill_disarm(struct llama_context *) {}
 bool llama_lm_prefill_armed(const struct llama_context *) { return false; }
 void llama_lm_prefill_expect_more(struct llama_context *, int32_t) {}
+void llama_lm_prefill_next_tokens(struct llama_context *, const llama_token *, int32_t) {}
 int64_t llama_lm_prefill_n_pass(const struct llama_context *) { return 0; }
 void llama_lm_prefill_set_progress(struct llama_context *, llama_lm_prefill_progress_cb, void *) {}
 void llama_lm_prefill_follower_scope(bool) {}

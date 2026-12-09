@@ -34,8 +34,9 @@ LLAMA_API void llama_hybrid_set_margin(struct llama_context * ctx, int32_t keep_
 // expert cache gives the room for its compute buffers back afterwards. Call once, after llama_hybrid_set_margin. ubatch_big <= the context's ubatch: off.
 LLAMA_API void llama_hybrid_set_prefill(struct llama_context * ctx, int32_t ubatch_big, int32_t min_tokens, int32_t max_slots);
 
-// VOD-2 (docs/plans/vision-on-demand-plan.md): a transient user of device memory, such as the vision projector's encode window, asks for need_bytes. The expert cache shrinks as it does for a layer-major
-// pass (to its floor with LLAMA_MOE_HYBRID_PREFILL_FREE_ALL), and the keep-free margin of llama_hybrid_set_margin holds. Returns false, with the cache restored, when the room cannot be made.
+// VOD-2 (docs/plans/vision-on-demand-plan.md): a transient user of device memory, such as the vision projector's encode window, asks for need_bytes. What is not free comes from the context's compute
+// buffers (--lm-prefill-free-sched), then from the expert cache, shrunk only as far as needed; the keep-free margin of llama_hybrid_set_margin holds. Returns false, with everything given back, when the
+// room cannot be made.
 // llama_hybrid_vram_release() ends the window; the cache regrows at the first decode of <= 16 tokens (consecutive windows and passes of one request share one shrink). Call between decodes only.
 LLAMA_API bool llama_hybrid_vram_acquire(struct llama_context * ctx, int64_t need_bytes);
 LLAMA_API void llama_hybrid_vram_release(struct llama_context * ctx);
@@ -100,6 +101,8 @@ LLAMA_API bool    llama_lm_prefill_armed(const struct llama_context * ctx);
 // Call before a llama_decode when another decode of about n_tokens follows right behind it (a long prompt sent in batches): the pass of the first one then keeps its slot window, slab and
 // compute buffer and ends by copying the banks of the first layers, so the second one starts without waiting for them. They are given back as for an armed pass (llama_lm_prefill_arm).
 LLAMA_API void    llama_lm_prefill_expect_more(struct llama_context * ctx, int32_t n_tokens);
+// The tokens of the decode behind the next one. A model with a large memory-mapped per-layer embedding table (Qwen4) then reads their rows ahead. A hint: it changes no output.
+LLAMA_API void    llama_lm_prefill_next_tokens(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens);
 
 // H94 (private fork): the sequence split of the layer-major prefill over two GPUs. The follower is a second context of the same model on the other GPU, created by the caller between
 // llama_lm_prefill_follower_scope(true) and (false) (its KV cache then does not use the lazy commit, which is process-global) and enabled with llama_lm_prefill_enable (params.device = its
