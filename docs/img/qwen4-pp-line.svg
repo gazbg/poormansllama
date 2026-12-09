@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 566" width="900" height="566" role="img" aria-labelledby="chart-title chart-desc">
+<title id="chart-title">Qwen 4 prompt processing: this build vs mainline llama.cpp (measured single runs)</title>
+<desc id="chart-desc">Line chart. One series for mainline llama.cpp (grey) and one for this build (teal), one point per measured run, grouped by workload: under 500 tokens, about 20k, 50k, 100k, and a bonus full-book point with no mainline partner. Values as logged from llama-server print_timing lines, rounded to whole numbers. Single runs, uncertified.</desc>
+<style>text{font-family:"Segoe UI",Helvetica,Arial,sans-serif;fill:#111827}.h1{font-size:20px;font-weight:700}.h2{font-size:13px;fill:#374151}.pt{font-size:15px;font-weight:700}.tk{font-size:11px;fill:#6b7280}.val{font-size:12px;font-weight:600}.grp{font-size:12px;font-weight:700}.sub{font-size:10px;fill:#4b5563}.tk2{font-size:10px;fill:#374151}.nr{font-size:11px;font-style:italic;fill:#6b7280}.ft{font-size:12px;fill:#374151}</style>
+<rect x="0" y="0" width="900" height="566" fill="#ffffff"/>
+<text x="40" y="32" class="h1">Qwen 4 prompt processing: this build vs mainline llama.cpp</text>
+<text x="40" y="54" class="h2">Measured single runs: one run per point, from llama-server print_timing lines. Not repeated. Uncertified.</text>
+<line x1="40" y1="70" x2="66" y2="70" stroke="#6b7280" stroke-width="2.5"/>
+<circle cx="53" cy="70" r="4.5" fill="#6b7280"/>
+<text x="74" y="74" class="h2">Mainline llama.cpp (M = run)</text>
+<line x1="300" y1="70" x2="326" y2="70" stroke="#0f766e" stroke-width="2.5"/>
+<circle cx="313" cy="70" r="4.5" fill="#0f766e"/>
+<text x="334" y="74" class="h2">Poor man's llama (P = run)</text>
+<text x="110" y="104" class="pt">Prompt processing (PP), tok/s, by workload group. Log scale.</text>
+<rect x="714.0" y="118" width="142.0" height="322" fill="#f3f4f6"/>
+<text x="785.0" y="432" class="nr" text-anchor="middle">bonus</text>
+<line x1="110" y1="440.0" x2="860" y2="440.0" stroke="#374151" stroke-width="1"/>
+<text x="102" y="444.0" class="tk" text-anchor="end">10</text>
+<line x1="110" y1="383.1" x2="860" y2="383.1" stroke="#e5e7eb" stroke-width="1"/>
+<text x="102" y="387.1" class="tk" text-anchor="end">30</text>
+<line x1="110" y1="320.7" x2="860" y2="320.7" stroke="#e5e7eb" stroke-width="1"/>
+<text x="102" y="324.7" class="tk" text-anchor="end">100</text>
+<line x1="110" y1="263.8" x2="860" y2="263.8" stroke="#e5e7eb" stroke-width="1"/>
+<text x="102" y="267.8" class="tk" text-anchor="end">300</text>
+<line x1="110" y1="201.4" x2="860" y2="201.4" stroke="#e5e7eb" stroke-width="1"/>
+<text x="102" y="205.4" class="tk" text-anchor="end">1,000</text>
+<line x1="110" y1="144.5" x2="860" y2="144.5" stroke="#e5e7eb" stroke-width="1"/>
+<text x="102" y="148.5" class="tk" text-anchor="end">3,000</text>
+<polyline points="185.0,379.9 335.0,272.8 485.0,259.4 635.0,257.9" fill="none" stroke="#6b7280" stroke-width="2.5" stroke-linejoin="round"/>
+<circle cx="185.0" cy="379.9" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
+<text x="185.0" y="398.9" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">32</text>
+<circle cx="335.0" cy="272.8" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
+<text x="335.0" y="291.8" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">252</text>
+<circle cx="485.0" cy="259.4" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
+<text x="485.0" y="278.4" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">327</text>
+<circle cx="635.0" cy="257.9" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
+<text x="635.0" y="276.9" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">336</text>
+<polyline points="185.0,341.7 335.0,159.9 485.0,133.2 635.0,132.6 785.0,136.8" fill="none" stroke="#0f766e" stroke-width="2.5" stroke-linejoin="round"/>
+<circle cx="185.0" cy="341.7" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="185.0" y="330.7" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">67</text>
+<circle cx="335.0" cy="159.9" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="335.0" y="148.9" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2,229</text>
+<circle cx="485.0" cy="133.2" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="485.0" y="122.2" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3,731</text>
+<circle cx="635.0" cy="132.6" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="635.0" y="121.6" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3,769</text>
+<circle cx="785.0" cy="136.8" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="785.0" y="125.8" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3,479</text>
+<text x="785.0" y="392" class="nr" text-anchor="middle">no mainline run</text>
+<text x="185.0" y="460" class="grp" text-anchor="middle">&lt;500 tok</text>
+<text x="185.0" y="476" class="sub" text-anchor="middle">DFS explanation</text>
+<text x="185.0" y="492" class="tk2" text-anchor="middle">M 11 tok / P 360 tok</text>
+<text x="335.0" y="460" class="grp" text-anchor="middle">~20k tok</text>
+<text x="335.0" y="476" class="sub" text-anchor="middle">DFS web-app program</text>
+<text x="335.0" y="492" class="tk2" text-anchor="middle">M 21,095 tok / P 20,746 tok</text>
+<text x="485.0" y="460" class="grp" text-anchor="middle">~50k tok</text>
+<text x="485.0" y="476" class="sub" text-anchor="middle">quarter-book summary</text>
+<text x="485.0" y="492" class="tk2" text-anchor="middle">M 51,920 tok / P 51,886 tok</text>
+<text x="635.0" y="460" class="grp" text-anchor="middle">~100k tok</text>
+<text x="635.0" y="476" class="sub" text-anchor="middle">half book, 3 paragraphs</text>
+<text x="635.0" y="492" class="tk2" text-anchor="middle">M 99,860 tok / P 99,861 tok</text>
+<text x="785.0" y="460" class="grp" text-anchor="middle">~200k tok</text>
+<text x="785.0" y="476" class="sub" text-anchor="middle">full book (bonus)</text>
+<text x="785.0" y="492" class="tk2" text-anchor="middle">P 197,729 tok (no M)</text>
+<text x="40" y="520" class="ft">Context 262,000, KV cache q8_0 for both engines. GGUF file, launch flags, prompt text and engine builds not recorded.</text>
+<text x="40" y="536" class="ft">Log scale: equal vertical distances mean equal ratios. One measured run per point, values rounded to whole numbers.</text>
+<text x="40" y="552" class="ft">No mainline run at ~200k, so the bonus full-book point has no comparison. The &lt;500 tok prompts differ (11 vs 360 tokens).</text>
+</svg>
