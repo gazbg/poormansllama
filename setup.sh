@@ -164,7 +164,7 @@ confirm() {
         [ "$def" = "y" ]
         return $?
     fi
-    printf '  %s [%s] ' "$prompt" "$([ "$def" = "y" ] && echo y/N || echo Y/n)"
+    printf '  %s [%s] ' "$prompt" "$([ "$def" = "y" ] && echo Y/n || echo y/N)"     # the capital is what Enter means
     read -r a || a=""
     a="${a:-$def}"
     case "$a" in y|Y|yes|YES|'') return 0 ;; *) return 1 ;; esac
@@ -279,9 +279,10 @@ recipe_exact() {
     fi
     if [ "$m" = qwen38 ] && [ "$v" = 8g ] && [ "$c" = 128k ] && [ "$q" = q4k_m ]; then
         R_ID=R3; R_BIND=127.0.0.1
-        R_FLAGS='-c 128000 -ctk q4_0 -ctv q4_0 -fa on -np 1 -t 16 --no-warmup --lm-prefill-host-layers 0-63 --lm-decode-stream dynamic --lm-decode-slots 2 --lm-prefill --lm-prefill-prearm always -lv 4'
+        R_FLAGS='-c 128000 -ctk q4_0 -ctv q4_0 -fa on -np 1 -t 16 --no-warmup --lm-prefill-host-layers 0-63 --lm-decode-stream dynamic --lm-decode-slots 2 --lm-prefill --lm-prefill-bf16 --lm-prefill-prearm always -lv 4'
         R_MEASURED='PP 36.95 t/s, TG 9.92 t/s (owner 2026-10-29, RTX 5090 24 GiB)'
         R_ENV='LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1'
+        R_NOTE='--lm-prefill-bf16 was added later (D38) and is not measured on this row. On a card of compute capability 6.1 or lower the wizard also adds int8 attention, and an earlier check on dense Qwen3.8 found that this pair changed one of 8 greedy continuations: remove --lm-prefill-bf16 if answers look off'
         return 0
     fi
     if [ "$m" = flint ] && [ "$v" = full ] && [ "$c" = 262k ] && [ "$q" = q5k_xl ]; then
@@ -311,11 +312,11 @@ recipe_exact() {
     fi
     if [ "$m" = qwen36 ] && [ "$v" = 8g ] && [ "$c" = 262k ] && [ "$q" = q4k_m ]; then
         R_ID=R7; R_BIND=0.0.0.0
-        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 -ub 512 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 2 -lv 4 --hybrid-moe-prefill-free-all --lm-prefill-segment 16384 --lm-prefill-free-sched'
+        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 -ub 512 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 2 -lv 4 --hybrid-moe-prefill-free-all --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched'
         R_DEVICE=auto
         R_MEASURED='PP 590 t/s, TG 33 t/s @20k (owner, GTX 1070 8 GiB, Windows)'
         R_ENV='LLAMA_FATTN_GQA8_MAXROWS=4 LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1 LLAMA_FATTN_TILE_Q8QK=1'
-        R_NOTE='measured at 20k context on an 8 GiB card, Windows, one MoE model only; the row is 262k context as the owner ran the command. --lm-prefill-free-sched was added to the owner command (D29): on an 8 GiB card the KV cache of a 160k+ token prompt leaves the layer-major pass too little room, and this lets it take back the 1 GiB compute buffer meanwhile (measured with two GTX 1070 instances, 2 x 262k prompts: prefill 2x; the single-card 262k run is not measured)'
+        R_NOTE='measured at 20k context on an 8 GiB card, Windows, one MoE model only; the row is 262k context as the owner ran the command. --lm-prefill-free-sched was added to the owner command (D29): on an 8 GiB card the KV cache of a 160k+ token prompt leaves the layer-major pass too little room, and this lets it take back the 1 GiB compute buffer meanwhile (measured with two GTX 1070 instances, 2 x 262k prompts: prefill 2x; the single-card 262k run is not measured). --lm-prefill-bf16 was added later (D38); the speed figures are from before it'
         return 0
     fi
     if [ "$m" = qwen36 ] && [ "$v" = 16g ] && [ "$c" = 262k ] && [ "$q" = q4k_m ]; then
@@ -348,11 +349,11 @@ recipe_exact() {
     fi
     if [ "$m" = qwen4 ] && [ "$v" = 8g ] && [ "$c" = 262k ] && qwen4_quant "$q"; then
         R_ID=R10; R_BIND=0.0.0.0; R_AS_MEASURED=1
-        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-free-sched --lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always --fattn-head-tile -b 32768 -ub 512 -lv 4'
+        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched --lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always --fattn-head-tile -b 32768 -ub 512 -lv 4'
         R_DEVICE=auto
         R_ENV='LLAMA_FATTN_PASCAL_SPARSE=1'
-        R_MEASURED='prefill 554-560 t/s at 100k tokens, decode 23 t/s up to 100k and 15 t/s past 200k (2026-12-08, GTX 1070 8 GiB, Linux, UD-Q3_K_XL)'
-        R_NOTE='measured on UD-Q3_K_XL (28.8 GiB), none of the offered builds, with 30 GiB of system RAM, mostly with two cards (one instance each); one card has only short checks. Windows is not measured'
+        R_MEASURED='a 200k-token prompt read at 490 t/s on one card without smaller batches (UD-Q4_K_M); decode 23 t/s up to 100k and 15 t/s past 200k (UD-Q3_K_XL, f32 slab) (2026-12-08, GTX 1070 8 GiB, Linux)'
+        R_NOTE='the 200k prefill was measured with the bf16 slab on UD-Q4_K_M on one card; decode and the two-card sessions on UD-Q3_K_XL (28.8 GiB) with the f32 slab; 30 GiB of system RAM. Windows is not measured'
         return 0
     fi
     return 1
@@ -769,6 +770,13 @@ complete_row_flags() {
     case " $f " in
         *' --hybrid-moe-lean-stall-ms '*) ;;
         *' --hybrid-moe '*) f="$f --hybrid-moe-lean-stall-ms 10000" ;;
+    esac
+    # D39: every hybrid-MoE profile emits --hybrid-moe-pool (the VRAM expert cache is one pool of expert units in a reserved address range,
+    # and the layer-major pass takes its experts and its slot window from it instead of copying them per pass). An explicit occurrence in the
+    # row is kept, and a re-completed output gains no second copy. Dense rows have no expert-cache engine and are left alone.
+    case " $f " in
+        *' --hybrid-moe-pool '*) ;;
+        *' --hybrid-moe '*) f="$f --hybrid-moe-pool" ;;
     esac
     if [ "$keep" != 1 ] && [[ "$cc" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
         maj="${BASH_REMATCH[1]}"; min="${BASH_REMATCH[2]}"
@@ -1442,6 +1450,9 @@ emit_run_script() {
         echo "# Wizard: $gs  |  regenerate: ./setup.sh"
         [ -n "$note" ] && echo "$note"
         [ -n "$secnote" ] && echo "$secnote"
+        case " ${R_FLAGS_OUT:-$R_FLAGS} " in
+            *' --hybrid-moe-pool '*) echo '# --hybrid-moe-pool was added by the wizard (SDD D39); the measured command of this recipe did not have it. Delete it from the command below to go back to expert copies per pass.' ;;
+        esac
         echo
         echo 'set -u'
         echo 'set -o pipefail'
@@ -1630,6 +1641,8 @@ elif vision_offered && [ "$NO_VISION" != 1 ]; then
         [ -n "$MODEL_FILE" ] && mm_dir="$(dirname "$MODEL_FILE")"
         MMPROJ_PATH="$mm_dir/${M_MMPROJ[$MI_IDX]}"
         if [ -f "$MMPROJ_PATH" ]; then ok "projector: $MMPROJ_PATH"; else say "projector: $MMPROJ_PATH (downloaded in the parallel phase)"; fi
+    else
+        say 'vision: off - the server will not accept images (run the wizard again to add it)'
     fi
 elif [ -n "${M_MMPROJ[$MI_IDX]}" ] && ! vision_offered; then
     say 'vision: not offered for this recipe (it already carries --mmproj)'

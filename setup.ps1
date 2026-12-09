@@ -316,9 +316,10 @@ $script:RECIPES = @(
         Bind='127.0.0.1'; Measured='PP 1007.87 t/s, TG 9.96 t/s (owner 2026-10-29, RTX 5090 24 GiB)'
         Env=@{ 'LLAMA_FATTN_GQA8' = '1'; 'LLAMA_CUDA_INPUT_BATCH' = '1' } },
     [pscustomobject]@{ Id='R3'; Model='qwen38'; Vram='8g'; Ctx='128k'; Quant='q4k_m'
-        Flags='-c 128000 -ctk q4_0 -ctv q4_0 -fa on -np 1 -t 16 --no-warmup --lm-prefill-host-layers 0-63 --lm-decode-stream dynamic --lm-decode-slots 2 --lm-prefill --lm-prefill-prearm always -lv 4'
+        Flags='-c 128000 -ctk q4_0 -ctv q4_0 -fa on -np 1 -t 16 --no-warmup --lm-prefill-host-layers 0-63 --lm-decode-stream dynamic --lm-decode-slots 2 --lm-prefill --lm-prefill-bf16 --lm-prefill-prearm always -lv 4'
         Bind='127.0.0.1'; Measured='PP 36.95 t/s, TG 9.92 t/s (owner 2026-10-29, RTX 5090 24 GiB)'
-        Env=@{ 'LLAMA_FATTN_GQA8' = '1'; 'LLAMA_CUDA_INPUT_BATCH' = '1' } },
+        Env=@{ 'LLAMA_FATTN_GQA8' = '1'; 'LLAMA_CUDA_INPUT_BATCH' = '1' }
+        Note='--lm-prefill-bf16 was added later (D38) and is not measured on this row. On a card of compute capability 6.1 or lower the wizard also adds int8 attention, and an earlier check on dense Qwen3.8 found that this pair changed one of 8 greedy continuations: remove --lm-prefill-bf16 if answers look off' },
     [pscustomobject]@{ Id='R4'; Model='flint'; Vram='full'; Ctx='262k'; Quant='q5k_xl'
         Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 262000 -ub 2048 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --lm-prefill-copy-piece 64'
         Bind='0.0.0.0'; Measured='PP 2422.94 t/s, TG 53.80 t/s (owner 2026-11-02, RTX 5090 24 GiB)'
@@ -334,10 +335,10 @@ $script:RECIPES = @(
         Env=@{ 'LLAMA_FATTN_GQA8_MAXROWS' = '4'; 'LLAMA_FATTN_GQA8' = '1'; 'LLAMA_CUDA_INPUT_BATCH' = '1'; 'LLAMA_FATTN_TILE_Q8QK' = '1' }
         Note='needs the MTP build of this quant (unsloth/Qwen3.6-35B-A3B-MTP-GGUF). Measured on Windows with one MoE model only; Linux and other models are not measured with these flags' },
     [pscustomobject]@{ Id='R7'; Model='qwen36'; Vram='8g'; Ctx='262k'; Quant='q4k_m'
-        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 -ub 512 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 2 -lv 4 --hybrid-moe-prefill-free-all --lm-prefill-segment 16384 --lm-prefill-free-sched'
+        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 -ub 512 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 2 -lv 4 --hybrid-moe-prefill-free-all --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched'
         Device='auto'; Bind='0.0.0.0'; Measured='PP 590 t/s, TG 33 t/s @20k (owner, GTX 1070 8 GiB, Windows)'
         Env=@{ 'LLAMA_FATTN_GQA8_MAXROWS' = '4'; 'LLAMA_FATTN_GQA8' = '1'; 'LLAMA_CUDA_INPUT_BATCH' = '1'; 'LLAMA_FATTN_TILE_Q8QK' = '1' }
-        Note='measured at 20k context on an 8 GiB card, Windows, one MoE model only; the row is 262k context as the owner ran the command. --lm-prefill-free-sched was added to the owner command (D29): on an 8 GiB card the KV cache of a 160k+ token prompt leaves the layer-major pass too little room, and this lets it take back the 1 GiB compute buffer meanwhile (measured with two GTX 1070 instances, 2 x 262k prompts: prefill 2x; the single-card 262k run is not measured)' },
+        Note='measured at 20k context on an 8 GiB card, Windows, one MoE model only; the row is 262k context as the owner ran the command. --lm-prefill-free-sched was added to the owner command (D29): on an 8 GiB card the KV cache of a 160k+ token prompt leaves the layer-major pass too little room, and this lets it take back the 1 GiB compute buffer meanwhile (measured with two GTX 1070 instances, 2 x 262k prompts: prefill 2x; the single-card 262k run is not measured). --lm-prefill-bf16 was added later (D38); the speed figures are from before it' },
     [pscustomobject]@{ Id='R8'; Model='qwen36'; Vram='16g'; Ctx='262k'; Quant='q4k_m'
         Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe --lm-prefill --lm-prefill-canonical --lm-prefill-fuse --lm-prefill-prearm auto --lm-prefill-ubatch 2048 --lm-prefill-segment 32768 -b 32768 --hybrid-moe-prefill-ubatch 0 -fitt 16000 --ctx-checkpoints 32'
         Bind='127.0.0.1'; Measured='G42 canonical: TG 3.0-3.7x stock, PP 3.65-4.11x stock (docs/guide/USAGE.md, build s53)'
@@ -357,10 +358,10 @@ $script:RECIPES = @(
         Device='auto'; Bind='0.0.0.0'; Measured='10-turn agent replay 46.3 s in all, tool results of 0.5k to 20k tokens (2026-12-07, RTX 5090 Laptop 24 GiB, Windows, UD-Q8_K_XL)'
         Note='measured on UD-Q8_K_XL, none of the offered builds, on Windows; Linux with a large card is not measured' },
     [pscustomobject]@{ Id='R10'; Model='qwen4'; Vram='8g'; Ctx='262k'; Quant='any'; AsMeasured=$true
-        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-free-sched --lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always --fattn-head-tile -b 32768 -ub 512 -lv 4'
-        Device='auto'; Bind='0.0.0.0'; Measured='prefill 554-560 t/s at 100k tokens, decode 23 t/s up to 100k and 15 t/s past 200k (2026-12-08, GTX 1070 8 GiB, Linux, UD-Q3_K_XL)'
+        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched --lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always --fattn-head-tile -b 32768 -ub 512 -lv 4'
+        Device='auto'; Bind='0.0.0.0'; Measured='a 200k-token prompt read at 490 t/s on one card without smaller batches (UD-Q4_K_M); decode 23 t/s up to 100k and 15 t/s past 200k (UD-Q3_K_XL, f32 slab) (2026-12-08, GTX 1070 8 GiB, Linux)'
         Env=@{ 'LLAMA_FATTN_PASCAL_SPARSE' = '1' }
-        Note='measured on UD-Q3_K_XL (28.8 GiB), none of the offered builds, with 30 GiB of system RAM, on Linux, mostly with two cards; one card has only short checks. Windows is not measured' }
+        Note='the 200k prefill was measured with the bf16 slab on UD-Q4_K_M on one card; decode and the two-card sessions on UD-Q3_K_XL (28.8 GiB) with the f32 slab; 30 GiB of system RAM, on Linux. Windows is not measured' }
 )
 
 function DefaultQuant([string]$m) {
@@ -508,6 +509,13 @@ function Complete-RowFlags {
     $fTok = @($f -split '\s+')
     if (($fTok -contains '--hybrid-moe') -and -not ($fTok -contains '--hybrid-moe-lean-stall-ms')) {
         $f = $f + ' --hybrid-moe-lean-stall-ms 10000'
+    }
+    # D39: every hybrid-MoE profile emits --hybrid-moe-pool (the VRAM expert cache is one pool of expert units in a reserved address range,
+    # and the layer-major pass takes its experts and its slot window from it instead of copying them per pass). An explicit occurrence in
+    # the row is kept, and a re-completed output does not gain a second copy. Dense rows have no expert-cache engine.
+    $fTok = @($f -split '\s+')
+    if (($fTok -contains '--hybrid-moe') -and -not ($fTok -contains '--hybrid-moe-pool')) {
+        $f = $f + ' --hybrid-moe-pool'
     }
     $addedInt8 = $false
     if (-not $AsMeasured -and $ComputeCap -match '^([0-9]+)\.([0-9]+)$') {
@@ -1396,6 +1404,9 @@ function Emit-RunScript {
     $lines += "# Wizard: $script:GitShort  |  regenerate: .\\setup.ps1"
     if ($note)   { $lines += $note }
     if ($secNote) { $lines += $secNote }
+    if (@($script:RowFlags.Flags -split '\s+') -contains '--hybrid-moe-pool') {
+        $lines += '# --hybrid-moe-pool was added by the wizard (SDD D39); the measured command of this recipe did not have it. Delete it from the command below to go back to expert copies per pass.'
+    }
     $lines += ''
     $lines += '$exe = "' + $exe + '"'
     $lines += '$model = "' + $modelFile + '"'
@@ -1587,6 +1598,7 @@ elseif ($visionOffered -and -not $NoVision) {
             if (Test-Path $script:MmprojPath) { Ok "projector: $($script:MmprojPath)" }
             else { Say "projector: $($script:MmprojPath) (downloaded in the parallel phase)" }
         }
+        else { Say 'vision: off - the server will not accept images (run the wizard again to add it)' }
     }
 }
 elseif ($m.PSObject.Properties['Mmproj'] -and $m.Mmproj -and -not $visionOffered) {

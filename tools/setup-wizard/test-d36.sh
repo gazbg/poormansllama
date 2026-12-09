@@ -88,6 +88,9 @@ flags() {  # flags MODEL VRAM CARDS CC -> the completed flags
     ( recipe_for "$1" "$2" 262k q4k_m >/dev/null 2>&1; GPU_COUNT=$3; card_count_flags; complete_row_flags "$R_FLAGS" "$R_ENV" "$4" 0 "$R_AS_MEASURED" 2>/dev/null )
 }
 one=$(flags qwen4 8g 1 6.1); two=$(flags qwen4 8g 2 6.1)
+check 'R10: bf16 slab, one and two cards (D38)'     '1 1' "$(printf '%s' "$one" | grep -c -- '--lm-prefill-bf16') $(printf '%s' "$two" | grep -c -- '--lm-prefill-bf16')"
+row_flags() { ( recipe_for "$1" 8g "$2" q4k_m >/dev/null 2>&1; printf '%s' "$R_FLAGS" ); }
+check 'R3 and R7 (8 GiB): bf16 slab (D38)'      'yes yes' "$(has "$(row_flags qwen38 128k)" '--lm-prefill-bf16') $(has "$(row_flags qwen36 262k)" '--lm-prefill-bf16')"
 check 'R10 one card: prearm always'             yes "$(has "$one" '--lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always')"
 check 'R10 one card: no pass threshold'         no  "$(has "$one" '--lm-prefill-min')"
 check 'R10 two cards: short-turn flags'         yes "$(has "$two" '--lm-prefill-min 400 --lm-prefill-ckpt-chunk 4 --lm-prefill-prearm auto')"
