@@ -1,8 +1,8 @@
 # Qwen4: read the lookup table ahead in the background
 
 Owner goal (2026-12-09): "build The next worthwhile fix is reading the lookup table ahead in the background. I expect it to
-help, and optimize it". Status: accepted by the agent against the contract below
-(2026-12-09; not owner approval). Commit: none (not committed).
+help, and optimize it". Status: accepted by the agent against the contract below, and by the owner ("I agree that we should accept it", 2026-12-09).
+Commit: e59c94ea (engine), the tools and this record follow it.
 
 ## Problem
 
