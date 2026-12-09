@@ -194,7 +194,9 @@ static void hybrid_prefill_regrow(llama_context * ctx) {
     int before = 0, after = 0;
     int64_t free_before = 0;
     llama_moe_hybrid_set_async_fill(true);   // H104: the regrow after a pass does not wait for its uploads
+    llama_moe_hybrid_set_grow_keep(true);    // what survived the shrink is kept: only the new slots are uploaded, promotions re-rank later
     llama_moe_hybrid_auto_resize_impl(g_hybrid_keep_free, g_hybrid_safety + g_hybrid_slack, g_hybrid_min_slots, g_hp.max_slots, &before, &after, &free_before);
+    llama_moe_hybrid_set_grow_keep(false);
     llama_moe_hybrid_set_async_fill(false);
     static const int stress = getenv("LLAMA_HYBRID_REGROW_STRESS") != nullptr ? atoi(getenv("LLAMA_HYBRID_REGROW_STRESS")) : 0;   // test: shrink and regrow again at once
     for (int k = 0; k < stress && after > g_hybrid_min_slots + 8; ++k) {
@@ -724,17 +726,24 @@ static bool hybrid_lm_vram(llama_context * ctx, int64_t need_bytes, int begin) {
         llama_moe_hybrid_cache_info_impl(&cache_b0, &slots0);
         const int64_t free0 = hybrid_free_bytes();
         bool room_ok = true;
-        // the floor, whatever the pass needs: no KV commit inside the pass can shrink the cache then, and the cache regrows at the first small decode
-        const bool freed_all = hybrid_prefill_free_all() && slots0 > pass_floor && llama_moe_hybrid_resize_impl(pass_floor);
+        // --hybrid-moe-prefill-free-all: whatever the pass needs, the whole cache goes (a pass reads its own slot window only; where it cannot be released it shrinks to the floor). No KV commit
+        // inside the pass can shrink the cache then, and the cache comes back at the first small decode.
+        const bool freed_all = hybrid_prefill_free_all() && slots0 > 0 && (llama_moe_hybrid_release_cache_impl() || (slots0 > pass_floor && llama_moe_hybrid_resize_impl(pass_floor)));
         if (freed_all) {
             shrunk = true;
         } else if (free0 < target_b) {
             // make_room estimates the freed bytes from the mean row size, so a shrink can land a MiB short of the target: aim above it, the check below stays at the target
-            room_ok = llama_moe_hybrid_make_room_impl(target_b + (int64_t) 64*1048576, 0, pass_floor, &shrunk);
+            // the shrink uploads nothing: the survivors are experts that are on the card, and the pass copies them from there into its slots
+            room_ok = llama_moe_hybrid_make_room_impl(target_b + (int64_t) 64*1048576, 0, pass_floor, &shrunk, true);
             if (hybrid_free_bytes() < target_b) {
                 bool shrunk2 = false;
-                room_ok = llama_moe_hybrid_make_room_impl(target_b + (int64_t) 256*1048576, 0, pass_floor, &shrunk2) && room_ok;
+                room_ok = llama_moe_hybrid_make_room_impl(target_b + (int64_t) 256*1048576, 0, pass_floor, &shrunk2, true) && room_ok;
                 shrunk = shrunk || shrunk2;
+            }
+            // not enough at the floor: the whole cache goes, as with --hybrid-moe-prefill-free-all
+            if (hybrid_free_bytes() < target_b && llama_moe_hybrid_release_cache_impl()) {
+                shrunk  = true;
+                room_ok = true;
             }
         }
         if (shrunk) {
@@ -1080,9 +1089,56 @@ bool llama_hybrid_active(void) {
 #endif
 }
 
+// --mmproj-on-demand: room for the vision projector between two decodes. The cheapest memory goes first: the context's compute buffers (--lm-prefill-free-sched; reserving them again takes
+// about 50 ms), then as much of the expert cache as is still missing (those experts have to be uploaded again), and the whole cache only when that is not enough.
+#ifdef LLAMA_LAYER_STREAMING
+static thread_local bool g_user_sched_freed = false;
+#endif
+
 bool llama_hybrid_vram_acquire(struct llama_context * ctx, int64_t need_bytes) {
 #ifdef LLAMA_LAYER_STREAMING
-    return hybrid_lm_vram(ctx, need_bytes, 1);
+    if (ctx != g_hybrid_ctx) {
+        return true;
+    }
+    hybrid_idle_touch();
+    llama_moe_hybrid_ram_lock_pause_impl();
+    if (g_hp.active) {
+        hybrid_prefill_end(ctx, false);
+    }
+    const int64_t margin_b = g_hybrid_keep_free + g_hybrid_safety;
+    const int64_t target_b = need_bytes + margin_b;
+    const int64_t free0    = hybrid_free_bytes();
+    int64_t cache_b = 0;
+    int     slots0 = 0, slots1 = 0;
+    llama_moe_hybrid_cache_info_impl(&cache_b, &slots0);
+    if (free0 < target_b) {
+        g_user_sched_freed = ctx->lm_idle_sched_free();
+    }
+    if (hybrid_free_bytes() < target_b) {
+        const int floor_slots = std::max(2, g_hybrid_min_slots/4);
+        bool shrunk = false;
+        llama_moe_hybrid_make_room_impl(target_b + (int64_t) 64*1048576, 0, floor_slots, &shrunk, true);     // the cache grows back right after the encode
+        if (hybrid_free_bytes() < target_b) {
+            shrunk = llama_moe_hybrid_release_cache_impl() || shrunk;
+        }
+        if (shrunk) {
+            ctx->drop_graph_reuse();
+            g_lm_regrow_pending = true;
+        }
+    }
+    llama_moe_hybrid_cache_info_impl(&cache_b, &slots1);
+    g_lm_slots_before = 0;
+    if (hybrid_free_bytes() < target_b) {
+        LLAMA_LOG_WARN("hybrid-moe: no room for %.0f MiB + margin %.0f MiB for the vision projector: free %lld -> %lld MiB, expert cache %d -> %d slots\n", (double) need_bytes/1048576.0,
+                       (double) margin_b/1048576.0, (long long) (free0/1048576), (long long) (hybrid_free_bytes()/1048576), slots0, slots1);
+        llama_hybrid_vram_release(ctx);
+        return false;
+    }
+    if (hybrid_diag() || getenv("LLAMA_LM_LOG") != nullptr) {
+        LLAMA_LOG_WARN("hybrid-moe: room for %.0f MiB for the vision projector: free %lld -> %lld MiB, expert cache %d -> %d slots%s\n", (double) need_bytes/1048576.0, (long long) (free0/1048576),
+                       (long long) (hybrid_free_bytes()/1048576), slots0, slots1, g_user_sched_freed ? ", compute buffers given back" : "");
+    }
+    return true;
 #else
     GGML_UNUSED(ctx); GGML_UNUSED(need_bytes);
     return false;
@@ -1091,7 +1147,16 @@ bool llama_hybrid_vram_acquire(struct llama_context * ctx, int64_t need_bytes) {
 
 void llama_hybrid_vram_release(struct llama_context * ctx) {
 #ifdef LLAMA_LAYER_STREAMING
-    hybrid_lm_vram(ctx, 0, 0);
+    if (ctx != g_hybrid_ctx) {
+        return;
+    }
+    hybrid_idle_touch();
+    if (g_user_sched_freed) {
+        // before the cache grows back (at the first small decode), so that the buffers have their room
+        g_user_sched_freed = false;
+        ctx->lm_main_sched_back();
+    }
+    g_lm_regrow_pending = true;     // as after a pass: the cache grows back at the first small decode
 #else
     GGML_UNUSED(ctx);
 #endif

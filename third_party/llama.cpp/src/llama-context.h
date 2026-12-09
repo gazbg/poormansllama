@@ -406,6 +406,7 @@ public:
     bool lm_ring_take_failure();     // T-RT-2: true once after a failed lm_ring_ensure
     void lm_main_sched_free();   // --lm-prefill-free-sched: free the context's own compute buffers for the pass
     void lm_main_sched_back();   // ... and reserve them again
+    bool lm_idle_sched_free();   // between decodes, for another user of the device: lm_main_sched_free() when --lm-prefill-free-sched asked for it and no pass holds resources
     bool lm_window_wanted() const;   // T-POOL-03: this context's pass takes its slot window from the hybrid expert pool
     int  lm_run(const llama_lm_plan & pl, uint32_t n_outputs_all);   // 0 done, 1 nothing changed (ordinary path), < 0 failed
     bool lm_acquire_n(int64_t n_tokens, int32_t wmax, bool in_decode = false);               // G42: the resources for a batch of n_tokens whose widest chunk is wmax
@@ -416,6 +417,7 @@ public:
     bool lm_prearm(llama_seq_id seq, int64_t n_tokens);              // G42: see llama_lm_prefill_arm
     void lm_disarm();
     void lm_expect_more(int64_t n_tokens);                           // see llama_lm_prefill_expect_more
+    void lm_ple_hint(const llama_token * tokens, int64_t n_tokens, bool next);   // see llama_lm_prefill_next_tokens
     void lm_snap_request(const int32_t * cuts, int32_t n_cuts);
     int32_t lm_snap_count() const;
     int32_t lm_snap_cut(int32_t i) const;

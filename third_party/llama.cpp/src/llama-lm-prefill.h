@@ -3,6 +3,7 @@
 // G32: state of the server's layer-major prefill (llama-lm-prefill.cpp); internal to libllama
 
 #include "llama-hybrid.h"
+#include "llama-ple-readahead.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -194,6 +195,7 @@ struct llama_lm_state {
     int64_t                acq_depth     = 0;       // qwen4exp: the history length (cells) the room held now was sized for
     int64_t                plan_cells    = 0;       // qwen4exp: the cell behind the last token of the batch being acquired
     int64_t                est_extra     = 0;       // qwen4exp: by how much a pass took more than its estimate (the next estimates add it)
+    int32_t                qsa_group     = 0;       // qwen4exp: query tokens per attention group of the pass the room was made for, 0: whole chunks
     int64_t                armed_n       = 0;       // tokens of the batch it was armed for (armed_batch)
     int64_t                n_arm         = 0;
     int64_t                n_arm_used    = 0;
@@ -207,6 +209,9 @@ struct llama_lm_state {
     bool                   carried       = false;   // the held resources come from the last pass
     int32_t                alloc_w       = 0;       // widest chunk the room was made for
     int64_t                n_carry       = 0;       // passes whose resources stayed
+
+    // background read-ahead of the per-layer embedding table rows (created at the first hint)
+    std::unique_ptr<llama_ple_readahead> ple_ra;
 
     // H94: the follower of a sequence split
     llama_context *                       peer_ctx = nullptr;

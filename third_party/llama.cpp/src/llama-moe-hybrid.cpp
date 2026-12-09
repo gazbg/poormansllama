@@ -429,7 +429,9 @@ struct moe_hybrid_engine {
         return (char *) t->data + (size_t) s*t->nb[2];
     }
     size_t up_reserved(const up_class_t & c, int k) const { return ggml_backend_buffer_get_size(c.buf[k]); }
-    size_t up_zero_begin(const up_class_t & c, int k) const { return (size_t) (c.cap - 1)*c.ub[k]/up_handle*up_handle; }   // the zero region [this, reserved) stays mapped
+    size_t up_zero_begin(const up_class_t & c, int k) const { return (size_t) (c.cap - 1)*c.ub[k]/up_handle*up_handle; }   // the zero region [this, reserved) is mapped while any unit is in use
+    bool up_zero_unmapped = false;   // a released pool maps nothing: its zero regions are mapped and cleared again before the next unit
+    static bool up_none(const std::vector<int> & units) { return std::all_of(units.begin(), units.end(), [](int u) { return u <= 0; }); }
     size_t up_end(const up_class_t & c, int k, int units) const {   // mapped prefix of array k that covers `units` units and the guard, in whole handles
         if (units <= 0) {
             return 0;
@@ -456,7 +458,7 @@ struct moe_hybrid_engine {
         int64_t n = state_buf ? (int64_t) ggml_backend_buffer_get_size(state_buf) : 0;
         for (size_t ci = 0; ci < upc.size(); ++ci) {
             for (int k = 0; k < 3; ++k) {
-                n += (int64_t) (up_end(upc[ci], k, units[ci]) + (up_reserved(upc[ci], k) - up_zero_begin(upc[ci], k)));
+                n += (int64_t) (up_end(upc[ci], k, units[ci]) + (up_none(units) ? 0 : up_reserved(upc[ci], k) - up_zero_begin(upc[ci], k)));
             }
         }
         return n;
@@ -467,6 +469,17 @@ struct moe_hybrid_engine {
         return up_units_for(per_layer, lo);
     }
     bool up_commit(const std::vector<int> & units) {
+        if (up_zero_unmapped && !up_none(units)) {
+            for (size_t ci = 0; ci < upc.size(); ++ci) {
+                for (int k = 0; k < 3; ++k) {
+                    const size_t zb = up_zero_begin(upc[ci], k), n = up_reserved(upc[ci], k) - zb;
+                    if (!ggml_backend_cuda_pool_buffer_commit(upc[ci].buf[k], zb, n) || !ggml_backend_cuda_pool_buffer_clear(upc[ci].buf[k], zb, n)) {
+                        return false;
+                    }
+                }
+            }
+            up_zero_unmapped = false;
+        }
         for (size_t ci = 0; ci < upc.size(); ++ci) {
             for (int k = 0; k < 3; ++k) {
                 if (!ggml_backend_cuda_pool_buffer_commit(upc[ci].buf[k], 0, up_end(upc[ci], k, units[ci]))) {
@@ -476,7 +489,7 @@ struct moe_hybrid_engine {
         }
         return true;
     }
-    int64_t up_release_above(const std::vector<int> & units) {      // unmap everything above the units and their guard (the zero regions stay)
+    int64_t up_release_above(const std::vector<int> & units) {      // unmap everything above the units and their guard; with no unit in use also the zero regions
         int64_t n = 0;
         for (size_t ci = 0; ci < upc.size(); ++ci) {
             for (int k = 0; k < 3; ++k) {
@@ -490,6 +503,19 @@ struct moe_hybrid_engine {
                 }
                 n += r;
             }
+        }
+        if (up_none(units) && !up_zero_unmapped) {
+            for (size_t ci = 0; ci < upc.size(); ++ci) {
+                for (int k = 0; k < 3; ++k) {
+                    const size_t zb = up_zero_begin(upc[ci], k);
+                    const int64_t r = ggml_backend_cuda_pool_buffer_release(upc[ci].buf[k], zb, up_reserved(upc[ci], k) - zb);
+                    if (r < 0) {
+                        GGML_ABORT("moe_hybrid: expert pool: releasing the zero region failed");
+                    }
+                    n += r;
+                }
+            }
+            up_zero_unmapped = true;
         }
         return n;
     }
@@ -1020,6 +1046,19 @@ struct moe_hybrid_engine {
     void shutdown();
     void on_token(int n_new);
     bool resize(int new_slots, bool async_fill = false);
+    // a layer-major pass reads its own slot window only: the whole cache (every slot and the zero slots) can be given back, resize() builds it again
+    bool release_cache();
+    std::atomic<bool> released{false};
+    bool keep_next_shrink = false;      // a shrink that is undone right away keeps experts that are on the device and uploads nothing
+    bool keep_next_grow   = false;      // the grow after such a shrink keeps the experts that are on the device and uploads only into the new slots
+    // device bytes of one more slot per layer
+    int64_t slot_row_bytes() const {
+        int64_t n = 0;
+        for (int il = 0; il < n_layer; ++il) {
+            n += (int64_t) (h_up[il]->nb[2] + h_gate[il]->nb[2] + h_down[il]->nb[2]);
+        }
+        return n;
+    }
 
     void wake() {
         {
@@ -2305,7 +2344,7 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
     if (new_slots == n_slot && !slack) {
         return true;
     }
-    if (new_slots < 1 || new_slots > n_expert || freq_.empty() || !cache_ready()) {
+    if (new_slots < 1 || new_slots > n_expert || freq_.empty() || (!cache_ready() && !released)) {
         return false;
     }
     if (cache_hold.load()) {
@@ -2320,16 +2359,18 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
     // H104: (S) a shrink keeps the best of the experts that are on the device and uploads nothing; (G) the uploads of a regrow after a layer-major pass are queued as one batch and published
     // through `pending` when their copy has completed (until then those experts are misses, computed on the host)
     const int         old_n_slot       = n_slot;
-    static const bool shrink_keep_only = moe_hybrid_env_int("LLAMA_MOE_HYBRID_SHRINK_KEEP_ONLY", 0) != 0;
+    static const bool shrink_keep_env  = moe_hybrid_env_int("LLAMA_MOE_HYBRID_SHRINK_KEEP_ONLY", 0) != 0;
+    const bool        shrink_keep_only = shrink_keep_env || keep_next_shrink;
     static const bool regrow_async_on  = moe_hybrid_env_int("LLAMA_MOE_HYBRID_REGROW_ASYNC", 0) != 0;
     const bool        async            = async_fill && regrow_async_on && new_slots > old_n_slot;
     std::vector<moe_hybrid_promo> async_pend;
     if (!resize_prepare()) {
         return false;
     }
+    released = false;
     if (up_on) {
         // compacting after a window (same size or smaller) keeps what is on the device
-        const bool keep_only = slack ? new_slots <= old_n_slot : shrink_keep_only && new_slots < old_n_slot;
+        const bool keep_only = slack ? new_slots <= old_n_slot || keep_next_grow : (shrink_keep_only && new_slots < old_n_slot) || (keep_next_grow && new_slots > old_n_slot);
         return resize_upool(new_slots, async, old_n_slot, keep_only, t0);
     }
 
@@ -2412,7 +2453,7 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
         cp_src.clear();
         cp_size.clear();
         cp_es.clear();
-        if (shrink_keep_only && have_old && new_slots < old_n_slot) {
+        if (have_old && ((shrink_keep_only && new_slots < old_n_slot) || (keep_next_grow && new_slots > old_n_slot))) {
             // the experts on the device first (in score order), the rest after them: the first slots_l entries are then device copies whenever the old cache had enough of them
             std::vector<int> res, rest;
             for (int k = 0; k < n_expert; ++k) {
@@ -2563,6 +2604,55 @@ bool moe_hybrid_engine::resize_settle() {
 }
 
 // the engine is brought to rest before the cache changes: queued promotions are dropped, submitted copies have landed, the helper thread is joined. False: a copy submission did not finish
+// Not for the pooled cache, the swap pool, the second-GPU tier or while a stash is building: those keep their slots. The popularity statistics stay, so resize() brings back the hottest experts.
+bool moe_hybrid_engine::release_cache() {
+    if (released) {
+        return true;
+    }
+    if (swap_on || g1_slots > 0 || stash.on || cache_hold.load() || cuda == nullptr || !cache_ready() || !g_moe_hybrid_keep_stats.load()) {
+        return false;
+    }
+    const auto t0 = moe_clock::now();
+    ggml_backend_synchronize(cuda);     // a graph of the ubatch before this one may still read the cache
+    if (!resize_prepare()) {
+        return false;
+    }
+    const int old_n_slot = n_slot;
+    if (up_on) {     // the pool unmaps every unit; only its zero regions and state stay
+        released = resize_upool(0, false, old_n_slot, false, t0);
+        return released;
+    }
+    for (int il = 0; il < n_layer; ++il) {
+        ggml_backend_buffer_free(cache_bufs[(size_t) il]);
+        ggml_free(cache_ctxs[(size_t) il]);
+        cache_bufs[(size_t) il] = nullptr;
+        cache_ctxs[(size_t) il] = nullptr;
+        c_up[(size_t) il]       = nullptr;
+        c_gate[(size_t) il]     = nullptr;
+        c_down[(size_t) il]     = nullptr;
+    }
+    const size_t ne = (size_t) n_layer*n_expert;
+    map.assign(ne, -1);
+    slot_of.assign(ne, -1);
+    slot_expert.clear();
+    slots_l.assign((size_t) n_layer, 0);
+    slot_off.assign((size_t) n_layer + 1, 0);
+    n_slot = 0;
+    pending.clear();
+    pairs.clear();
+    dma_dst.clear();
+    dma_src.clear();
+    dma_size.clear();
+    dn_src.clear();
+    dn_size.clear();
+    dn_early = false;
+    released = true;
+    info_cache_bytes.store(cache_total_bytes());
+    static const bool diag = getenv("LLAMA_LM_LOG") != nullptr;
+    llama_log_internal(diag ? GGML_LOG_LEVEL_WARN : GGML_LOG_LEVEL_INFO, "%s: moe_hybrid: the expert cache (%d slots x %d layers) is released in %.1f ms\n", __func__, old_n_slot, n_layer, moe_hybrid_us(t0)/1e3);
+    return true;
+}
+
 bool moe_hybrid_engine::resize_prepare() {
     if (!resize_settle()) {
         return false;
@@ -2668,9 +2758,6 @@ void moe_hybrid_engine::resize_verify() {
 
 // --hybrid-moe-pool: the pool, its zero units and the cache of the first slot count (the experts are copied in by init())
 void moe_hybrid_engine::up_init() {
-    if (g_moe_hybrid_instance_thread) {
-        GGML_ABORT("moe_hybrid: --hybrid-moe-pool does not work with --gpu-instances");
-    }
     if (const char * v = getenv("LLAMA_MOE_HYBRID_G1_SLOTS"); v != nullptr && *v != '\0' && strcmp(v, "0") != 0) {
         GGML_ABORT("moe_hybrid: --hybrid-moe-pool does not work with a second expert tier (LLAMA_MOE_HYBRID_G1_SLOTS)");
     }
@@ -5208,7 +5295,8 @@ static moe_hybrid_engine * moe_hybrid_get(const llm_graph_context & g, const lla
     auto it = g_moe_hybrid_engines.find(cuda);
     if (it != g_moe_hybrid_engines.end()) {
         // the env value LLAMA_MOE_HYBRID is the slot count the (single) engine was last resized to; an instance thread (--gpu-instances) keeps its count in its own engine
-        if (it->second->model != &model || (!g_moe_hybrid_instance_thread && it->second->n_slot != n_slot)) {
+        // a released cache has no slots while the env value keeps the configured count
+        if (it->second->model != &model || (!g_moe_hybrid_instance_thread && !it->second->released && it->second->n_slot != n_slot)) {
             GGML_ABORT("moe_hybrid: engine of this backend was created for another model or slot count");
         }
         return it->second.get();
@@ -5539,15 +5627,15 @@ bool llama_moe_hybrid_cache_info_impl(int64_t * cache_bytes, int * n_slot) {
         return false;
     }
     const int slots = eng->info_n_slot.load();
-    if (slots <= 0) {
-        return false;   // no cache yet, or resize() is rebuilding it
+    if (slots <= 0 && !eng->released) {
+        return false;   // no cache yet, or resize() is rebuilding it (a released cache is there, with no slots)
     }
     *cache_bytes = eng->info_cache_bytes.load();
     *n_slot      = slots;
     return true;
 }
 
-bool llama_moe_hybrid_make_room_impl(int64_t need_free_bytes, int64_t slack_bytes, int min_slots, bool * shrunk) {
+bool llama_moe_hybrid_make_room_impl(int64_t need_free_bytes, int64_t slack_bytes, int min_slots, bool * shrunk, bool keep_only) {
     if (shrunk != nullptr) {
         *shrunk = false;
     }
@@ -5555,7 +5643,7 @@ bool llama_moe_hybrid_make_room_impl(int64_t need_free_bytes, int64_t slack_byte
     if (eng == nullptr) {
         return false;
     }
-    if (!eng->cache_ready() || eng->cuda == nullptr) {
+    if ((!eng->cache_ready() && !eng->released) || eng->cuda == nullptr) {
         return false;
     }
     ggml_backend_dev_t dev = ggml_backend_get_device(eng->cuda);
@@ -5563,6 +5651,9 @@ bool llama_moe_hybrid_make_room_impl(int64_t need_free_bytes, int64_t slack_byte
     ggml_backend_dev_memory(dev, &free_b, &total_b);
     if ((int64_t) free_b >= need_free_bytes) {
         return true;
+    }
+    if (eng->released) {
+        return false;     // there is no cache to shrink
     }
     const int64_t cache_bytes = eng->cache_total_bytes();
     const int64_t deficit     = need_free_bytes - (int64_t) free_b + slack_bytes;
@@ -5588,7 +5679,10 @@ bool llama_moe_hybrid_make_room_impl(int64_t need_free_bytes, int64_t slack_byte
     ggml_backend_synchronize(eng->cuda);   // a graph of the ubatch before this one may still read the cache
     // WARN so that it shows in the server log (the library's INFO lines are filtered there); a shrink is rare: it follows the growth of the context
     LLAMA_LOG_WARN("%s: moe_hybrid: device memory is short by %.1f MiB (a KV commit, the prefill window or a layer-major pass): expert cache %d -> %d slots per layer\n", __func__, (double) (need_free_bytes - (int64_t) free_b)/1048576.0, eng->n_slot, new_slots);
-    if (!llama_moe_hybrid_resize_impl(new_slots)) {
+    eng->keep_next_shrink = keep_only;
+    const bool resized = llama_moe_hybrid_resize_impl(new_slots);
+    eng->keep_next_shrink = false;
+    if (!resized) {
         return false;
     }
     if (shrunk != nullptr) {
@@ -5603,7 +5697,7 @@ bool llama_moe_hybrid_auto_resize_impl(int64_t keep_free_bytes, int64_t safety_b
     if (eng == nullptr) {
         return false;
     }
-    if (!eng->cache_ready() || eng->cuda == nullptr) {
+    if ((!eng->cache_ready() && !eng->released) || eng->cuda == nullptr) {
         return false;
     }
     ggml_backend_dev_t dev = ggml_backend_get_device(eng->cuda);
@@ -5622,7 +5716,7 @@ bool llama_moe_hybrid_auto_resize_impl(int64_t keep_free_bytes, int64_t safety_b
             slots--;
         }
     } else {
-        const int64_t row_bytes = cache_bytes / (eng->n_slot + 1);
+        const int64_t row_bytes = eng->released ? eng->slot_row_bytes() : cache_bytes / (eng->n_slot + 1);
         if (row_bytes <= 0) {
             return false;
         }
@@ -5646,9 +5740,20 @@ bool llama_moe_hybrid_auto_resize_impl(int64_t keep_free_bytes, int64_t safety_b
 }
 
 static thread_local bool g_moe_hybrid_async_fill = false;   // per instance thread
+static thread_local bool g_moe_hybrid_grow_keep  = false;
+
+void llama_moe_hybrid_set_grow_keep(bool on) {
+    static const bool enabled = moe_hybrid_env_int("LLAMA_MOE_HYBRID_REGROW_KEEP", 1) != 0;
+    g_moe_hybrid_grow_keep = on && enabled;
+}
 
 void llama_moe_hybrid_set_async_fill(bool on) {
     g_moe_hybrid_async_fill = on;
+}
+
+bool llama_moe_hybrid_release_cache_impl() {
+    moe_hybrid_engine * eng = moe_hybrid_pick();
+    return eng != nullptr && eng->release_cache();
 }
 
 bool llama_moe_hybrid_resize_impl(int n_slot) {
@@ -5656,7 +5761,10 @@ bool llama_moe_hybrid_resize_impl(int n_slot) {
     if (eng == nullptr) {
         return false;
     }
-    if (!eng->resize(n_slot, g_moe_hybrid_async_fill)) {
+    eng->keep_next_grow = g_moe_hybrid_grow_keep;
+    const bool resized = eng->resize(n_slot, g_moe_hybrid_async_fill);
+    eng->keep_next_grow = false;
+    if (!resized) {
         return false;
     }
     if (g_moe_hybrid_instance_thread) {
@@ -5693,6 +5801,10 @@ ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llam
 
     moe_hybrid_engine * eng = moe_hybrid_get(g, model, n_slot);
 
+    // the cache is released (a layer-major pass): the stock graph runs. It is built again before the next decode step.
+    if (eng->released) {
+        return nullptr;
+    }
     // a dense layer (flint's leading layers) has no routed experts: the stock graph runs it
     if (il >= (int) eng->eng_of_abs.size() || eng->eng_of_abs[(size_t) il] < 0) {
         return nullptr;

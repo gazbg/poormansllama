@@ -951,6 +951,7 @@ struct llm_graph_lm {
     int32_t                          dsv4_cand_max       = 0;
     bool                             dsv4_engram_nopf    = false;     // T-DV-08f: the pass prefetches the Engram rows itself (a background thread); the piece's input does not
     const llm_graph_lm_kpool *       kpool               = nullptr;   // qwen4exp: the chunk's k-pool inputs (see above)
+    int32_t                          qsa_group           = 0;         // qwen4exp: query tokens that select and attend together in a layer piece, 0: the whole chunk
 };
 
 // G43 (qwen4exp): fill `out` from the chunk's memory context, to be called right after its apply(). false: the context is not the indexer memory the architecture needs.

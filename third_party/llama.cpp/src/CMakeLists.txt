@@ -84,6 +84,8 @@ target_sources(llama PRIVATE llama-hybrid-api.cpp)
 target_sources(llama PRIVATE llama-lm-prefill.cpp)
 # dense decode streaming: the streamed layers of a dense model are computed on the device from a ring of VRAM slots (stubs when LLAMA_LAYER_STREAMING is off)
 target_sources(llama PRIVATE llama-dense-stream.cpp)
+# background read-ahead of a memory-mapped per-layer embedding table
+target_sources(llama PRIVATE llama-ple-readahead.cpp)
 
 # private research: experimental CUDA-only layer streaming (default OFF)
 if (LLAMA_LAYER_STREAMING)
