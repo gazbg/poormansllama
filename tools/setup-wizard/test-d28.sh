@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/setup-wizard/test-d28.sh
 # Host-only test for SDD D28 in setup.sh (no GPU, no build, no model, no download): the emitted run-server.sh carries a
-# default cap of 16000 new tokens per response (-n), the MAX_TOKENS variable at the top, and a notice line printed just
+# default cap of 65536 new tokens per response (-n), the MAX_TOKENS variable at the top, and a notice line printed just
 # before the server starts that tells the user to edit it.
 #
 # Run: bash tools/setup-wizard/test-d28.sh
@@ -44,12 +44,12 @@ for cs in "${CASES[@]}"; do
     tag="$cm/$cq at $cv"
     OUT=$(bash "$SETUP" --dry-run --non-interactive --model "$cm" --vram "$cv" --context "$cc" --quant "$cq" --skip-build --model-dir "${TMPDIR:-/tmp}/swz-d28-models" --port 8090 2>&1); RC=$?
     [ "$RC" = 0 ]; check "$tag: dry run exit 0" $?
-    [ "$(count "$OUT" 'MAX_TOKENS=16000')" = 1 ]; check "$tag: MAX_TOKENS=16000 defined once at the top of the script" $?
+    [ "$(count "$OUT" 'MAX_TOKENS=65536')" = 1 ]; check "$tag: MAX_TOKENS=65536 defined once at the top of the script" $?
     LAUNCH=$(printf '%s\n' "$OUT" | grep -E '^\s+"\$EXE" ' | head -5)
     [ "$(printf '%s\n' "$LAUNCH" | grep -c .)" = 1 ] && [ "$(count "$LAUNCH" '-n "$MAX_TOKENS"')" = 1 ]; check "$tag: one launch line, carrying -n MAX_TOKENS once" $?
     NOTICE_LN=$(printf '%s\n' "$OUT" | grep -n 'echo "max new tokens per response: \$MAX_TOKENS' | head -1 | cut -d: -f1)
     LAUNCH_LN=$(printf '%s\n' "$OUT" | grep -n -E '^\s+"\$EXE" ' | head -1 | cut -d: -f1)
-    DEF_LN=$(printf '%s\n' "$OUT" | grep -n 'MAX_TOKENS=16000' | head -1 | cut -d: -f1)
+    DEF_LN=$(printf '%s\n' "$OUT" | grep -n 'MAX_TOKENS=65536' | head -1 | cut -d: -f1)
     [ -n "$NOTICE_LN" ] && [ -n "$LAUNCH_LN" ] && [ -n "$DEF_LN" ] && [ "$DEF_LN" -lt "$NOTICE_LN" ] && [ "$NOTICE_LN" -lt "$LAUNCH_LN" ] && [ $((LAUNCH_LN - NOTICE_LN)) -le 2 ]; check "$tag: the definition comes first, the edit notice directly before the launch line" $?
     printf '%s' "$OUT" | grep 'echo "max new tokens' | grep -q 'Edit MAX_TOKENS at the top of this script if you need more'; check "$tag: the notice tells the user to edit MAX_TOKENS" $?
 done

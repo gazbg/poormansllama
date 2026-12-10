@@ -25,6 +25,16 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-10 (setup wizard D28: default cap raised from 16000 to 65536 new tokens per response)
+
+**Asked.** Owner: increase the max tokens returned per request to 65536, in the setup. The concern was an agent's context compaction (a 200k context summarised to tens of thousands of tokens) being cut off by the 16000 default.
+
+**Answer.** `setup.sh` / `setup.ps1` now emit `MAX_TOKENS=65536` (`$maxTokens = 65536`) in `run-server.sh` / `run-server.ps1`; the `-n` wiring, the notice line (it prints the variable, so it says 65536) and the rule that a recipe's own `-n` is left alone are unchanged. `-n` is only the default for a request that names no limit; a request's own `max_tokens` / `max_completion_tokens` / `n_predict` was never capped by it and still is not. SDD D28, `docs/SETUP.md` and the plan note carry the new value.
+
+**Validated.** Host-only: `test-d28.sh` with the new value (see the pull request for the counts); `test-d28.ps1` carries the same edits but was NOT run (no PowerShell on this machine).
+
+**Scope / known gaps.** Existing generated `run-server` scripts keep 16000 until the wizard is run again. The hand-written `run-server-qwen4.sh` at the repository root still has `MAX_TOKENS=16000`. A response is still bounded by the context: with a 262144-token context and a long prompt the answer stops at the end of the context, not at 65536.
+
 ## 2026-12-08 (Qwen4: 200k prefill, pool, vision; not committed)
 
 `docs/plans/qwen4-deep-prefill-pool-vision.md`.

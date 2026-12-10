@@ -1,6 +1,6 @@
 # tools/setup-wizard/test-d28.ps1
 # Host-only test for SDD D28 in setup.ps1 (no GPU, no build, no model, no download): the emitted run-server.ps1 carries a
-# default cap of 16000 new tokens per response (-n), the $maxTokens variable at the top, and a notice line printed just
+# default cap of 65536 new tokens per response (-n), the $maxTokens variable at the top, and a notice line printed just
 # before the server starts that tells the user to edit it.
 #
 # Run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\setup-wizard\test-d28.ps1
@@ -45,11 +45,11 @@ foreach ($c in $cases) {
     $code = $LASTEXITCODE
     $lines = @($out -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
     Check "${tag}: dry run exit 0" ($code -eq 0)
-    Check "${tag}: `$maxTokens = 16000 defined once at the top of the script" ((Count $out '$maxTokens = 16000') -eq 1)
+    Check "${tag}: `$maxTokens = 65536 defined once at the top of the script" ((Count $out '$maxTokens = 65536') -eq 1)
     $launchIdx = @(0..($lines.Count - 1) | Where-Object { $lines[$_] -match '^\s*& \$exe ' })
     Check "${tag}: one launch line, carrying -n `$maxTokens once" (($launchIdx.Count -eq 1) -and ((Count $lines[$launchIdx[0]] '-n $maxTokens') -eq 1))
     $noticeIdx = @(0..($lines.Count - 1) | Where-Object { $lines[$_] -match 'Write-Host "max new tokens per response: \$maxTokens' })
-    $defIdx = @(0..($lines.Count - 1) | Where-Object { $lines[$_] -match '^\s*\$maxTokens = 16000' })
+    $defIdx = @(0..($lines.Count - 1) | Where-Object { $lines[$_] -match '^\s*\$maxTokens = 65536' })
     Check "${tag}: the definition comes first, the edit notice directly before the launch line" (($noticeIdx.Count -eq 1) -and ($defIdx.Count -eq 1) -and ($launchIdx.Count -eq 1) -and ($defIdx[0] -lt $noticeIdx[0]) -and ($noticeIdx[0] -lt $launchIdx[0]) -and (($launchIdx[0] - $noticeIdx[0]) -le 2))
     Check "${tag}: the notice tells the user to edit `$maxTokens" (($noticeIdx.Count -eq 1) -and ($lines[$noticeIdx[0]] -match 'Edit `\$maxTokens at the top of this script if you need more'))
 }
