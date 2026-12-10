@@ -1426,8 +1426,8 @@ function Emit-RunScript {
     # (a request that sends max_tokens overrides it); a recipe that already sets -n keeps its own.
     $hasPredict = Test-HasPredictFlag $script:RowFlags.Flags
     if (-not $hasPredict) {
-        $lines += '# max new tokens per response (-n) for a request that sets no max_tokens of its own: 16000. Raise it here if you need longer answers.'
-        $lines += '$maxTokens = 16000'
+        $lines += '# max new tokens per response (-n) for a request that sets no max_tokens of its own: 65536. Raise it here if you need longer answers.'
+        $lines += '$maxTokens = 65536'
     }
     if ($r.Env) {
         foreach ($k in $r.Env.Keys) {

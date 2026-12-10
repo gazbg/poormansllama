@@ -1470,8 +1470,8 @@ emit_run_script() {
         local has_predict=0
         has_predict_flag "${R_FLAGS_OUT:-$R_FLAGS}" && has_predict=1
         if [ "$has_predict" = 0 ]; then
-            echo '# max new tokens per response (-n) for a request that sets no max_tokens of its own: 16000. Raise it here if you need longer answers.'
-            echo 'MAX_TOKENS=16000'
+            echo '# max new tokens per response (-n) for a request that sets no max_tokens of its own: 65536. Raise it here if you need longer answers.'
+            echo 'MAX_TOKENS=65536'
         fi
         if [ -n "$R_ENV" ]; then
             echo "# env (row $R_ID, verbatim): $R_ENV"

@@ -208,7 +208,7 @@ The MTP / draft rows are included (the Q8_K_XL MTP command ran with the projecto
 
 ## Response length cap (SDD D28)
 
-The generated `run-server.ps1` / `run-server.sh` limits one response to 16000 new tokens by default: a `$maxTokens` (`MAX_TOKENS` in the shell script) = 16000 near the top, passed to the server as `-n`. Just before the server starts the script prints "max new tokens per response: 16000 (-n). Edit $maxTokens at the top of this script if you need more (a request that sets max_tokens itself overrides it)." Edit that one number if you need longer answers; `-n -1` removes the limit. A request that sends its own `max_tokens` is not capped by it. A recipe that already sets `-n` keeps its own value.
+The generated `run-server.ps1` / `run-server.sh` limits one response to 65536 new tokens by default: a `$maxTokens` (`MAX_TOKENS` in the shell script) = 65536 near the top, passed to the server as `-n`. Just before the server starts the script prints "max new tokens per response: 65536 (-n). Edit $maxTokens at the top of this script if you need more (a request that sets max_tokens itself overrides it)." Edit that one number if you need longer answers; `-n -1` removes the limit. A request that sends its own `max_tokens` is not capped by it. A recipe that already sets `-n` keeps its own value.
 
 ## Test hooks (not for daily use)
 
