@@ -15,8 +15,13 @@
 # Mirror for Linux: setup.sh (keep behavior in sync; see docs/SETUP.md).
 #
 # Side effects (each behind confirmation or an explicit flag): winget/apt
-# installs, git clone into $CloneDir, cmake configure+build in the clone,
+# installs, git clone into $CloneDir, cmake configure+build in the clone
+# (compile) or the prebuilt release download (release, SHA-256 checked),
 # model download into $ModelDir, run-server.ps1 written to the repo root.
+# Install method (asked first; -Install release|compile skips the question):
+# release = the prebuilt Windows x64 CUDA build published with this repository
+# plus the CUDA runtime from the llama.cpp release (both pinned by SHA-256;
+# needs git and the NVIDIA driver only); compile = cmake + CUDA toolkit + MSVC.
 # Exit codes: 0 ok, 1 usage, 2 environment, 3 no measured recipe,
 # 4 build failure, 5 download failure, 6 user abort.
 #
@@ -26,7 +31,7 @@
 param(
     [switch]$DryRun,
     [switch]$NonInteractive,
-    [string]$Model = '',            # qwen38 | qwen36 | flint | apex35 | qwen4 | 1-10
+    [string]$Model = '',            # qwen38 | qwen36 | flint | apex35 | qwen4 | 1-11
     [string]$Quant = '',            # q4k_m | q5k_xl | q8k_xl | q5k_m | q4k_xl | iq4_xs (SDD D19, D23, D36); default = the model's row quant
     [ValidateSet('full', '16g', '8g')][string]$Vram = '',
     [ValidateSet('262k', '128k')][string]$Context = '',
@@ -49,6 +54,9 @@ param(
     [string]$ModelFile = '',        # full path to a local gguf (overrides the table file)
     [string]$MmprojFile = '',       # full path to a local multimodal projector gguf (VOD-6; implies vision)
     [switch]$NoVision,              # VOD-6: no vision support (no projector download, no --mmproj flags)
+    [ValidateSet('release', 'compile')][string]$Install = '',  # release = prebuilt Windows CUDA binary (download, no compiler); compile = build here; '' = ask
+    [string]$ReleaseZip = '',       # test hook: a local copy of the release zip (SHA-256 still checked)
+    [string]$CudartZip = '',        # test hook: a local copy of the CUDA runtime zip (SHA-256 still checked)
     [int]$MaxDownloadMib = 0        # 0 = full file; test hook, see docs/SETUP.md
 )
 
@@ -75,7 +83,7 @@ if ($args.Count -gt 0) {
             '^--?no-start$'         { $NoStart = $true }
             '^--?start$'            { $Start = $true }
             default {
-                $wantVal = $a -match '^--?(quant|model|vram|context|port|host|device|model-file|mmproj-file|model-dir|clone-dir|branch|repo-url|hf-token|max-download-mib)$'
+                $wantVal = $a -match '^--?(quant|model|vram|context|port|host|device|model-file|mmproj-file|model-dir|clone-dir|branch|repo-url|hf-token|max-download-mib|install|release-zip|cudart-zip)$'
                 if (-not $wantVal) { $rest += $a; break }
                 if ($i + 1 -ge $args.Count) { Write-Host "  [FAIL] missing value for $a"; exit 1 }
                 $v = $args[++$i]
@@ -95,6 +103,9 @@ if ($args.Count -gt 0) {
                     '^--?repo-url$'         { $RepoUrl = $v }
                     '^--?hf-token$'         { $HfToken = $v }
                     '^--?max-download-mib$' { $MaxDownloadMib = [int]$v }
+                    '^--?install$'          { $Install = $v }
+                    '^--?release-zip$'      { $ReleaseZip = $v }
+                    '^--?cudart-zip$'       { $CudartZip = $v }
                 }
             }
         }
@@ -288,17 +299,24 @@ $script:MODELS = @(
         Repo='unsloth/Qwen4-35B-A3B-GGUF'; File='Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf'; SizeGib=32.8
         HfDir='UD-Q4_K_M'; MoreFiles=@('Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf')
         Mmproj='mmproj-BF16.gguf'; MmprojBytes=902822144
-        DefaultDir='C:/Models/ALL/other/qwen4/UD-Q4_K_M'; Kind='moe'; Default=$true },
+        DefaultDir='C:/Models/ALL/other/qwen4/UD-Q4_K_M'; Kind='moe'; Default=$false },
     [pscustomobject]@{ Key='qwen4'; Quant='q4k_xl'; Label='Qwen4-35B-A3B MoE (unsloth UD Q4_K_XL, 2 files)'
         Repo='unsloth/Qwen4-35B-A3B-GGUF'; File='Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'; SizeGib=33.8
         HfDir='UD-Q4_K_XL'; MoreFiles=@('Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf')
         Mmproj='mmproj-BF16.gguf'; MmprojBytes=902822144
-        DefaultDir='C:/Models/ALL/other/qwen4/UD-Q4_K_XL'; Kind='moe'; Default=$false },
+        DefaultDir='C:/Models/ALL/other/qwen4/UD-Q4_K_XL'; Kind='moe'; Default=$true },
     [pscustomobject]@{ Key='qwen4'; Quant='iq4_xs'; Label='Qwen4-35B-A3B MoE (unsloth UD IQ4_XS, 2 files)'
         Repo='unsloth/Qwen4-35B-A3B-GGUF'; File='Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf'; SizeGib=29.8
         HfDir='UD-IQ4_XS'; MoreFiles=@('Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf')
         Mmproj='mmproj-BF16.gguf'; MmprojBytes=902822144
-        DefaultDir='C:/Models/ALL/other/qwen4/UD-IQ4_XS'; Kind='moe'; Default=$false }
+        DefaultDir='C:/Models/ALL/other/qwen4/UD-IQ4_XS'; Kind='moe'; Default=$false },
+    # UD-Q8_K_XL (2026-12-11): 58.0 GiB in 2 files. Sizes from the Hugging Face tree API on 2026-12-11
+    # (40,530,169,952 + 21,760,487,616 bytes). An 8g profile is not offered Q8 builds (Get-OfferedModels).
+    [pscustomobject]@{ Key='qwen4'; Quant='q8k_xl'; Label='Qwen4-35B-A3B MoE (unsloth UD Q8_K_XL, 2 files)'
+        Repo='unsloth/Qwen4-35B-A3B-GGUF'; File='Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf'; SizeGib=58.0
+        HfDir='UD-Q8_K_XL'; MoreFiles=@('Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf')
+        Mmproj='mmproj-BF16.gguf'; MmprojBytes=902822144
+        DefaultDir='C:/Models/ALL/other/qwen4/UD-Q8_K_XL'; Kind='moe'; Default=$false }
 )
 
 # Recipe rows: MEASURED, verbatim (SDD section 4.6, decision D4/D11).
@@ -356,7 +374,7 @@ $script:RECIPES = @(
     [pscustomobject]@{ Id='R11'; Model='qwen4'; Vram='full'; Ctx='262k'; Quant='any'; AsMeasured=$true
         Flags='-c 262144 -np 1 -ctk q8_0 -ctv q8_0 --hybrid-moe -fitt 32 --lm-prefill'
         Device='auto'; Bind='0.0.0.0'; Measured='10-turn agent replay 46.3 s in all, tool results of 0.5k to 20k tokens (2026-12-07, RTX 5090 Laptop 24 GiB, Windows, UD-Q8_K_XL)'
-        Note='measured on UD-Q8_K_XL, none of the offered builds, on Windows; Linux with a large card is not measured' },
+        Note='measured on UD-Q8_K_XL, Windows; the Q4 and IQ4 builds use this row without a measurement of their own; Linux with a large card is not measured' },
     [pscustomobject]@{ Id='R10'; Model='qwen4'; Vram='8g'; Ctx='262k'; Quant='any'; AsMeasured=$true
         Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched --lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always --fattn-head-tile -b 32768 -ub 512 -lv 4'
         Device='auto'; Bind='0.0.0.0'; Measured='a 200k-token prompt read at 490 t/s on one card without smaller batches (UD-Q4_K_M); decode 23 t/s up to 100k and 15 t/s past 200k (UD-Q3_K_XL, f32 slab) (2026-12-08, GTX 1070 8 GiB, Linux)'
@@ -671,7 +689,10 @@ function Check-Environment {
     $names = @('git', 'cmake', 'cuda', 'msvc', 'nvidia-smi')
     foreach ($n in $names) {
         $s = $rows[$i]; $i++
-        if ($s -match 'MISSING|TOO-OLD|INCOMPLETE|ERROR') { ToolRow $n $s '' }
+        if ($script:InstallMode -eq 'release' -and $n -in @('cmake', 'cuda', 'msvc') -and $s -match 'MISSING|TOO-OLD|INCOMPLETE|ERROR') {
+            ToolRow $n 'SKIP' 'not needed with the prebuilt release (compile only)'
+        }
+        elseif ($s -match 'MISSING|TOO-OLD|INCOMPLETE|ERROR') { ToolRow $n $s '' }
         else { ToolRow $n 'OK' $s }
     }
     $ramState = 'LOW'
@@ -681,7 +702,7 @@ function Check-Environment {
     # print table
     foreach ($t in $script:EnvTools) {
         $col = 'Green'
-        if ($t.State -eq 'OK') { $col = 'Green' } elseif ($t.State -eq 'LOW') { $col = 'Yellow' } else { $col = 'Red' }
+        if ($t.State -eq 'OK') { $col = 'Green' } elseif ($t.State -eq 'LOW') { $col = 'Yellow' } elseif ($t.State -eq 'SKIP') { $col = 'DarkGray' } else { $col = 'Red' }
         Write-Host ("    {0,-12} {1,-10} {2}" -f $t.Name, $t.State, $t.Detail) -ForegroundColor $col
     }
     if ($ram -lt 48) { Warn 'RAM below 48 GiB: MoE models keep expert banks in host RAM' }
@@ -689,6 +710,122 @@ function Check-Environment {
     # which silently skipped the install path (measured 2026-11-04, AC-4)
     $bad = @($script:EnvTools | Where-Object { $_.State -match 'MISSING|TOO-OLD|INCOMPLETE|ERROR' })
     return $bad
+}
+
+# --- prebuilt release (Windows x64, CUDA 12.3 build; the install method) ---
+# The release zip is built from this tree (docs/RELEASE.md) and pinned here by
+# SHA-256. The CUDA runtime is not re-hosted: it comes from the llama.cpp
+# release that publishes it, pinned by SHA-256 as well. Both are checked
+# before anything is extracted. An empty Sha256 means no release is offered
+# (compile only).
+$script:RELEASE = [pscustomobject]@{
+    Tag    = 'pml-b274'
+    Asset  = 'poormansllama-pml-b274-win-cuda-12.3-x64.zip'
+    Url    = 'https://github.com/gazbg/poormansllama/releases/download/pml-b274/poormansllama-pml-b274-win-cuda-12.3-x64.zip'
+    Sha256 = '4d340d4fe3dcc69469d475a3a37529673b6b4e59d520b4ecc9c2bbb88441b84d'
+}
+$script:CUDART = [pscustomobject]@{
+    Asset  = 'cudart-llama-bin-win-cuda-12.4-x64.zip'
+    Url    = 'https://github.com/ggml-org/llama.cpp/releases/download/b13171/cudart-llama-bin-win-cuda-12.4-x64.zip'
+    Sha256 = '8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6'
+}
+
+function Pick-Install {
+    # asked once, before the environment check: the release needs git and the
+    # NVIDIA driver only; compiling needs CMake, the CUDA toolkit and MSVC
+    if ($Install -and $Install -notin @('release', 'compile')) { ExitCode 1 "-Install must be release or compile (got '$Install')" }
+    if ($Install) { $script:InstallMode = $Install; Say "install: $($script:InstallMode) (from the command line)"; return }
+    if (-not $script:RELEASE.Sha256) {
+        $script:InstallMode = 'compile'
+        Say 'install: compile (no prebuilt release is published for this wizard version)'
+        return
+    }
+    Step 'How to get llama-server'
+    $opts = @(
+        [pscustomobject]@{ Key = 'release'; Label = "download the prebuilt Windows x64 build ($($script:RELEASE.Tag), CUDA 12.3; needs only the NVIDIA driver)" },
+        [pscustomobject]@{ Key = 'compile'; Label = 'compile it here from third_party\llama.cpp (needs CMake, the CUDA toolkit and Visual Studio Build Tools; 20-60 min)' }
+    )
+    $script:InstallMode = AskChoice 'Install method?' $opts 'release'
+}
+
+function Clear-ReleaseMarker {
+    # a compile overwrites the release files: the marker goes first
+    param([string]$bin)
+    Remove-Item (Join-Path (Split-Path $bin -Parent) 'PML-RELEASE.txt') -Force -ErrorAction SilentlyContinue
+}
+
+function Get-ReleaseFile {
+    # download (resumable .part, then rename) or take a local copy; the SHA-256
+    # is checked in both cases before the file is used
+    param([string]$Url, [string]$Name, [string]$Sha256, [string]$Dir, [string]$LocalPath)
+    if ($LocalPath) {
+        if (-not (Test-Path $LocalPath)) { ExitCode 1 "local copy does not exist: $LocalPath" }
+        $f = (Resolve-Path $LocalPath).Path
+        Say "${Name}: local copy $f (test hook)"
+    }
+    else {
+        $f = Join-Path $Dir $Name
+        if ((Test-Path $f) -and ((Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash -eq $Sha256.ToUpper())) {
+            Ok "${Name}: downloaded earlier, SHA-256 verified"
+            return $f
+        }
+        Say "${Name}: downloading $Url"
+        Say '(Ctrl-C aborts; the partial file is removed)'
+        $part = "$f.part"
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $prevProgress = $ProgressPreference
+            $ProgressPreference = 'SilentlyContinue'
+            try { Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing }
+            finally { $ProgressPreference = $prevProgress }
+        }
+        catch {
+            Remove-Item $part -Force -ErrorAction SilentlyContinue
+            ExitCode 5 "download failed: $($_.Exception.Message) (manual: $Url; or re-run with -Install compile)"
+        }
+        Move-Item -Force $part $f
+    }
+    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash
+    if ($got -ne $Sha256.ToUpper()) { ExitCode 5 "${Name}: SHA-256 mismatch (got $got, expected $($Sha256.ToUpper())); nothing was extracted" }
+    Ok "${Name}: SHA-256 verified"
+    return $f
+}
+
+function Install-ReleaseBinary {
+    # extracts the release into the same folder the compile writes to, so the
+    # rest of the wizard (run-server emit, flag gate) does not change
+    param([string]$repo)
+    Step "Prebuilt release $($script:RELEASE.Tag) (Windows x64, CUDA 12.3) + CUDA runtime"
+    $binDir = Join-Path $repo 'build\llama-cuda\bin\Release'
+    $bin    = Join-Path $binDir 'llama-server.exe'
+    $marker = Join-Path $binDir 'PML-RELEASE.txt'
+    if ((Test-Path $marker) -and (Test-Path $bin) -and ((Get-Content $marker -First 1) -eq "release: $($script:RELEASE.Tag)")) {
+        Ok "release already installed: $binDir"
+        return $bin
+    }
+    if ($DR) {
+        Say "(dry-run: would download $($script:RELEASE.Url)"
+        Say "(dry-run:   and $($script:CUDART.Url)"
+        Say "(dry-run: would check both SHA-256 values and extract them into $binDir)"
+        return $bin
+    }
+    $cache = Join-Path $repo 'build\release-downloads'
+    if (-not (Test-Path $cache)) { $null = New-Item -ItemType Directory -Path $cache -Force }
+    $zip = Get-ReleaseFile -Url $script:RELEASE.Url -Name $script:RELEASE.Asset -Sha256 $script:RELEASE.Sha256 -Dir $cache -LocalPath $ReleaseZip
+    $cud = Get-ReleaseFile -Url $script:CUDART.Url -Name $script:CUDART.Asset -Sha256 $script:CUDART.Sha256 -Dir $cache -LocalPath $CudartZip
+    $stage = Join-Path $cache 'extract'
+    if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+    Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $stage 'pml') -Force
+    Expand-Archive -LiteralPath $cud -DestinationPath (Join-Path $stage 'cudart') -Force
+    if (-not (Test-Path (Join-Path $stage 'pml\llama-server.exe'))) { ExitCode 5 "release zip has no llama-server.exe at its top level: $zip" }
+    if (-not (Test-Path (Join-Path $stage 'cudart\cudart64_12.dll'))) { ExitCode 5 "CUDA runtime zip has no cudart64_12.dll at its top level: $cud" }
+    if (-not (Test-Path $binDir)) { $null = New-Item -ItemType Directory -Path $binDir -Force }
+    Copy-Item -Path (Join-Path $stage 'pml\*') -Destination $binDir -Recurse -Force
+    Copy-Item -Path (Join-Path $stage 'cudart\*.dll') -Destination $binDir -Force
+    Set-Content -Path $marker -Value @("release: $($script:RELEASE.Tag)", "CUDA runtime: $($script:CUDART.Asset)") -Encoding ASCII
+    Remove-Item $stage -Recurse -Force
+    Ok "installed $bin"
+    return $bin
 }
 
 # --- auto-install (SDD 4.2, winget IDs verified 2026-11-04) --------------
@@ -863,6 +1000,9 @@ function Show-UiCmakeNote {
 function Test-BinaryFresh {
     param([string]$repo, [string]$bin)
     if (-not (Test-Path $bin)) { return $false }
+    # a prebuilt release install (marker written by Install-ReleaseBinary) is
+    # not a build of this tree: compile mode must rebuild it
+    if (Test-Path (Join-Path (Split-Path $bin -Parent) 'PML-RELEASE.txt')) { return $false }
     $binTime = (Get-Item $bin).LastWriteTime
     $srcRoots = @('src', 'ggml', 'common', 'tools\llama-server')
     $newest = $null
@@ -916,6 +1056,7 @@ function Invoke-Build {
         Say ("(dry-run: cmake --build $bld --config Release --target llama-server --parallel $nproc)")
         return $bin
     }
+    Clear-ReleaseMarker -bin $bin   # real compile from here on (a dry-run returned above)
     Show-UiCmakeNote
     # cmake spawns long-lived descendants (vctip.exe, MSBuild nodes) that hold
     # the redirected stdout and block 'Start-Process -Wait' for up to ~15 min
@@ -955,6 +1096,7 @@ function Invoke-Build {
 function Start-BuildLeg {
     param([string]$repo)
     $bin = Join-Path $repo 'build\llama-cuda\bin\Release\llama-server.exe'
+    Clear-ReleaseMarker -bin $bin
     $bld = Join-Path $repo 'build\llama-cuda'
     if (-not (Test-Path $bld)) { $null = New-Item -ItemType Directory -Path $bld -Force }
     $src = Join-Path $repo 'third_party\llama.cpp'
@@ -1077,15 +1219,49 @@ function Test-DiskSpace {
     }
 }
 
+function Test-Q8Quant([string]$q) { return [bool]($q -match '^q8') }
+
+function Get-OfferedModels {
+    # the flat (model, quant) list the wizard offers for a VRAM target. An 8g card is not
+    # offered Q8 builds (36-58 GiB files; the 8 GiB profiles are Q4 rows)
+    param([string]$v)
+    if ($v -eq '8g') { return @($script:MODELS | Where-Object { -not (Test-Q8Quant $_.Quant) }) }
+    return @($script:MODELS)
+}
+
+function Get-Q8Refusal([string]$key, [string]$quant) {
+    return "$key / $quant is a Q8 build, and an 8g profile is not offered Q8 builds: choose a Q4 or Q5 build, or -Vram 16g or full"
+}
+
+function Pick-Vram {
+    # asked right after the install method, before the model: the VRAM target decides which builds are offered
+    Step 'VRAM target'
+    if (-not $script:Vram) {
+        $opts = @(
+            [pscustomobject]@{ Key='full'; Label='full - use all card VRAM (~22+ GiB class)' },
+            [pscustomobject]@{ Key='16g';  Label='16g  - ~16 GiB class target (keep ~8 GB free)' },
+            [pscustomobject]@{ Key='8g';   Label='8g   - 8 GiB class target (Q8 builds are not offered)' }
+        )
+        $script:Vram = AskChoice 'VRAM target?' $opts 'full'
+    }
+    Say "VRAM target: $($script:Vram)"
+}
+
 function Pick-Model {
     param([string]$key)
     # SDD D19: flat (model, quant) entries. -Model picks the model; -Quant
-    # picks the quant (default = the model's Default entry); numeric keys 1-10
-    # address the flat list directly.
+    # picks the quant (default = the model's Default entry); numeric keys 1-N
+    # address the flat list directly. The VRAM target (Pick-Vram) filters the
+    # list: an 8g card is not offered Q8 builds.
+    $is8g = ($script:Vram -eq '8g')
     if ($key) {
-        $pool = $script:MODELS | Where-Object { $_.Key -eq $key }
+        $pool = @($script:MODELS | Where-Object { $_.Key -eq $key })
         if (-not $pool) {
-            if ($key -match '^[1-9][0-9]?$' -and [int]$key -le $script:MODELS.Count) { return $script:MODELS[[int]$key - 1] }
+            if ($key -match '^[1-9][0-9]?$' -and [int]$key -le $script:MODELS.Count) {
+                $byNumber = $script:MODELS[[int]$key - 1]
+                if ($is8g -and (Test-Q8Quant $byNumber.Quant)) { ExitCode 1 (Get-Q8Refusal $byNumber.Key $byNumber.Quant) }
+                return $byNumber
+            }
             ExitCode 1 "unknown model '$key' (choose qwen38, qwen36, flint, apex35, qwen4, or 1-$($script:MODELS.Count))"
         }
         if ($Quant) {
@@ -1093,17 +1269,19 @@ function Pick-Model {
             if (-not $m) {
                 ExitCode 1 "no '$Quant' build for $key (available: $(@($pool | ForEach-Object { $_.Quant }) -join ', '))"
             }
+            if ($is8g -and (Test-Q8Quant $m.Quant)) { ExitCode 1 (Get-Q8Refusal $key $m.Quant) }
             return $m
         }
         return ($pool | Where-Object { $_.Default } | Select-Object -First 1)
     }
     $opts = @()
-    for ($i = 0; $i -lt $script:MODELS.Count; $i++) {
-        $m = $script:MODELS[$i]
+    $offered = Get-OfferedModels $script:Vram
+    for ($i = 0; $i -lt $offered.Count; $i++) {
+        $m = $offered[$i]
         $q = if ($m.Default) { $m.Quant } else { "$($m.Quant) (alt)" }
         $opts += [pscustomobject]@{ Key=($m.Key + '-' + $m.Quant); Label="$($m.Key): $($m.Label), $($m.SizeGib) GiB [Q: $q]" }
     }
-    $sel = AskChoice 'Which model (and quant)?' $opts 'qwen36-q4k_m'
+    $sel = AskChoice 'Which model (and quant)?' $opts 'qwen4-q4k_xl'
     return $script:MODELS | Where-Object { ($_.Key + '-' + $_.Quant) -eq $sel } | Select-Object -First 1
 }
 
@@ -1284,21 +1462,13 @@ function Pick-Recipe {
     param([object]$m)
     # D20: recipe selection is part of the settings phase (no step number).
     Say 'recipe (measured rows only):'
-    # promote the -Vram/-Context parameters into script scope so main can see them
-    if ($Vram) { $script:Vram = $Vram }
+    # the -Context parameter goes into script scope so main can see it; the VRAM target came from Pick-Vram
     if ($Context) { $script:Context = $Context }
+    if (-not $script:Vram) { Pick-Vram }
     $avail = $script:RECIPES | Where-Object { $_.Model -eq $m.Key }
     if ($script:Vram -and $script:Context) {
         $r = RecipeFor $m.Key $script:Vram $script:Context $m.Quant
         if ($r) { return (Check-RecipeQuant $r $m) }
-    }
-    if (-not $script:Vram) {
-        $opts = @(
-            [pscustomobject]@{ Key='full'; Label='full - use all card VRAM (~22+ GiB class)' },
-            [pscustomobject]@{ Key='16g';  Label='16g  - ~16 GiB class target (keep ~8 GB free)' },
-            [pscustomobject]@{ Key='8g';   Label='8g   - 8 GiB class target' }
-        )
-        $script:Vram = AskChoice 'VRAM target?' $opts 'full'
     }
     if (-not $script:Context) {
         $opts = @(
@@ -1486,6 +1656,10 @@ Write-Host ''
 $repo = Get-RepoRoot
 $destRoot = $CloneDir   # empty = in-repo detection / default path (see Invoke-Clone)
 
+Pick-Install
+# the VRAM target is asked right after the install method: the model list is filtered by it.
+# A build-only run (-SkipModel without -Model) asks no model or VRAM question.
+if (-not ($SkipModel -and -not $Model)) { Pick-Vram }
 # @() at every call site: 'return' unrolls a single-element array to a scalar
 # (no .Count in PS 5.1), which silently skipped the install path (AC-4)
 $bad = @(Check-Environment)
@@ -1514,7 +1688,7 @@ if ($ModelFile -and -not $Model -and -not $noAsk) {
 if ($noAsk) {
     # AC-5 shape: env + clone + build only, nothing to ask. The build runs
     # sequentially here (there is no download leg to run in parallel with).
-    $exe = Invoke-Build -repo $repo
+    $exe = if ($script:InstallMode -eq 'release') { Install-ReleaseBinary -repo $repo } else { Invoke-Build -repo $repo }
     Ok "done: environment + repository + build (model/recipe steps skipped: -SkipModel without -Model)"
     Ok "next: re-run with -Model qwen38|qwen36|flint|apex35|qwen4 to pick a recipe and emit run-server.ps1"
     exit 0
@@ -1645,7 +1819,12 @@ if ($gpuLine -match '([\d,]+)\s*MiB') {
 # --- parallel phase (SDD D20): build leg and download leg ------------------
 $binPath = Join-Path $repo 'build\llama-cuda\bin\Release\llama-server.exe'
 $buildNeeded = $true
-if ($SkipBuild) {
+if ($script:InstallMode -eq 'release') {
+    # prebuilt binary: nothing to compile. Fetched here, sequentially, before the
+    # model download (the release zip and the CUDA runtime zip, both SHA-256 checked)
+    $buildNeeded = $false
+    $binPath = Install-ReleaseBinary -repo $repo
+} elseif ($SkipBuild) {
     $buildNeeded = $false
     Say '(skipped: -SkipBuild)'
 } elseif (-not $FullBuild -and (Test-BinaryFresh $repo $binPath)) {
