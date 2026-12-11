@@ -110,124 +110,135 @@ Limits:
 
 ## Qwen 4: this build vs mainline llama.cpp vs Strata ultra
 
-Measured single runs of prompt processing (PP) and token generation (TG) for three engines: this build, mainline llama.cpp, and Strata ultra. One run per point, no repeats. Runs are grouped by workload, so each group compares one task across engines. The ratios and charts are arithmetic on those runs and are **uncertified**: there is no pre-registered contract, no repeats, and the launch flags and prompt text were not recorded (see caveats).
+Measured single runs of prompt processing (PP) and token generation (TG) for three engine setups: this build at two quantizations (UD Q4 K XL and UD Q8 K XL), mainline llama.cpp (UD Q4 K XL), and Strata ultra (quant not stated). One run per point, no repeats. Runs are grouped by workload, so each group compares one task across setups. The ratios and charts are arithmetic on those runs and are **uncertified**: there is no pre-registered contract, no repeats, and the launch flags and prompt text were not recorded (see caveats).
 
-Mainline and this build come from `llama-server` timing logs. Strata ultra's timings were pasted in by the owner, not taken from a log file in this repo, so they cannot be traced to a command or a file.
+**Source of the charts.** The raw benchmark text is [docs/benchmarks/qwen4-benchmark-llm.txt](docs/benchmarks/qwen4-benchmark-llm.txt), copied unchanged. [docs/benchmarks/qwen4-runs.csv](docs/benchmarks/qwen4-runs.csv) has one row per run, copied from that text, with the raw line numbers in `source_lines`. The charts and the tables below are generated from the CSV by [tools/perf-charts/qwen4_perf_charts.py](tools/perf-charts/qwen4_perf_charts.py). Its `--check` mode re-matches all 19 rows against their raw lines: the 14 logged rows on every value, and the 5 Strata rows on their displayed values.
 
-| Group | Workload | Mainline run | This build run | Strata ultra run |
-|---|---|---|---|---|
-| <500 tokens | One-sentence prompt: explain the DFS algorithm | M4 (11 tokens) | P1 (360 tokens) | S1 (232 tokens) |
-| ~20k tokens | Build a web-app program that explains DFS, from the same file | M1 (21,095 tokens) | P2 (20,746 tokens) | S2 (20,967 tokens) |
-| ~50k tokens | Summarize a quarter of the Frankenstein book | M2 (51,920 tokens) | P3 (51,886 tokens) | S3 (52,106 tokens) |
-| ~100k tokens | Summarize half of the Frankenstein book in 3 paragraphs | M3 (99,860 tokens) | P4 (99,861 tokens) | S4 (100,081 tokens) |
-| ~200k tokens (bonus) | Full Frankenstein book | none | P5 (197,729 tokens) | S5 (197,949 tokens) |
+| Group | Workload | Mainline Q4 | This build Q4 | This build Q8 | Strata ultra |
+|---|---|---|---|---|---|
+| <500 tokens | One-sentence prompt: explain the DFS algorithm | M4 (11 tokens) | P1 (360 tokens) | P8-1 (360 tokens) | S1 (232 tokens) |
+| ~20k tokens | Build a web-app program that explains DFS, from the same file | M1 (21,095 tokens) | P2 (20,746 tokens) | none | S2 (20,967 tokens) |
+| ~50k tokens | Summarize a quarter of the Frankenstein book | M2 (51,920 tokens) | P3 (51,886 tokens) | P8-2 (51,886 tokens) | S3 (52,106 tokens) |
+| ~100k tokens | Summarize half of the Frankenstein book in 3 paragraphs | M3 (99,860 tokens) | P4 (99,861 tokens) | P8-3 (99,861 tokens) | S4 (100,081 tokens) |
+| ~200k tokens (bonus) | Full Frankenstein book | none | P5 (197,729 tokens) | P8-4 (197,729 tokens) | S5 (197,949 tokens) |
 
-The workload column describes M and P. Strata's runs were matched to the other engines by prompt size only; its prompt text was not given. The bonus group now has a pair (P5 against S5), still with no mainline run.
+The workload column describes the mainline and this-build Q4 runs, as given in the run notes. Strata's prompts were matched to the others by size only; its prompt text was not given. Inside each group the prompt sizes agree within 2%. The <500 Q8 point is P8-1, the 360-token run, matched to P1 by length (an inference; the prompt text is not recorded). A second Q8 run of 4 tokens (P8-5) is in the source table only. There is no Q8 run at ~20k, and no mainline Q8 run at any length.
 
 ### Charts
 
 Chart 1, prompt processing (PP), tok/s, log scale:
 
-![Qwen 4 prompt processing tok/s by workload group: this build, mainline llama.cpp and Strata ultra. Measured single runs, one per point, log scale.](docs/img/qwen4-pp-line.svg)
+![Qwen 4 prompt processing tok/s by workload group: this build Q4 and Q8, mainline llama.cpp Q4 and Strata ultra. Measured single runs, one per point, log scale.](docs/img/qwen4-pp-line.svg)
 
 Chart 2, token generation (TG), tok/s, linear scale from 0:
 
-![Qwen 4 token generation tok/s by workload group: this build, mainline llama.cpp and Strata ultra. Measured single runs, one per point.](docs/img/qwen4-tg-line.svg)
+![Qwen 4 token generation tok/s by workload group: this build Q4 and Q8, mainline llama.cpp Q4 and Strata ultra. Measured single runs, one per point.](docs/img/qwen4-tg-line.svg)
 
 Chart 3, prefill time, seconds to process the prompt, log scale:
 
-![Qwen 4 prefill time in seconds by workload group: this build, mainline llama.cpp and Strata ultra. Measured single runs, log scale, lower is faster.](docs/img/qwen4-pp-time-line.svg)
+![Qwen 4 prefill time in seconds by workload group: this build Q4 and Q8, mainline llama.cpp Q4 and Strata ultra. Measured single runs, log scale, lower is faster.](docs/img/qwen4-pp-time-line.svg)
 
 Chart 4, decode time, seconds to generate each run's output, log scale:
 
-![Qwen 4 decode time in seconds by workload group: this build, mainline llama.cpp and Strata ultra. Measured single runs, log scale, lower is faster.](docs/img/qwen4-tg-time-line.svg)
+![Qwen 4 decode time in seconds by workload group: this build Q4 and Q8, mainline llama.cpp Q4 and Strata ultra. Measured single runs, log scale, lower is faster.](docs/img/qwen4-tg-time-line.svg)
 
-The four charts are drawn from the source table below by [tools/perf-charts/qwen4_perf_charts.py](tools/perf-charts/qwen4_perf_charts.py), which also prints the ratios. Every value in them is in that table. Speeds are rounded to whole numbers; times are shown to two decimals below 1 s, one decimal below 10 s, and whole seconds above that.
+Q8 is drawn as a dashed cyan line, Q4 as a solid teal line. Every value in the charts is in the source table. Speeds are rounded to whole numbers; times are shown to two decimals below 1 s, one decimal below 10 s, and whole seconds above that.
 
-Terms: **PP** (prompt processing, also prefill) is reading the input prompt. **TG** (token generation, also decode) is writing the output one token at a time. **tok/s** is tokens per second; higher is faster. **Time** is the wall time of that phase in seconds; lower is faster. **Gen** is the number of generated tokens in a run. **KV cache** is the attention memory kept per token; **q8_0** is its 8-bit storage type. **Log scale** spaces the points by ratio, so equal vertical distances mean equal ratios. **ms** is milliseconds; **s** is seconds.
+Terms: **PP** (prompt processing, also prefill) is reading the input prompt. **TG** (token generation, also decode) is writing the output one token at a time. **tok/s** is tokens per second; higher is faster. **Time** is the wall time of that phase in seconds; lower is faster. **Gen** is the number of generated tokens in a run. **Q4 / Q8** is the weight quantization of the model file (UD Q4 K XL, UD Q8 K XL). **KV cache** is the attention memory kept per token; **q8_0** is its 8-bit storage type. **Log scale** spaces the points by ratio, so equal vertical distances mean equal ratios. **ms** is milliseconds; **s** is seconds.
 
 ### Setup
 
 | Item | Value | Where it comes from |
 |---|---|---|
-| Model | Qwen 4, UD Q8_K_XL quant (M and P) | Run notes. GGUF file name not recorded. Strata: not given. |
-| Context | 262,000 tokens (M and P) | Run notes. Strata: not given. |
-| KV cache | q8_0 (M and P) | Run notes. Strata: not given. |
-| Card | 24 GB VRAM (M and P) | Run notes. Strata: not given. |
-| GPU | NVIDIA GeForce RTX 5090, 24,463 MiB VRAM | [docs/AGENT_ENVIRONMENT.md](docs/AGENT_ENVIRONMENT.md). The timing logs do not name the GPU, so this is assumed, not verified. Strata's GPU is not given. |
-| Launch flags, prompt text, mainline commit, this build's commit and flags, Strata's model file, build and flags | Not recorded | Not in the timing logs or the Strata paste |
+| Model, mainline and this build Q4 | Qwen 4, UD Q4 K XL | Log headings (`## UD Q4 K XL`). GGUF file name not recorded. |
+| Model, this build Q8 | Qwen 4, UD Q8 K XL | Log heading (`## UD Q8 K XL quant`). GGUF file name not recorded. |
+| Model, Strata ultra | Qwen 4 (run label); quant not stated | Paste heading `## Strata ultra quant` names no quant |
+| Context | 262,000 tokens (mainline and this build) | Log headers (`context 262000`). Strata: not given. |
+| KV cache | q8_0 (mainline and this build) | Log headers (`kv q8`). Strata: not given. |
+| Card | 24 GB VRAM (mainline and this build) | Log headers (`on 24 vram`). Strata: not given. |
+| GPU | NVIDIA GeForce RTX 5090, 24,463 MiB VRAM | [docs/AGENT_ENVIRONMENT.md](docs/AGENT_ENVIRONMENT.md). The timing logs do not name the GPU, so this is assumed, not verified. |
+| Not recorded | Launch flags, prompt text, mainline and this-build commits and flags, Strata's model file, context, KV type, flags, build and hardware | Not in the logs or the paste |
+
+An earlier version of this section listed UD Q8_K_XL for every run. The logs show UD Q4 K XL for the mainline runs and this build's main runs; UD Q8 K XL appears only in this build's Q8 runs.
 
 ### Source table
 
-M and P are copied from the `llama-server` `print_timing` lines, with the logged milliseconds divided by 1,000. S is copied from the Strata paste as displayed (whole seconds, so 22 s for 20,967 tokens). One measured run per row. M = mainline llama.cpp, P = this build, S = Strata ultra. Rounded to the precision shown.
+Every row of [docs/benchmarks/qwen4-runs.csv](docs/benchmarks/qwen4-runs.csv), including the one Q8 run that is not charted. Times: mainline and this build are the logged milliseconds divided by 1,000; Strata times are as displayed by its timer (whole seconds). One measured run per row. `Charted` marks the points in the charts. Strata's totals were not given.
 
-| Run | Group | Engine | Prompt tok | PP time (s) | PP tok/s | Gen tok | TG time (s) | TG tok/s |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| M4 | <500 | mainline | 11 | 0.35 | 32 | 833 | 21.48 | 39 |
-| P1 | <500 | this build | 360 | 5.40 | 67 | 806 | 6.95 | 116 |
-| S1 | <500 | Strata ultra | 232 | 0.6 | 401 | 713 | 12 | 59 |
-| M1 | ~20k | mainline | 21,095 | 83.68 | 252 | 7,698 | 200.55 | 38 |
-| P2 | ~20k | this build | 20,746 | 9.31 | 2,229 | 7,856 | 70.20 | 112 |
-| S2 | ~20k | Strata ultra | 20,967 | 22 | 924 | 7,669 | 165 | 46 |
-| M2 | ~50k | mainline | 51,920 | 158.97 | 327 | 733 | 21.04 | 35 |
-| P3 | ~50k | this build | 51,886 | 13.91 | 3,731 | 641 | 5.97 | 107 |
-| S3 | ~50k | Strata ultra | 52,106 | 28 | 1,839 | 876 | 10 | 86 |
-| M3 | ~100k | mainline | 99,860 | 297.21 | 336 | 794 | 22.40 | 35 |
-| P4 | ~100k | this build | 99,861 | 26.50 | 3,769 | 661 | 6.85 | 96 |
-| S4 | ~100k | Strata ultra | 100,081 | 51 | 1,931 | 485 | 6.7 | 73 |
-| P5 | ~200k (bonus) | this build | 197,729 | 56.83 | 3,479 | 1,414 | 18.09 | 78 |
-| S5 | ~200k (bonus) | Strata ultra | 197,949 | 104 | 1,895 | 911 | 11 | 79 |
+| Run | Group | Engine | Quant | Prompt tok | PP time (s) | PP tok/s | Gen tok | TG time (s) | TG tok/s | Total time (s) | Total tok | Charted |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| M4 | <500 | mainline | UD Q4 K XL | 11 | 0.34466 | 31.92 | 833 | 21.47688 | 38.74 | 21.82 | 844 | yes |
+| M1 | ~20k | mainline | UD Q4 K XL | 21,095 | 83.68265 | 252.08 | 7,698 | 200.55353 | 38.38 | 284.24 | 28,793 | yes |
+| M2 | ~50k | mainline | UD Q4 K XL | 51,920 | 158.97233 | 326.60 | 733 | 21.04221 | 34.79 | 180.01 | 52,653 | yes |
+| M3 | ~100k | mainline | UD Q4 K XL | 99,860 | 297.20667 | 336.00 | 794 | 22.39649 | 35.41 | 319.60 | 100,654 | yes |
+| P1 | <500 | this build | UD Q4 K XL | 360 | 5.39913 | 66.68 | 806 | 6.94811 | 115.86 | 12.35 | 1,166 | yes |
+| P2 | ~20k | this build | UD Q4 K XL | 20,746 | 9.30894 | 2,228.61 | 7,856 | 70.20062 | 111.89 | 79.51 | 28,602 | yes |
+| P3 | ~50k | this build | UD Q4 K XL | 51,886 | 13.90608 | 3,731.17 | 641 | 5.97379 | 107.13 | 19.88 | 52,527 | yes |
+| P4 | ~100k | this build | UD Q4 K XL | 99,861 | 26.49805 | 3,768.62 | 661 | 6.85001 | 96.35 | 33.35 | 100,522 | yes |
+| P5 | ~200k | this build | UD Q4 K XL | 197,729 | 56.83252 | 3,479.15 | 1,414 | 18.09201 | 78.10 | 74.92 | 199,143 | yes |
+| P8-1 | <500 | this build | UD Q8 K XL | 360 | 3.67353 | 98.00 | 749 | 9.56283 | 78.22 | 13.24 | 1,109 | yes |
+| P8-2 | ~50k | this build | UD Q8 K XL | 51,886 | 17.09371 | 3,035.39 | 832 | 11.06734 | 75.09 | 28.16 | 52,718 | yes |
+| P8-3 | ~100k | this build | UD Q8 K XL | 99,861 | 33.42262 | 2,987.83 | 642 | 9.29261 | 68.98 | 42.72 | 100,503 | yes |
+| P8-4 | ~200k | this build | UD Q8 K XL | 197,729 | 62.08948 | 3,184.58 | 1,038 | 17.37206 | 59.69 | 79.46 | 198,767 | yes |
+| P8-5 | <500 | this build | UD Q8 K XL | 4 | 0.34585 | 11.57 | 669 | 8.20793 | 81.38 | 8.55 | 673 | no |
+| S1 | <500 | strata ultra | not stated | 232 | 0.6 | 400.55 | 713 | 12 | 59.00 | not given | not given | yes |
+| S2 | ~20k | strata ultra | not stated | 20,967 | 22 | 923.91 | 7,669 | 165 | 46.22 | not given | not given | yes |
+| S3 | ~50k | strata ultra | not stated | 52,106 | 28 | 1,839.04 | 876 | 10 | 86.06 | not given | not given | yes |
+| S4 | ~100k | strata ultra | not stated | 100,081 | 51 | 1,931.04 | 485 | 6.7 | 72.67 | not given | not given | yes |
+| S5 | ~200k | strata ultra | not stated | 197,949 | 104 | 1,895.13 | 911 | 11 | 79.03 | not given | not given | yes |
 
 ### Ratios
 
-Ratio = this build / the other engine, computed from the logged values before rounding. Uncertified; each ratio is one pair of runs.
+Ratio = the first setup divided by the second, computed from the charted runs before rounding. Uncertified; each ratio is one pair of runs.
 
-PP (tok/s):
+**PP (tok/s)**
 
-| Group | Mainline | Strata ultra | This build | This build / mainline | This build / Strata ultra |
-|---|---|---|---|---|---|
-| <500 tokens (prompt sizes differ, see caveats) | 32 (M4, 11 tok) | 401 (S1, 232 tok) | 67 (P1, 360 tok) | **2.1x** | **0.17x** |
-| ~20k tokens | 252 (M1, 21,095 tok) | 924 (S2, 20,967 tok) | 2,229 (P2, 20,746 tok) | **8.8x** | **2.4x** |
-| ~50k tokens | 327 (M2, 51,920 tok) | 1,839 (S3, 52,106 tok) | 3,731 (P3, 51,886 tok) | **11.4x** | **2.0x** |
-| ~100k tokens | 336 (M3, 99,860 tok) | 1,931 (S4, 100,081 tok) | 3,769 (P4, 99,861 tok) | **11.2x** | **2.0x** |
-| ~200k tokens (bonus) | none | 1,895 (S5, 197,949 tok) | 3,479 (P5, 197,729 tok) | no mainline run | **1.8x** |
+| Group | Mainline Q4 | Strata ultra | This build Q4 | This build Q8 | Q4 / mainline | Q4 / Strata | Q8 / Strata | Q8 / Q4 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| <500 tok | 32 | 401 | 67 | 98 | 2.1x | 0.17x | 0.24x | 1.5x |
+| ~20k tok | 252 | 924 | 2,229 | none | 8.8x | 2.4x | no pair | no pair |
+| ~50k tok | 327 | 1,839 | 3,731 | 3,035 | 11.4x | 2.0x | 1.7x | 0.81x |
+| ~100k tok | 336 | 1,931 | 3,769 | 2,988 | 11.2x | 2.0x | 1.5x | 0.79x |
+| ~200k tok | none | 1,895 | 3,479 | 3,185 | no pair | 1.8x | 1.7x | 0.92x |
 
-TG (tok/s):
+**TG (tok/s)**
 
-| Group | Mainline | Strata ultra | This build | This build / mainline | This build / Strata ultra |
-|---|---|---|---|---|---|
-| <500 tokens | 39 (M4, 833 gen) | 59 (S1, 713 gen) | 116 (P1, 806 gen) | **3.0x** | **2.0x** |
-| ~20k tokens | 38 (M1, 7,698 gen) | 46 (S2, 7,669 gen) | 112 (P2, 7,856 gen) | **2.9x** | **2.4x** |
-| ~50k tokens | 35 (M2, 733 gen) | 86 (S3, 876 gen) | 107 (P3, 641 gen) | **3.1x** | **1.2x** |
-| ~100k tokens | 35 (M3, 794 gen) | 73 (S4, 485 gen) | 96 (P4, 661 gen) | **2.7x** | **1.3x** |
-| ~200k tokens (bonus) | none | 79 (S5, 911 gen) | 78 (P5, 1,414 gen) | no mainline run | **0.99x** |
+| Group | Mainline Q4 | Strata ultra | This build Q4 | This build Q8 | Q4 / mainline | Q4 / Strata | Q8 / Strata | Q8 / Q4 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| <500 tok | 39 | 59 | 116 | 78 | 3.0x | 2.0x | 1.3x | 0.68x |
+| ~20k tok | 38 | 46 | 112 | none | 2.9x | 2.4x | no pair | no pair |
+| ~50k tok | 35 | 86 | 107 | 75 | 3.1x | 1.2x | 0.87x | 0.70x |
+| ~100k tok | 35 | 73 | 96 | 69 | 2.7x | 1.3x | 0.95x | 0.72x |
+| ~200k tok | none | 79 | 78 | 60 | no pair | 0.99x | 0.76x | 0.76x |
 
 ### What these runs show
 
 Measured in these single runs only:
 
-- **Prefill.** This build's PP was 2.0x to 2.4x Strata's at 20k to 100k tokens and 1.8x at the 200k pair. As times: 9.31 s against 22 s at ~20k, 13.91 s against 28 s at ~50k, 26.50 s against 51 s at ~100k, and 56.83 s against 104 s at ~200k. The <500 row is not like-for-like.
-- **Decode.** This build's TG was 1.2x to 2.4x Strata's at 20k to 100k tokens and level with it at 200k (78 against 79 tok/s). At ~20k both engines generated about 7.7k to 7.9k tokens: P2 took 70.20 s, S2 took 165 s.
-- **Mainline** stays at 35 to 38 tok/s TG and 252 to 336 tok/s PP in the 20k to 100k groups.
+- **Prefill.** This build Q4 ran at 2.0x to 2.4x Strata's PP at 20k to 100k tokens and 1.8x at the 200k pair (3,479 against 1,895 tok/s). As times: 9.31 s against 22 s at ~20k, 13.91 s against 28 s at ~50k, 26.50 s against 51 s at ~100k, and 56.83 s against 104 s at ~200k. Q8 PP was 0.79x to 0.92x of Q4 at 50k to 200k, and 1.5x to 1.7x Strata's. At the <500 length Q8 was faster than Q4 (98 against 67 tok/s, one pair of runs, not explained). That row is not like-for-like with Strata (232 tokens).
+- **Decode.** This build Q4 TG was 1.2x to 2.4x Strata's at 20k to 100k tokens and level with it at 200k (78 against 79 tok/s). Q8 TG was 0.68x to 0.76x of Q4 in every group. Against Strata, Q8 was faster only at <500 (1.3x); at 50k, 100k and 200k it was 0.87x, 0.95x and 0.76x of Strata's TG. So the Q4 lead over Strata in decode does not carry over to Q8. At ~20k this build Q4 generated 7,856 tokens in 70.20 s, and Strata generated 7,669 tokens in 165 s.
+- **Mainline** runs at 35 to 38 tok/s TG and 252 to 336 tok/s PP in the 20k to 100k groups. No mainline Q8 was run, so the quant effect can be read only within this build.
 
 ### Caveats
 
-- **Single runs.** Every figure is one run. No repeats, no variance, no confidence interval. Each ratio is one pair of runs. Small differences are not measured to be real.
+- **Single runs.** Every figure is one run. No repeats, no variance, no confidence interval. Each ratio is one pair of runs; the Q8 / Q4 ratios are one pair per group, so they are not a measured quantization effect with error bars. Small differences are not measured to be real.
 - **Rounding.** Speeds are shown as whole numbers; times as described above. Ratios are computed before rounding. The 0.99x at 200k is a difference of one tok/s in two single runs.
 - **Uncertified.** The repo's rule is that speedup claims need a pre-registered contract and a recorded run. These runs have neither. They are reported as measurements, not as validated speedups.
-- **Not recorded.** The GGUF file name, the launch flags and the prompt text of each engine, the mainline llama.cpp commit, this build's commit and flags, and Strata's model file, context, KV type, flags, build and hardware. Because prompt text is not recorded, it is not shown that the engines received the same input.
+- **Not recorded.** The GGUF file names, the launch flags and the prompt text of each run, the mainline and this-build commits and flags, and Strata's model file, context, KV type, flags, build and hardware. Because prompt text is not recorded, it is not shown that the setups received the same input.
+- **Quantization is not matched across engines.** Mainline ran Q4 only, Strata's quant is not stated, and this build ran both Q4 and Q8. Comparisons with Strata therefore do not hold quantization fixed.
+- **The Q8 <500 point.** The log has two Q8 runs at short length: the 360-token P8-1, charted, and a 4-token P8-5, in the table only. The 360-token run was chosen because P1 is also 360 tokens. Whether the two 360-token prompts are the same text is not recorded.
 - **Strata figures come from a paste.** The paste's "7.669 tokens" for the ~20k run is read as 7,669 (a thousands separator). This is the only reading that fits its own timing: 7,669 tokens at 46.22 tok/s is 165.9 s, matching the displayed 2 min 45 s, while 7.669 tokens cannot take that long. Strata's times are whole seconds as displayed. Its displayed 22 s and 51 s are below tokens divided by tok/s (22.7 s and 51.8 s), so the display may truncate. The time charts use the displayed values. Not checked further.
-- **Workload match.** M, P and S prompt sizes in each group are within 2% of each other. The match is by size; the prompt text of Strata was not given.
-- **The <500 group does not have the same prompt length.** It is 11 tokens for M, 360 for P and 232 for S. The PP ratios for this group compare different prompts and are not like-for-like. Strata's 232-token run reached 401 tok/s and this build's 360-token run 67 tok/s; the cause of the gap was not checked, and the first run of a server may include warm-up (not recorded).
-- **The bonus group has one pair.** P5 and S5 both ran a full-book prompt (197,729 and 197,949 tokens). There is still no mainline run at this size.
-- **Generated lengths differ inside groups.** Gen counts are 833 / 806 / 713 (<500), 7,698 / 7,856 / 7,669 (~20k), 733 / 641 / 876 (~50k), 794 / 661 / 485 (~100k) and 1,414 / 911 (~200k, P and S). The TG time charts show the time to produce each run's output, so they are not per-token speeds; read speed from the tok/s charts.
+- **Workload match.** Mainline, this-build and Strata prompt sizes in each group agree within 2%. The match is by size; Strata's prompt text was not given.
+- **The <500 group does not have the same prompt length.** It is 11 tokens for mainline, 360 for this build Q4 and Q8, and 232 for Strata. The PP ratios for this group compare different prompts and are not like-for-like. The cause of the Strata-against-this-build PP gap at this length was not checked.
+- **The bonus group has pairs for this build and Strata only.** P5 and S5 (and P8-4 at Q8) ran a full-book prompt of 197,729 to 197,949 tokens. There is still no mainline run at this size.
+- **Generated lengths differ inside groups.** Gen counts are 833 / 806 / 749 / 713 (<500, mainline / this build Q4 / Q8 / Strata), 7,698 / 7,856 / 7,669 (~20k), 733 / 641 / 832 / 876 (~50k), 794 / 661 / 642 / 485 (~100k) and 1,414 / 1,038 / 911 (~200k, Q4 / Q8 / Strata). The TG time charts show the time to produce each run's output, so they are not per-token speeds; read speed from the tok/s charts.
 - **Logged tok/s values are used as logged,** not recomputed from token counts and times.
-- **Log scale on the PP and time charts.** Equal vertical distances mean equal ratios, not equal differences. The value labels carry the numbers.
-- **Throughput only.** Nothing here measures output quality, whether the engines give the same answers, or correctness. A higher tok/s is not evidence that an answer is right.
+- **Log scale on the PP and time charts.** Equal vertical distances mean equal ratios, not equal differences. The value labels carry the numbers. Some labels sit close to other lines where points cluster; the labels are placed to avoid overlap but a few are tight.
+- **Throughput only.** Nothing here measures output quality, whether the setups give the same answers, or correctness. A higher tok/s is not evidence that an answer is right.
 - **Hardware not named in the logs.** The GPU in the setup table comes from [docs/AGENT_ENVIRONMENT.md](docs/AGENT_ENVIRONMENT.md) and is assumed to be the card used. That file also says the GPU is shared by default and another process may hold VRAM. The logs do not say whether anything else was on the card during any run.
-- **No general claim.** These ratios describe these runs on this setup. They do not show a speedup for other prompts, models, cards or launch flags.
+- **No general claim.** These ratios describe these runs on this setup. They do not show a speedup or a quantization effect for other prompts, models, cards or launch flags.
 
-To turn these into certified numbers, the runs need a pre-registered contract, repeated runs under [tools/with-gpu-lock.ps1](tools/with-gpu-lock.ps1), and recorded commands, flags, prompt text, model file identity and, for Strata, its build and hardware.
+To turn these into certified numbers, the runs need a pre-registered contract, repeated runs under [tools/with-gpu-lock.ps1](tools/with-gpu-lock.ps1), and recorded commands, flags, prompt text, model file identity and, for Strata, its quant, build and hardware.
 
 ## Repository layout
 

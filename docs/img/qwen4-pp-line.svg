@@ -1,19 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 600" width="900" height="600" role="img" aria-labelledby="chart-title chart-desc">
-<title id="chart-title">Qwen 4 prompt processing: this build vs mainline llama.cpp vs Strata ultra</title>
-<desc id="chart-desc">Line chart of prompt processing speed in tokens per second, one point per measured run, grouped by workload. Three series: mainline llama.cpp (grey), this build (teal) and Strata ultra (amber). Values rounded to whole numbers. Single runs, uncertified.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 604" width="900" height="604" role="img" aria-labelledby="chart-title chart-desc">
+<title id="chart-title">Qwen 4 prompt processing: this build Q4 / Q8 vs mainline vs Strata ultra</title>
+<desc id="chart-desc">Line chart of prompt processing speed in tokens per second, one point per measured run, grouped by workload. Series: this build Q4 (teal), this build Q8 (dashed cyan), mainline llama.cpp Q4 (grey) and Strata ultra (amber). Single runs, uncertified.</desc>
 <style>text{font-family:"Segoe UI",Helvetica,Arial,sans-serif;fill:#111827}.h1{font-size:20px;font-weight:700}.h2{font-size:13px;fill:#374151}.pt{font-size:15px;font-weight:700}.tk{font-size:11px;fill:#6b7280}.val{font-size:12px;font-weight:600}.grp{font-size:12px;font-weight:700}.sub{font-size:10px;fill:#4b5563}.tk2{font-size:10px;fill:#374151}.nr{font-size:11px;font-style:italic;fill:#6b7280}.ft{font-size:12px;fill:#374151}</style>
-<rect x="0" y="0" width="900" height="600" fill="#ffffff"/>
-<text x="40" y="32" class="h1">Qwen 4 prompt processing: this build vs mainline llama.cpp vs Strata ultra</text>
+<rect x="0" y="0" width="900" height="604" fill="#ffffff"/>
+<text x="40" y="32" class="h1">Qwen 4 prompt processing: this build Q4 / Q8 vs mainline vs Strata ultra</text>
 <text x="40" y="54" class="h2">Measured single runs: one run per point, from llama-server print_timing lines (Strata: pasted timings). Not repeated. Uncertified.</text>
 <line x1="40" y1="70" x2="66" y2="70" stroke="#6b7280" stroke-width="2.5"/>
 <circle cx="53" cy="70" r="4.5" fill="#6b7280"/>
-<text x="74" y="74" class="h2">Mainline llama.cpp (M = run)</text>
-<line x1="300" y1="70" x2="326" y2="70" stroke="#0f766e" stroke-width="2.5"/>
-<circle cx="313" cy="70" r="4.5" fill="#0f766e"/>
-<text x="334" y="74" class="h2">Poor man's llama (P = run)</text>
-<line x1="560" y1="70" x2="586" y2="70" stroke="#b45309" stroke-width="2.5"/>
-<rect x="569" y="66" width="8" height="8" fill="#b45309"/>
-<text x="594" y="74" class="h2">Strata ultra (S = run)</text>
+<text x="74" y="74" class="h2">Mainline llama.cpp, Q4 (M)</text>
+<line x1="270" y1="70" x2="296" y2="70" stroke="#0f766e" stroke-width="2.5"/>
+<circle cx="283" cy="70" r="4.5" fill="#0f766e"/>
+<text x="304" y="74" class="h2">This build, Q4 (P)</text>
+<line x1="450" y1="70" x2="476" y2="70" stroke="#0891b2" stroke-width="2.5" stroke-dasharray="7 4"/>
+<circle cx="463" cy="70" r="4.5" fill="#0891b2"/>
+<text x="484" y="74" class="h2">This build, Q8 (P8)</text>
+<line x1="640" y1="70" x2="666" y2="70" stroke="#b45309" stroke-width="2.5"/>
+<rect x="649" y="66" width="8" height="8" fill="#b45309"/>
+<text x="674" y="74" class="h2">Strata ultra (S)</text>
 <text x="110" y="104" class="pt">Prompt processing (PP), tok/s, by workload group. Log scale.</text>
 <rect x="714.0" y="118.0" width="142.0" height="322.0" fill="#f3f4f6"/>
 <text x="785.0" y="432" class="nr" text-anchor="middle">bonus</text>
@@ -31,18 +34,18 @@
 <text x="102" y="178.1" class="tk" text-anchor="end">3,000</text>
 <line x1="110.0" y1="118.0" x2="860.0" y2="118.0" stroke="#e5e7eb" stroke-width="1"/>
 <text x="102" y="122.0" class="tk" text-anchor="end">10,000</text>
-<polyline points="185.0,385.8 335.0,289.6 485.0,277.4 635.0,276.2" fill="none" stroke="#6b7280" stroke-width="2.5" stroke-linejoin="round"/>
-<circle cx="185.0" cy="385.8" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
-<text x="185.0" y="402.8" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">32</text>
-<circle cx="335.0" cy="289.6" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
-<text x="335.0" y="306.6" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">252</text>
-<circle cx="485.0" cy="277.4" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
-<text x="485.0" y="294.4" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">327</text>
-<circle cx="635.0" cy="276.2" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
-<text x="635.0" y="293.2" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">336</text>
-<polyline points="185.0,351.3 335.0,188.0 485.0,164.0 635.0,163.5 785.0,167.2" fill="none" stroke="#0f766e" stroke-width="2.5" stroke-linejoin="round"/>
-<circle cx="185.0" cy="351.3" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
-<text x="185.0" y="341.3" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">67</text>
+<polyline points="171.0,385.9 321.0,289.6 471.0,277.5 621.0,276.2" fill="none" stroke="#6b7280" stroke-width="2.5" stroke-linejoin="round"/>
+<circle cx="171.0" cy="385.9" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
+<text x="171.0" y="402.9" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">32</text>
+<circle cx="321.0" cy="289.6" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
+<text x="321.0" y="306.6" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">252</text>
+<circle cx="471.0" cy="277.5" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
+<text x="471.0" y="294.5" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">327</text>
+<circle cx="621.0" cy="276.2" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
+<text x="621.0" y="293.2" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">336</text>
+<polyline points="185.0,351.6 335.0,188.0 485.0,164.0 635.0,163.5 785.0,167.2" fill="none" stroke="#0f766e" stroke-width="2.5" stroke-linejoin="round"/>
+<circle cx="185.0" cy="351.6" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="185.0" y="368.6" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">67</text>
 <circle cx="335.0" cy="188.0" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
 <text x="335.0" y="178.0" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2,229</text>
 <circle cx="485.0" cy="164.0" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
@@ -51,43 +54,57 @@
 <text x="635.0" y="153.5" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3,769</text>
 <circle cx="785.0" cy="167.2" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
 <text x="785.0" y="157.2" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3,479</text>
-<polyline points="185.0,268.0 335.0,229.0 485.0,196.9 635.0,194.7 785.0,195.5" fill="none" stroke="#b45309" stroke-width="2.5" stroke-linejoin="round"/>
-<rect x="180.5" y="263.5" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
-<text x="185.0" y="258.0" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">401</text>
-<rect x="330.5" y="224.5" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
-<text x="335.0" y="246.0" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">924</text>
-<rect x="480.5" y="192.4" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
-<text x="485.0" y="213.9" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">1,839</text>
-<rect x="630.5" y="190.2" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
-<text x="635.0" y="211.7" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">1,931</text>
-<rect x="780.5" y="191.0" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
-<text x="785.0" y="212.5" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">1,895</text>
+<polyline points="199.0,333.6 499.0,173.6 649.0,174.3 799.0,171.3" fill="none" stroke="#0891b2" stroke-width="2.5" stroke-linejoin="round" stroke-dasharray="7 4"/>
+<circle cx="199.0" cy="333.6" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
+<text x="199.0" y="323.6" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">98</text>
+<circle cx="499.0" cy="173.6" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
+<text x="499.0" y="190.6" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3,035</text>
+<circle cx="649.0" cy="174.3" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
+<text x="649.0" y="191.3" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2,988</text>
+<circle cx="799.0" cy="171.3" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
+<text x="799.0" y="188.3" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3,185</text>
+<polyline points="171.0,268.0 321.0,229.0 471.0,196.9 621.0,194.7 771.0,195.5" fill="none" stroke="#b45309" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="166.5" y="263.5" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
+<text x="171.0" y="258.0" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">401</text>
+<rect x="316.5" y="224.5" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
+<text x="321.0" y="246.0" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">924</text>
+<rect x="466.5" y="192.4" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
+<text x="471.0" y="213.9" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">1,839</text>
+<rect x="616.5" y="190.2" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
+<text x="621.0" y="211.7" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">1,931</text>
+<rect x="766.5" y="191.0" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
+<text x="771.0" y="212.5" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">1,895</text>
 <text x="785.0" y="392" class="nr" text-anchor="middle">no mainline run</text>
 <text x="185" y="460" class="grp" text-anchor="middle">&lt;500 tok</text>
 <text x="185" y="476" class="sub" text-anchor="middle">DFS explanation</text>
 <text x="185" y="492" class="tk2" text-anchor="middle">M 11 tok</text>
 <text x="185" y="506" class="tk2" text-anchor="middle">P 360 tok</text>
-<text x="185" y="520" class="tk2" text-anchor="middle">S 232 tok</text>
+<text x="185" y="520" class="tk2" text-anchor="middle">P8 360 tok</text>
+<text x="185" y="534" class="tk2" text-anchor="middle">S 232 tok</text>
 <text x="335" y="460" class="grp" text-anchor="middle">~20k tok</text>
 <text x="335" y="476" class="sub" text-anchor="middle">DFS web-app program</text>
 <text x="335" y="492" class="tk2" text-anchor="middle">M 21,095 tok</text>
 <text x="335" y="506" class="tk2" text-anchor="middle">P 20,746 tok</text>
-<text x="335" y="520" class="tk2" text-anchor="middle">S 20,967 tok</text>
+<text x="335" y="520" class="nr" text-anchor="middle">no Q8 run</text>
+<text x="335" y="534" class="tk2" text-anchor="middle">S 20,967 tok</text>
 <text x="485" y="460" class="grp" text-anchor="middle">~50k tok</text>
 <text x="485" y="476" class="sub" text-anchor="middle">quarter-book summary</text>
 <text x="485" y="492" class="tk2" text-anchor="middle">M 51,920 tok</text>
 <text x="485" y="506" class="tk2" text-anchor="middle">P 51,886 tok</text>
-<text x="485" y="520" class="tk2" text-anchor="middle">S 52,106 tok</text>
+<text x="485" y="520" class="tk2" text-anchor="middle">P8 51,886 tok</text>
+<text x="485" y="534" class="tk2" text-anchor="middle">S 52,106 tok</text>
 <text x="635" y="460" class="grp" text-anchor="middle">~100k tok</text>
 <text x="635" y="476" class="sub" text-anchor="middle">half book, 3 paragraphs</text>
 <text x="635" y="492" class="tk2" text-anchor="middle">M 99,860 tok</text>
 <text x="635" y="506" class="tk2" text-anchor="middle">P 99,861 tok</text>
-<text x="635" y="520" class="tk2" text-anchor="middle">S 100,081 tok</text>
+<text x="635" y="520" class="tk2" text-anchor="middle">P8 99,861 tok</text>
+<text x="635" y="534" class="tk2" text-anchor="middle">S 100,081 tok</text>
 <text x="785" y="460" class="grp" text-anchor="middle">~200k tok</text>
 <text x="785" y="476" class="sub" text-anchor="middle">full book (bonus)</text>
 <text x="785" y="492" class="tk2" text-anchor="middle">P 197,729 tok</text>
-<text x="785" y="506" class="tk2" text-anchor="middle">S 197,949 tok</text>
-<text x="40" y="544" class="ft">Context 262,000 and KV q8_0 are from run notes for M and P. Strata's context, KV type, GGUF and flags: not given.</text>
-<text x="40" y="560" class="ft">Log scale: equal vertical distances mean equal ratios. One measured run per point, values rounded to whole numbers.</text>
-<text x="40" y="576" class="ft">No mainline run at ~200k. Strata ran a full-book prompt (197,949 tokens), so the bonus group pairs P with S.</text>
+<text x="785" y="506" class="tk2" text-anchor="middle">P8 197,729 tok</text>
+<text x="785" y="520" class="tk2" text-anchor="middle">S 197,949 tok</text>
+<text x="40" y="556" class="ft">Q4 = UD Q4 K XL, Q8 = UD Q8 K XL. Context 262,000 and KV q8_0 from run notes. Strata quant and setup not given.</text>
+<text x="40" y="572" class="ft">Log scale: equal vertical distances mean equal ratios. One measured run per point. No Q8 run at ~20k.</text>
+<text x="40" y="588" class="ft">No mainline run at ~200k. Strata and this build Q8 ran a full-book prompt; the bonus group pairs P, P8 and S.</text>
 </svg>
