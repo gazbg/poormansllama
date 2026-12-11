@@ -108,100 +108,126 @@ Limits:
 | [docs/reference/README.md](docs/reference/README.md) | Index of the large reference material (generated indexes, plans, specs) |
 | [AGENTS.md](AGENTS.md) | Rules for agents working in this repository (GPU lock, provenance, evidence) |
 
-## Qwen 4: this build vs mainline llama.cpp
+## Qwen 4: this build vs mainline llama.cpp vs Strata ultra
 
-Measured single runs of prompt processing (PP) and token generation (TG), for this build and for mainline llama.cpp. One run per point, no repeats. Runs are grouped by workload, so each group compares the same task on both engines. The ratios are arithmetic on those runs and are **uncertified**: no pre-registered contract, no repeats, and the launch flags and prompt text were not recorded (see caveats).
+Measured single runs of prompt processing (PP) and token generation (TG) for three engines: this build, mainline llama.cpp, and Strata ultra. One run per point, no repeats. Runs are grouped by workload, so each group compares one task across engines. The ratios and charts are arithmetic on those runs and are **uncertified**: there is no pre-registered contract, no repeats, and the launch flags and prompt text were not recorded (see caveats).
 
-| Group | Workload | Mainline run | This build run |
-|---|---|---|---|
-| <500 tokens | One-sentence prompt: explain the DFS algorithm | M4 (11 tokens) | P1 (360 tokens) |
-| ~20k tokens | Build a web-app program that explains DFS, from the same file | M1 (21,095 tokens) | P2 (20,746 tokens) |
-| ~50k tokens | Summarize a quarter of the Frankenstein book | M2 (51,920 tokens) | P3 (51,886 tokens) |
-| ~100k tokens | Summarize half of the Frankenstein book in 3 paragraphs | M3 (99,860 tokens) | P4 (99,861 tokens) |
-| ~200k tokens (bonus) | Full Frankenstein book | none | P5 (197,729 tokens) |
+Mainline and this build come from `llama-server` timing logs. Strata ultra's timings were pasted in by the owner, not taken from a log file in this repo, so they cannot be traced to a command or a file.
+
+| Group | Workload | Mainline run | This build run | Strata ultra run |
+|---|---|---|---|---|
+| <500 tokens | One-sentence prompt: explain the DFS algorithm | M4 (11 tokens) | P1 (360 tokens) | S1 (232 tokens) |
+| ~20k tokens | Build a web-app program that explains DFS, from the same file | M1 (21,095 tokens) | P2 (20,746 tokens) | S2 (20,967 tokens) |
+| ~50k tokens | Summarize a quarter of the Frankenstein book | M2 (51,920 tokens) | P3 (51,886 tokens) | S3 (52,106 tokens) |
+| ~100k tokens | Summarize half of the Frankenstein book in 3 paragraphs | M3 (99,860 tokens) | P4 (99,861 tokens) | S4 (100,081 tokens) |
+| ~200k tokens (bonus) | Full Frankenstein book | none | P5 (197,729 tokens) | S5 (197,949 tokens) |
+
+The workload column describes M and P. Strata's runs were matched to the other engines by prompt size only; its prompt text was not given. The bonus group now has a pair (P5 against S5), still with no mainline run.
 
 ### Charts
 
-Chart 1, prompt processing (log scale):
+Chart 1, prompt processing (PP), tok/s, log scale:
 
-![Qwen 4 prompt processing tok/s by workload group, this build vs mainline llama.cpp. Measured single runs, one per point, log scale.](docs/img/qwen4-pp-line.svg)
+![Qwen 4 prompt processing tok/s by workload group: this build, mainline llama.cpp and Strata ultra. Measured single runs, one per point, log scale.](docs/img/qwen4-pp-line.svg)
 
-Chart 2, token generation (linear scale from 0):
+Chart 2, token generation (TG), tok/s, linear scale from 0:
 
-![Qwen 4 token generation tok/s by workload group, this build vs mainline llama.cpp. Measured single runs, one per point.](docs/img/qwen4-tg-line.svg)
+![Qwen 4 token generation tok/s by workload group: this build, mainline llama.cpp and Strata ultra. Measured single runs, one per point.](docs/img/qwen4-tg-line.svg)
 
-Both charts plot the source table below; every value in them is in that table, rounded to whole numbers. Chart files: [docs/img/qwen4-pp-line.svg](docs/img/qwen4-pp-line.svg) and [docs/img/qwen4-tg-line.svg](docs/img/qwen4-tg-line.svg).
+Chart 3, prefill time, seconds to process the prompt, log scale:
 
-Terms: **PP** (prompt processing, also prefill) is reading the input prompt. **TG** (token generation, also decode) is writing the output one token at a time. **tok/s** is tokens per second; higher is faster. **KV cache** is the attention memory kept per token; **q8_0** is its 8-bit storage type. **ms** is milliseconds.
+![Qwen 4 prefill time in seconds by workload group: this build, mainline llama.cpp and Strata ultra. Measured single runs, log scale, lower is faster.](docs/img/qwen4-pp-time-line.svg)
+
+Chart 4, decode time, seconds to generate each run's output, log scale:
+
+![Qwen 4 decode time in seconds by workload group: this build, mainline llama.cpp and Strata ultra. Measured single runs, log scale, lower is faster.](docs/img/qwen4-tg-time-line.svg)
+
+The four charts are drawn from the source table below by [tools/perf-charts/qwen4_perf_charts.py](tools/perf-charts/qwen4_perf_charts.py), which also prints the ratios. Every value in them is in that table. Speeds are rounded to whole numbers; times are shown to two decimals below 1 s, one decimal below 10 s, and whole seconds above that.
+
+Terms: **PP** (prompt processing, also prefill) is reading the input prompt. **TG** (token generation, also decode) is writing the output one token at a time. **tok/s** is tokens per second; higher is faster. **Time** is the wall time of that phase in seconds; lower is faster. **Gen** is the number of generated tokens in a run. **KV cache** is the attention memory kept per token; **q8_0** is its 8-bit storage type. **Log scale** spaces the points by ratio, so equal vertical distances mean equal ratios. **ms** is milliseconds; **s** is seconds.
 
 ### Setup
 
 | Item | Value | Where it comes from |
 |---|---|---|
-| Model | Qwen 4, UD Q8_K_XL quant | Run notes. GGUF file name not recorded. |
-| Context | 262,000 tokens | Run notes |
-| KV cache | q8_0, both engines | Run notes |
-| Card | 24 GB VRAM | Run notes |
-| GPU | NVIDIA GeForce RTX 5090, 24,463 MiB VRAM | [docs/AGENT_ENVIRONMENT.md](docs/AGENT_ENVIRONMENT.md). The timing logs do not name the GPU, so this is assumed, not verified. |
-| Launch flags, prompt text, mainline llama.cpp commit, this build's flags | Not recorded | Not in the timing data |
+| Model | Qwen 4, UD Q8_K_XL quant (M and P) | Run notes. GGUF file name not recorded. Strata: not given. |
+| Context | 262,000 tokens (M and P) | Run notes. Strata: not given. |
+| KV cache | q8_0 (M and P) | Run notes. Strata: not given. |
+| Card | 24 GB VRAM (M and P) | Run notes. Strata: not given. |
+| GPU | NVIDIA GeForce RTX 5090, 24,463 MiB VRAM | [docs/AGENT_ENVIRONMENT.md](docs/AGENT_ENVIRONMENT.md). The timing logs do not name the GPU, so this is assumed, not verified. Strata's GPU is not given. |
+| Launch flags, prompt text, mainline commit, this build's commit and flags, Strata's model file, build and flags | Not recorded | Not in the timing logs or the Strata paste |
 
 ### Source table
 
-Copied from the `llama-server` `print_timing` lines, one measured run per row, sorted by group, and rounded to whole numbers (tok/s, ms and token counts). M = mainline llama.cpp, P = this build.
+M and P are copied from the `llama-server` `print_timing` lines, with the logged milliseconds divided by 1,000. S is copied from the Strata paste as displayed (whole seconds, so 22 s for 20,967 tokens). One measured run per row. M = mainline llama.cpp, P = this build, S = Strata ultra. Rounded to the precision shown.
 
-| Run | Group | Engine | Prompt tok | PP ms | PP tok/s | Gen tok | Gen ms | TG tok/s | Total ms (total tok) |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| M4 | <500 | mainline | 11 | 345 | 32 | 833 | 21,477 | 39 | 21,822 (844) |
-| P1 | <500 | this build | 360 | 5,399 | 67 | 806 | 6,948 | 116 | 12,347 (1,166) |
-| M1 | ~20k | mainline | 21,095 | 83,683 | 252 | 7,698 | 200,554 | 38 | 284,236 (28,793) |
-| P2 | ~20k | this build | 20,746 | 9,309 | 2,229 | 7,856 | 70,201 | 112 | 79,510 (28,602) |
-| M2 | ~50k | mainline | 51,920 | 158,972 | 327 | 733 | 21,042 | 35 | 180,015 (52,653) |
-| P3 | ~50k | this build | 51,886 | 13,906 | 3,731 | 641 | 5,974 | 107 | 19,880 (52,527) |
-| M3 | ~100k | mainline | 99,860 | 297,207 | 336 | 794 | 22,396 | 35 | 319,603 (100,654) |
-| P4 | ~100k | this build | 99,861 | 26,498 | 3,769 | 661 | 6,850 | 96 | 33,348 (100,522) |
-| P5 | ~200k (bonus) | this build | 197,729 | 56,833 | 3,479 | 1,414 | 18,092 | 78 | 74,925 (199,143) |
+| Run | Group | Engine | Prompt tok | PP time (s) | PP tok/s | Gen tok | TG time (s) | TG tok/s |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| M4 | <500 | mainline | 11 | 0.35 | 32 | 833 | 21.48 | 39 |
+| P1 | <500 | this build | 360 | 5.40 | 67 | 806 | 6.95 | 116 |
+| S1 | <500 | Strata ultra | 232 | 0.6 | 401 | 713 | 12 | 59 |
+| M1 | ~20k | mainline | 21,095 | 83.68 | 252 | 7,698 | 200.55 | 38 |
+| P2 | ~20k | this build | 20,746 | 9.31 | 2,229 | 7,856 | 70.20 | 112 |
+| S2 | ~20k | Strata ultra | 20,967 | 22 | 924 | 7,669 | 165 | 46 |
+| M2 | ~50k | mainline | 51,920 | 158.97 | 327 | 733 | 21.04 | 35 |
+| P3 | ~50k | this build | 51,886 | 13.91 | 3,731 | 641 | 5.97 | 107 |
+| S3 | ~50k | Strata ultra | 52,106 | 28 | 1,839 | 876 | 10 | 86 |
+| M3 | ~100k | mainline | 99,860 | 297.21 | 336 | 794 | 22.40 | 35 |
+| P4 | ~100k | this build | 99,861 | 26.50 | 3,769 | 661 | 6.85 | 96 |
+| S4 | ~100k | Strata ultra | 100,081 | 51 | 1,931 | 485 | 6.7 | 73 |
+| P5 | ~200k (bonus) | this build | 197,729 | 56.83 | 3,479 | 1,414 | 18.09 | 78 |
+| S5 | ~200k (bonus) | Strata ultra | 197,949 | 104 | 1,895 | 911 | 11 | 79 |
 
 ### Ratios
 
-Derived from the source table, uncertified. Each ratio is computed from the logged values and rounded to a whole number, and sits beside its two numbers: this build first, mainline second. Ratio = this build / mainline.
+Ratio = this build / the other engine, computed from the logged values before rounding. Uncertified; each ratio is one pair of runs.
 
-PP:
+PP (tok/s):
 
-| Group | Mainline | This build | Ratio |
-|---|---|---|---|
-| <500 tokens (prompt sizes differ, see caveats) | 32 tok/s (M4, 11 tok) | 67 tok/s (P1, 360 tok) | **2x** (67 / 32) |
-| ~20k tokens | 252 tok/s (M1, 21,095 tok) | 2,229 tok/s (P2, 20,746 tok) | **9x** (2,229 / 252) |
-| ~50k tokens | 327 tok/s (M2, 51,920 tok) | 3,731 tok/s (P3, 51,886 tok) | **11x** (3,731 / 327) |
-| ~100k tokens | 336 tok/s (M3, 99,860 tok) | 3,769 tok/s (P4, 99,861 tok) | **11x** (3,769 / 336) |
-| ~200k tokens (bonus) | none | 3,479 tok/s (P5, 197,729 tok) | no ratio, no mainline run |
+| Group | Mainline | Strata ultra | This build | This build / mainline | This build / Strata ultra |
+|---|---|---|---|---|---|
+| <500 tokens (prompt sizes differ, see caveats) | 32 (M4, 11 tok) | 401 (S1, 232 tok) | 67 (P1, 360 tok) | **2.1x** | **0.17x** |
+| ~20k tokens | 252 (M1, 21,095 tok) | 924 (S2, 20,967 tok) | 2,229 (P2, 20,746 tok) | **8.8x** | **2.4x** |
+| ~50k tokens | 327 (M2, 51,920 tok) | 1,839 (S3, 52,106 tok) | 3,731 (P3, 51,886 tok) | **11.4x** | **2.0x** |
+| ~100k tokens | 336 (M3, 99,860 tok) | 1,931 (S4, 100,081 tok) | 3,769 (P4, 99,861 tok) | **11.2x** | **2.0x** |
+| ~200k tokens (bonus) | none | 1,895 (S5, 197,949 tok) | 3,479 (P5, 197,729 tok) | no mainline run | **1.8x** |
 
-TG:
+TG (tok/s):
 
-| Group | Mainline | This build | Ratio |
-|---|---|---|---|
-| <500 tokens | 39 tok/s (M4, 833 gen tok) | 116 tok/s (P1, 806 gen tok) | **3x** (116 / 39) |
-| ~20k tokens | 38 tok/s (M1, 7,698 gen tok) | 112 tok/s (P2, 7,856 gen tok) | **3x** (112 / 38) |
-| ~50k tokens | 35 tok/s (M2, 733 gen tok) | 107 tok/s (P3, 641 gen tok) | **3x** (107 / 35) |
-| ~100k tokens | 35 tok/s (M3, 794 gen tok) | 96 tok/s (P4, 661 gen tok) | **3x** (96 / 35) |
-| ~200k tokens (bonus) | none | 78 tok/s (P5, 1,414 gen tok) | no ratio, no mainline run |
+| Group | Mainline | Strata ultra | This build | This build / mainline | This build / Strata ultra |
+|---|---|---|---|---|---|
+| <500 tokens | 39 (M4, 833 gen) | 59 (S1, 713 gen) | 116 (P1, 806 gen) | **3.0x** | **2.0x** |
+| ~20k tokens | 38 (M1, 7,698 gen) | 46 (S2, 7,669 gen) | 112 (P2, 7,856 gen) | **2.9x** | **2.4x** |
+| ~50k tokens | 35 (M2, 733 gen) | 86 (S3, 876 gen) | 107 (P3, 641 gen) | **3.1x** | **1.2x** |
+| ~100k tokens | 35 (M3, 794 gen) | 73 (S4, 485 gen) | 96 (P4, 661 gen) | **2.7x** | **1.3x** |
+| ~200k tokens (bonus) | none | 79 (S5, 911 gen) | 78 (P5, 1,414 gen) | no mainline run | **0.99x** |
+
+### What these runs show
+
+Measured in these single runs only:
+
+- **Prefill.** This build's PP was 2.0x to 2.4x Strata's at 20k to 100k tokens and 1.8x at the 200k pair. As times: 9.31 s against 22 s at ~20k, 13.91 s against 28 s at ~50k, 26.50 s against 51 s at ~100k, and 56.83 s against 104 s at ~200k. The <500 row is not like-for-like.
+- **Decode.** This build's TG was 1.2x to 2.4x Strata's at 20k to 100k tokens and level with it at 200k (78 against 79 tok/s). At ~20k both engines generated about 7.7k to 7.9k tokens: P2 took 70.20 s, S2 took 165 s.
+- **Mainline** stays at 35 to 38 tok/s TG and 252 to 336 tok/s PP in the 20k to 100k groups.
 
 ### Caveats
 
 - **Single runs.** Every figure is one run. No repeats, no variance, no confidence interval. Each ratio is one pair of runs. Small differences are not measured to be real.
-- **Rounding.** Values are shown as whole numbers. The rounding hides the spread between the four TG ratios, so all four show as 3x. Ratios are computed before rounding.
+- **Rounding.** Speeds are shown as whole numbers; times as described above. Ratios are computed before rounding. The 0.99x at 200k is a difference of one tok/s in two single runs.
 - **Uncertified.** The repo's rule is that speedup claims need a pre-registered contract and a recorded run. These runs have neither. They are reported as measurements, not as validated speedups.
-- **Not recorded.** The GGUF file name, the launch flags and the prompt text of each engine, the mainline llama.cpp commit, and this build's commit and flags. Because the prompt text is not recorded, it is not shown that both engines received the same input.
-- **Hardware not named in the logs.** The GPU in the setup table comes from [docs/AGENT_ENVIRONMENT.md](docs/AGENT_ENVIRONMENT.md) and is assumed to be the card used. That file also says the GPU is shared by default and another process may hold VRAM. The logs do not say whether anything else was on the card during either run.
-- **Grouping.** Runs are grouped by the workload in the table above and by rounded prompt size. Inside the ~20k, ~50k and ~100k groups the prompt sizes are approximately matched: M1 vs P2 is 21,095 vs 20,746 (349 tokens shorter for P2); M2 vs P3 is 51,920 vs 51,886 (34 tokens); M3 vs P4 is 99,860 vs 99,861 (1 token).
-- **The <500 group does not have the same prompt length.** The run notes describe the same one-sentence task, but mainline ran 11 tokens and this build 360 tokens, a difference of 349 tokens. The cause was not checked (it may be template or system text that one engine counts and the other does not; this is not recorded). The PP ratio for this group therefore compares a 360-token prompt with an 11-token one and is not like-for-like. The TG ratio is closer, since both engines generated 806 to 833 tokens, but the prompts still differ.
-- **The bonus group has no pair.** Only this build ran the full book (about 200,000 tokens). It is plotted for reference and has no ratio.
-- **Generated lengths differ inside groups.** 833 vs 806 (<500); 7,698 vs 7,856 (~20k); 733 vs 641 (~50k); 794 vs 661 (~100k). The TG ratios compare decodes of different lengths.
-- **Logged TG values are not exactly recomputable.** Gen tokens divided by gen ms gives a TG value that differs from the logged figure by less than 1 tok/s on some rows (P3: 641 tokens over 5,974 ms gives 107, logged 107). The table, charts and ratios use the logged values. Recomputed, the four TG ratios still round to 3x. The cause of the difference was not checked.
-- **Log scale on the PP chart.** Equal vertical distances mean equal ratios, not equal differences. The value labels carry the numbers.
-- **Throughput only.** Nothing here measures output quality, whether the two engines give the same answers, or correctness. A higher tok/s is not evidence that an answer is right.
+- **Not recorded.** The GGUF file name, the launch flags and the prompt text of each engine, the mainline llama.cpp commit, this build's commit and flags, and Strata's model file, context, KV type, flags, build and hardware. Because prompt text is not recorded, it is not shown that the engines received the same input.
+- **Strata figures come from a paste.** The paste's "7.669 tokens" for the ~20k run is read as 7,669 (a thousands separator). This is the only reading that fits its own timing: 7,669 tokens at 46.22 tok/s is 165.9 s, matching the displayed 2 min 45 s, while 7.669 tokens cannot take that long. Strata's times are whole seconds as displayed. Its displayed 22 s and 51 s are below tokens divided by tok/s (22.7 s and 51.8 s), so the display may truncate. The time charts use the displayed values. Not checked further.
+- **Workload match.** M, P and S prompt sizes in each group are within 2% of each other. The match is by size; the prompt text of Strata was not given.
+- **The <500 group does not have the same prompt length.** It is 11 tokens for M, 360 for P and 232 for S. The PP ratios for this group compare different prompts and are not like-for-like. Strata's 232-token run reached 401 tok/s and this build's 360-token run 67 tok/s; the cause of the gap was not checked, and the first run of a server may include warm-up (not recorded).
+- **The bonus group has one pair.** P5 and S5 both ran a full-book prompt (197,729 and 197,949 tokens). There is still no mainline run at this size.
+- **Generated lengths differ inside groups.** Gen counts are 833 / 806 / 713 (<500), 7,698 / 7,856 / 7,669 (~20k), 733 / 641 / 876 (~50k), 794 / 661 / 485 (~100k) and 1,414 / 911 (~200k, P and S). The TG time charts show the time to produce each run's output, so they are not per-token speeds; read speed from the tok/s charts.
+- **Logged tok/s values are used as logged,** not recomputed from token counts and times.
+- **Log scale on the PP and time charts.** Equal vertical distances mean equal ratios, not equal differences. The value labels carry the numbers.
+- **Throughput only.** Nothing here measures output quality, whether the engines give the same answers, or correctness. A higher tok/s is not evidence that an answer is right.
+- **Hardware not named in the logs.** The GPU in the setup table comes from [docs/AGENT_ENVIRONMENT.md](docs/AGENT_ENVIRONMENT.md) and is assumed to be the card used. That file also says the GPU is shared by default and another process may hold VRAM. The logs do not say whether anything else was on the card during any run.
 - **No general claim.** These ratios describe these runs on this setup. They do not show a speedup for other prompts, models, cards or launch flags.
 
-To turn these into certified numbers, the runs need a pre-registered contract, repeated runs under [tools/with-gpu-lock.ps1](tools/with-gpu-lock.ps1), and recorded commands, flags, prompt text and model file identity.
+To turn these into certified numbers, the runs need a pre-registered contract, repeated runs under [tools/with-gpu-lock.ps1](tools/with-gpu-lock.ps1), and recorded commands, flags, prompt text, model file identity and, for Strata, its build and hardware.
 
 ## Repository layout
 
