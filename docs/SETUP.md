@@ -24,6 +24,24 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 Interactive: it asks for model, VRAM target, and context, and confirms every
 write (tool install, clone, download, run-script overwrite, server start).
 
+### Install method (Windows)
+
+The wizard asks first how to get `llama-server`:
+
+1. **Download the prebuilt build** (`pml-b274`: Windows x64, CUDA 12.3; see
+   [docs/release/pml-b274.md](release/pml-b274.md)). It needs git and the NVIDIA
+   driver only. Two zips are fetched: this build, and the CUDA runtime from the
+   llama.cpp release. Both are checked against pinned SHA-256 values before
+   anything is extracted, then extracted into `build\llama-cuda\bin\Release`,
+   the folder a compile writes to.
+2. **Compile here** from `third_party\llama.cpp` (CMake, CUDA toolkit, MSVC).
+
+Unattended: `-Install release` or `-Install compile`. Without the flag and with
+`-NonInteractive`, the default is `release`. After a release install, a compile
+rebuilds (the file `PML-RELEASE.txt` in that folder marks the binaries as a
+release, so they count as stale). If a download or a hash check fails, the
+wizard stops with exit 5 and prints the manual URL; it does not compile by itself.
+
 Fully unattended (example: the R5 recipe, qwen3.6 MTP Q8_K_XL / full VRAM / 262k):
 
 ```powershell
@@ -56,10 +74,11 @@ Run the wizard from outside a checkout and it clones the repository itself
    on the remote (in-flight work), it falls back to the remote default branch
    and tells you; the flag-capability check below then decides which rows the
    resulting binary can run.
-3. **Settings (asked BEFORE anything heavy runs)** — model + quant
-   (qwen38 / qwen36 / flint / apex35 / qwen4, each in its default quant or an alt build: `q5k_xl`, `q8k_xl`, for apex35 `q5k_m`, for qwen4 `q4k_xl`, `iq4_xs`,
-   via `-Quant`/`--quant`), the local model path (other `*.gguf` files in the
-   directory are offered), a disk-space check, the VRAM target, and the
+3. **Settings (asked BEFORE anything heavy runs)** — the VRAM target first
+   (Windows: asked right after the install method), then the model + quant
+   (qwen38 / qwen36 / flint / apex35 / qwen4, each in its default quant or an alt build: `q5k_xl`, `q8k_xl`, for apex35 `q5k_m`, for qwen4 `q4k_m`, `q4k_xl` (default), `iq4_xs`, `q8k_xl`,
+   via `-Quant`/`--quant`; an `8g` target is not offered the Q8 builds, and `-Quant q8k_xl` with `-Vram 8g` exits 1),
+   the local model path (other `*.gguf` files in the directory are offered), a disk-space check, and the
    context. **An unmeasured model/VRAM/context combination is refused HERE
    (exit 3) — no build and no download have started yet.** Small-VRAM rows
    print a warning on a card that is bigger than the one they were measured
@@ -88,8 +107,8 @@ Run the wizard from outside a checkout and it clones the repository itself
 ## Models (SDD table D7/D13/D19)
 
 Flat (model, quant) table; `-Model` picks the model, `-Quant`/`--quant`
-(`q4k_m`, `q5k_xl`, `q8k_xl`; apex35: `q5k_m`; qwen4: `q4k_m`, `q4k_xl`, `iq4_xs`) picks the quant (default = the model's
-default entry), and numeric picks `1-10` address the rows directly:
+(`q4k_m`, `q5k_xl`, `q8k_xl`; apex35: `q5k_m`; qwen4: `q4k_m`, `q4k_xl`, `iq4_xs`, `q8k_xl`) picks the quant (default = the model's
+default entry; qwen4's default is `q4k_xl`), and numeric picks `1-11` address the rows directly:
 
 | #  | key    | quant       | Hugging Face repo            | file                                | size    | type        |
 |----|--------|-------------|------------------------------|-------------------------------------|---------|-------------|
@@ -100,11 +119,14 @@ default entry), and numeric picks `1-10` address the rows directly:
 | 5  | qwen36 | q5k_xl (alt)| unsloth/Qwen3.6-35B-A3B-GGUF | Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf     | 24.7 GiB| MoE (A3B)   |
 | 6  | qwen36 | q8k_xl (alt, MTP)| unsloth/Qwen3.6-35B-A3B-MTP-GGUF | Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf | 36.4 GiB| MoE (A3B) + MTP head |
 | 7  | apex35 | q5k_m (def) | Apexintelligence-AI/Apex-35B-V1.0-GGUF | Apex-35B-V1.0-Q5_K_M.gguf   | 23.6 GiB| MoE (qwen35moe) + MTP head |
-| 8  | qwen4  | q4k_m (def) | unsloth/Qwen4-35B-A3B-GGUF   | UD-Q4_K_M/ (2 files)                | 32.8 GiB| MoE (qwen4exp) |
-| 9  | qwen4  | q4k_xl (alt)| unsloth/Qwen4-35B-A3B-GGUF   | UD-Q4_K_XL/ (2 files)               | 33.8 GiB| MoE (qwen4exp) |
+| 8  | qwen4  | q4k_m (alt) | unsloth/Qwen4-35B-A3B-GGUF   | UD-Q4_K_M/ (2 files)                | 32.8 GiB| MoE (qwen4exp) |
+| 9  | qwen4  | q4k_xl (def)| unsloth/Qwen4-35B-A3B-GGUF   | UD-Q4_K_XL/ (2 files)               | 33.8 GiB| MoE (qwen4exp) |
 | 10 | qwen4  | iq4_xs (alt)| unsloth/Qwen4-35B-A3B-GGUF   | UD-IQ4_XS/ (2 files)                | 29.8 GiB| MoE (qwen4exp) |
+| 11 | qwen4  | q8k_xl (alt; not offered at 8g)| unsloth/Qwen4-35B-A3B-GGUF | UD-Q8_K_XL/ (2 files) | 58.0 GiB| MoE (qwen4exp) |
 
 A Qwen4 build is split into two files; both are downloaded into `models/qwen4/<build>/` and the server is given the first.
+The Q8_K_XL build is 58.0 GiB: it needs at least that much system RAM to stay out of disk reads (the wizard warns below it).
+Under `-Vram 8g` the Q8 builds (qwen36 `q8k_xl` and qwen4 `q8k_xl`) are not offered.
 
 Recipe rows are keyed on the MODEL only (their flags do not depend on the
 quant) and were measured on the default entries; picking an alt quant prints
@@ -153,7 +175,7 @@ Full flag text per row: the recipe tables in `setup.ps1` / `setup.sh` and
 | 2    | environment not ready after the install attempt (incl. missing driver) |
 | 3    | no measured recipe for the chosen model/VRAM/context |
 | 4    | build failure (configure or compile) |
-| 5    | model not found and download refused/failed |
+| 5    | model not found and download refused/failed; or a release zip or CUDA runtime zip failed its SHA-256 check (nothing extracted) |
 | 6    | user abort (Ctrl-C / declined mandatory step) |
 
 ## Flags
@@ -183,6 +205,8 @@ loudly on unknown options.
 | full clone / full build    | -FullClone, -FullBuild | --full-clone, --full-build |
 | skip build / model / download | -SkipBuild, -SkipModel, -SkipDownload | --skip-build, --skip-model, --skip-download |
 | allow auto-install (NI)    | -YesInstall    | --yes-install         |
+| install method (Windows)   | -Install release\|compile | (not available) |
+| release zips, test hooks (Windows) | -ReleaseZip, -CudartZip | (not available) |
 | start / do not start       | -Start, -NoStart | (start asked), --no-start |
 | HF token                   | -HfToken (or env HF_TOKEN) | --hf-token (or env HF_TOKEN) |
 | CUDA arch (Linux)          | —              | --cuda-arch           |

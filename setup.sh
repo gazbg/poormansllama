@@ -76,8 +76,8 @@ usage() {
     cat <<'EOF'
 usage: setup.sh [options]
   --model qwen38|qwen36|flint|apex35|qwen4   model to use (asked if omitted)
-  --quant NAME                  quant build (qwen38/qwen36: q4k_m q5k_xl q8k_xl; flint: q5k_xl; apex35: q5k_m; qwen4: q4k_m q4k_xl iq4_xs; default: the row's own)
-  --vram full|16g|8g            VRAM target (asked if omitted)
+  --quant NAME                  quant build (qwen38/qwen36: q4k_m q5k_xl q8k_xl; flint: q5k_xl; apex35: q5k_m; qwen4: q4k_m q4k_xl iq4_xs q8k_xl; default: the row's own)
+  --vram full|16g|8g            VRAM target (asked first if omitted; 8g offers no Q8 build)
   --context 262k|128k           context size (asked if omitted)
   --port N                      server port (default 8090, asked if omitted; D22)
   --host ADDR                   bind address (default: the recipe row's own)
@@ -204,25 +204,25 @@ ask_choice() {
 # SDD D23 (2026-11-09): entry 7 is Apex-35B-V1.0 Q5_K_M (qwen35moe, 1 MTP layer); its size and the
 # resolve-endpoint Content-Length were checked against the Hugging Face API (25,347,532,640 bytes).
 # The Q6_K_L build was entry 8 and was removed on 2026-11-09.
-# SDD D36 (2026-12-08): entries 8-10 are Qwen4-35B-A3B (qwen4exp). Each build is two files in a folder of its repo;
+# SDD D36 (2026-12-08): entries 8-10 (and 11, the Q8_K_XL build of 2026-12-11) are Qwen4-35B-A3B (qwen4exp). Each build is two files in a folder of its repo;
 # M_FILES holds the first (the one the server is given), M_MORE_FILES the rest, M_HF_DIRS the folder. Sizes read from
 # the Hugging Face tree API on 2026-12-08 (the second file is the same in the three builds).
-M_KEYS=(qwen38 qwen36 flint qwen38 qwen36 qwen36 apex35 qwen4 qwen4 qwen4)
-M_QUANTS=(q4k_m q4k_m q5k_xl q5k_xl q5k_xl q8k_xl q5k_m q4k_m q4k_xl iq4_xs)
-M_REPOS=('unsloth/Qwen3.8-27B-GGUF' 'unsloth/Qwen3.6-35B-A3B-GGUF' 'unsloth/flint-GGUF' 'unsloth/Qwen3.8-27B-GGUF' 'unsloth/Qwen3.6-35B-A3B-GGUF' 'unsloth/Qwen3.6-35B-A3B-MTP-GGUF' 'Apexintelligence-AI/Apex-35B-V1.0-GGUF' 'unsloth/Qwen4-35B-A3B-GGUF' 'unsloth/Qwen4-35B-A3B-GGUF' 'unsloth/Qwen4-35B-A3B-GGUF')
-M_FILES=('Qwen3.8-27B-UD-Q4_K_M.gguf' 'Qwen3.6-35B-A3B-UD-Q4_K_M.gguf' 'flint-UD-Q5_K_XL.gguf' 'Qwen3.8-27B-UD-Q5_K_XL.gguf' 'Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf' 'Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf' 'Apex-35B-V1.0-Q5_K_M.gguf' 'Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf' 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf' 'Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf')
-M_HF_DIRS=('' '' '' '' '' '' '' 'UD-Q4_K_M' 'UD-Q4_K_XL' 'UD-IQ4_XS')
-M_MORE_FILES=('' '' '' '' '' '' '' 'Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf' 'Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf' 'Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf')
-M_SIZES_GIB=(15.4 20.6 27.9 19.4 24.7 36.4 23.6 32.8 33.8 29.8)
-M_SIZES_GIB_INT=(16 21 28 20 25 37 24 33 34 30)
-M_KINDS=('dense hybrid' 'MoE' 'SWA MoE' 'dense hybrid' 'MoE' 'MoE + MTP' 'MoE + MTP' 'MoE' 'MoE' 'MoE')
-M_DIRS=("$HOME/models/qwen-3.8" "$HOME/models/qwen-3.6" "$HOME/models/flint" "$HOME/models/qwen-3.8" "$HOME/models/qwen-3.6" "$HOME/models/qwen-3.6" "$HOME/models/apex" "$HOME/models/qwen4/UD-Q4_K_M" "$HOME/models/qwen4/UD-Q4_K_XL" "$HOME/models/qwen4/UD-IQ4_XS")
-M_DEFAULTS=(1 1 1 0 0 0 1 1 0 0)
+M_KEYS=(qwen38 qwen36 flint qwen38 qwen36 qwen36 apex35 qwen4 qwen4 qwen4 qwen4)
+M_QUANTS=(q4k_m q4k_m q5k_xl q5k_xl q5k_xl q8k_xl q5k_m q4k_m q4k_xl iq4_xs q8k_xl)
+M_REPOS=('unsloth/Qwen3.8-27B-GGUF' 'unsloth/Qwen3.6-35B-A3B-GGUF' 'unsloth/flint-GGUF' 'unsloth/Qwen3.8-27B-GGUF' 'unsloth/Qwen3.6-35B-A3B-GGUF' 'unsloth/Qwen3.6-35B-A3B-MTP-GGUF' 'Apexintelligence-AI/Apex-35B-V1.0-GGUF' 'unsloth/Qwen4-35B-A3B-GGUF' 'unsloth/Qwen4-35B-A3B-GGUF' 'unsloth/Qwen4-35B-A3B-GGUF' 'unsloth/Qwen4-35B-A3B-GGUF')
+M_FILES=('Qwen3.8-27B-UD-Q4_K_M.gguf' 'Qwen3.6-35B-A3B-UD-Q4_K_M.gguf' 'flint-UD-Q5_K_XL.gguf' 'Qwen3.8-27B-UD-Q5_K_XL.gguf' 'Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf' 'Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf' 'Apex-35B-V1.0-Q5_K_M.gguf' 'Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf' 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf' 'Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf' 'Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf')
+M_HF_DIRS=('' '' '' '' '' '' '' 'UD-Q4_K_M' 'UD-Q4_K_XL' 'UD-IQ4_XS' 'UD-Q8_K_XL')
+M_MORE_FILES=('' '' '' '' '' '' '' 'Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf' 'Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf' 'Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf' 'Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf')
+M_SIZES_GIB=(15.4 20.6 27.9 19.4 24.7 36.4 23.6 32.8 33.8 29.8 58.0)
+M_SIZES_GIB_INT=(16 21 28 20 25 37 24 33 34 30 58)
+M_KINDS=('dense hybrid' 'MoE' 'SWA MoE' 'dense hybrid' 'MoE' 'MoE + MTP' 'MoE + MTP' 'MoE' 'MoE' 'MoE' 'MoE')
+M_DIRS=("$HOME/models/qwen-3.8" "$HOME/models/qwen-3.6" "$HOME/models/flint" "$HOME/models/qwen-3.8" "$HOME/models/qwen-3.6" "$HOME/models/qwen-3.6" "$HOME/models/apex" "$HOME/models/qwen4/UD-Q4_K_M" "$HOME/models/qwen4/UD-Q4_K_XL" "$HOME/models/qwen4/UD-IQ4_XS" "$HOME/models/qwen4/UD-Q8_K_XL")
+M_DEFAULTS=(1 1 1 0 0 0 1 0 1 0 0)
 # VOD-6: the vision projector of each entry (same repo as the model file; sizes read from the Hugging
 # Face tree API on 2026-11-09). Empty = no projector published (flint is text-only; SDD D27).
-M_MMPROJ=('mmproj-BF16.gguf' 'mmproj-BF16.gguf' '' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf' 'mmproj-Apexintelligence-AI_Apex-35B-V1.0-bf16.gguf' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf')
-M_MMPROJ_BYTES=(931146432 902822624 0 931146432 902822624 902822528 902822560 902822144 902822144 902822144)
-M_MMPROJ_REPOS=('' '' '' '' '' '' 'bartowski/Apexintelligence-AI_Apex-35B-V1.0-GGUF' '' '' '')   # empty = the model's own repo
+M_MMPROJ=('mmproj-BF16.gguf' 'mmproj-BF16.gguf' '' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf' 'mmproj-Apexintelligence-AI_Apex-35B-V1.0-bf16.gguf' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf' 'mmproj-BF16.gguf')
+M_MMPROJ_BYTES=(931146432 902822624 0 931146432 902822624 902822528 902822560 902822144 902822144 902822144 902822144)
+M_MMPROJ_REPOS=('' '' '' '' '' '' 'bartowski/Apexintelligence-AI_Apex-35B-V1.0-GGUF' '' '' '' '')   # empty = the model's own repo
 
 # vision_offered: is vision offered for the chosen model entry and recipe row? Needs a projector in the
 # table and a recipe that does not carry --mmproj itself (the MTP / draft rows are included since D27: the
@@ -344,7 +344,7 @@ recipe_exact() {
         R_FLAGS='-c 262144 -np 1 -ctk q8_0 -ctv q8_0 --hybrid-moe -fitt 32 --lm-prefill'
         R_DEVICE=auto
         R_MEASURED='10-turn agent replay 46.3 s in all, tool results of 0.5k to 20k tokens (2026-12-07, RTX 5090 Laptop 24 GiB, Windows, UD-Q8_K_XL)'
-        R_NOTE='measured on UD-Q8_K_XL, none of the offered builds, on Windows; Linux with a large card is not measured'
+        R_NOTE='measured on UD-Q8_K_XL, Windows; the Q4 and IQ4 builds use this row without a measurement of their own; Linux with a large card is not measured'
         return 0
     fi
     if [ "$m" = qwen4 ] && [ "$v" = 8g ] && [ "$c" = 262k ] && qwen4_quant "$q"; then
@@ -359,7 +359,7 @@ recipe_exact() {
     return 1
 }
 
-qwen4_quant() { case "$1" in q4k_m|q4k_xl|iq4_xs) return 0 ;; esac; return 1; }
+qwen4_quant() { case "$1" in q4k_m|q4k_xl|iq4_xs|q8k_xl) return 0 ;; esac; return 1; }
 
 # multi_card_row ID -> 0 when the row was measured with one server instance per card (SDD D30, D36)
 multi_card_row() { case "$1" in R7|R10) return 0 ;; esac; return 1; }
@@ -895,22 +895,40 @@ invoke_build() {
 }
 
 # --- step 5: model (SDD 4.5) -------------------------------------------------
+# an 8g card is not offered Q8 builds (36-58 GiB files; SDD D36 follow-up, 2026-12-11)
+offered_indices() {  # offered_indices VRAM -> echoes the flat indices the wizard offers
+    local i
+    for i in "${!M_KEYS[@]}"; do
+        if [ "$1" = 8g ] && [[ "${M_QUANTS[$i]}" == q8* ]]; then continue; fi
+        echo "$i"
+    done
+}
+
+refuse_q8_at_8g() {  # a Q8 build named with --model / --quant is refused on an 8g card
+    if [ "$VRAM" = 8g ] && [[ "${M_QUANTS[$MI_IDX]}" == q8* ]]; then
+        fail "${M_KEYS[$MI_IDX]} / ${M_QUANTS[$MI_IDX]} is a Q8 build, and an 8g profile is not offered Q8 builds: choose a Q4 or Q5 build, or --vram 16g or full" 1
+    fi
+}
+
 pick_model() {
     if [ -n "$MODEL" ]; then
         if [ -n "$QUANT" ]; then mi "$MODEL" "$QUANT"; else mi "$MODEL"; fi
+        refuse_q8_at_8g
         return 0
     fi
-    local i qtag opts=()
-    for i in "${!M_KEYS[@]}"; do
+    local i j qtag dflt='' sel opts=() offered=()
+    offered=($(offered_indices "$VRAM"))
+    for i in "${offered[@]}"; do
         qtag="${M_QUANTS[$i]}"
         [ "${M_DEFAULTS[$i]}" = 1 ] || qtag="$qtag (alt)"
         opts+=("$(printf '%s: %s - %s, %s GiB [Q: %s]' "${M_KEYS[$i]}" "${M_KINDS[$i]}" "${M_FILES[$i]}" "${M_SIZES_GIB[$i]}" "$qtag")")
     done
-    if [ "$NI" = 1 ]; then MI_IDX=1; return 0; fi   # default: qwen36 q4k_m (the vehicle model)
-    local sel
-    sel=$(ask_choice 'Which model (and quant)?' "$(printf '%s' "${opts[1]}")" "${opts[@]}")
-    for i in "${!opts[@]}"; do
-        [ "$sel" = "${opts[$i]}" ] && { MI_IDX=$i; return 0; }
+    # the default is qwen4 Q4_K_XL (index 8; made the default 2026-12-11)
+    for j in "${!offered[@]}"; do [ "${offered[$j]}" = 8 ] && dflt="${opts[$j]}"; done
+    if [ "$NI" = 1 ]; then MI_IDX=8; return 0; fi
+    sel=$(ask_choice 'Which model (and quant)?' "$dflt" "${opts[@]}")
+    for j in "${!opts[@]}"; do
+        [ "$sel" = "${opts[$j]}" ] && { MI_IDX=${offered[$j]}; return 0; }
     done
     fail "could not parse model choice '$sel'" 1
 }
@@ -1589,6 +1607,10 @@ fi
 
 # --- settings (SDD D20): every question BEFORE the heavy work --------------
 step 'Settings (asked before the build and the download)'
+# the VRAM target is asked before the model: it decides which builds are offered (an 8g card gets no Q8 build)
+if [ -z "$VRAM" ]; then
+    VRAM=$(ask_choice 'VRAM target?' 'full' 'full' '16g' '8g')
+fi
 pick_model
 if [ "$SKIP_MODEL" = 1 ]; then
     LOCAL_FILE="${MODEL_DIR:-${M_DIRS[$MI_IDX]}}/${M_FILES[$MI_IDX]}"

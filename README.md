@@ -41,19 +41,25 @@ git clone https://github.com/gazbg/poormansllama.git && cd poormansllama
 bash setup.sh
 ```
 
+On Windows the wizard first asks whether to download the prebuilt CUDA 12 build
+([`pml-b274`](docs/release/pml-b274.md), no compiler needed) or compile it here.
+See [docs/SETUP.md](docs/SETUP.md#install-method-windows).
+
 There is as wizard when you run the setup. You can go with the default. Min RAM 32gb. Never tested on lower as the model you choose has to fit in the system RAM. Maybe it would work on 16gb but never tested.
 
+The VRAM target is asked first. An 8 GiB target (`8g`) is not offered the Q8 builds.
 Choose the model only:
    1) qwen38: dense hybrid - Qwen3.8-27B-UD-Q4_K_M.gguf, 15.4 GiB [Q: q4k_m]
-   2) qwen36: MoE - Qwen3.6-35B-A3B-UD-Q4_K_M.gguf, 20.6 GiB [Q: q4k_m] (default)
+   2) qwen36: MoE - Qwen3.6-35B-A3B-UD-Q4_K_M.gguf, 20.6 GiB [Q: q4k_m]
    3) flint: SWA MoE - flint-UD-Q5_K_XL.gguf, 27.9 GiB [Q: q5k_xl]
    4) qwen38: dense hybrid - Qwen3.8-27B-UD-Q5_K_XL.gguf, 19.4 GiB [Q: q5k_xl (alt)]
    5) qwen36: MoE - Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf, 24.7 GiB [Q: q5k_xl (alt)]
    6) qwen36: MoE + MTP - Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf, 36.4 GiB [Q: q8k_xl (alt)]
    7) apex35: MoE + MTP - Apex-35B-V1.0-Q5_K_M.gguf, 23.6 GiB [Q: q5k_m]
-   8) qwen4: MoE - Qwen4-35B-A3B-UD-Q4_K_M (2 files), 32.8 GiB [Q: q4k_m]
-   9) qwen4: MoE - Qwen4-35B-A3B-UD-Q4_K_XL (2 files), 33.8 GiB [Q: q4k_xl (alt)]
+   8) qwen4: MoE - Qwen4-35B-A3B-UD-Q4_K_M (2 files), 32.8 GiB [Q: q4k_m (alt)]
+   9) qwen4: MoE - Qwen4-35B-A3B-UD-Q4_K_XL (2 files), 33.8 GiB [Q: q4k_xl]  (default)
   10) qwen4: MoE - Qwen4-35B-A3B-UD-IQ4_XS (2 files), 29.8 GiB [Q: iq4_xs (alt)]
+  11) qwen4: MoE - Qwen4-35B-A3B-UD-Q8_K_XL (2 files), 58.0 GiB [Q: q8k_xl (alt)]
 
 Qwen4 has settings for `8g` and `full` only, measured on other builds of the same model (docs/SETUP.md).
 
