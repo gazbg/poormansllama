@@ -57,8 +57,8 @@ Case 'flint'  'q5k_xl' 'full' '262k' 'R4'
 Case 'qwen36' 'q4k_m'  '16g'  '262k' 'R8'
 Case 'qwen36' 'q8k_xl' 'full' '262k' 'R5'
 
-# D25: the apex35 Q6_K_L build is no longer offered. D36 added the three Qwen4 builds: 10 entries, picks are 1-10
-Check 'model table: 10 entries' (@($script:MODELS).Count -eq 10)
+# D25: the apex35 Q6_K_L build is no longer offered. D36 added the three Qwen4 builds, release pml-b274 the UD-Q8_K_XL one: 11 entries, picks are 1-11
+Check 'model table: 11 entries' (@($script:MODELS).Count -eq 11)
 Check 'model table: no q6k_l entry' (-not (@($script:MODELS | Where-Object { $_.Quant -eq 'q6k_l' }).Count))
 Check 'model table: apex35 has only q5k_m' ((@($script:MODELS | Where-Object { $_.Key -eq 'apex35' } | ForEach-Object { $_.Quant }) -join ',') -eq 'q5k_m')
 
