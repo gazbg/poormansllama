@@ -30,6 +30,17 @@ risk tail.
 * New `tools/perf-charts/bench_server.py`: five prompts per KV type against a llama-server it starts from `run-server.ps1` (checkpoints and prompt cache off, prearm always) or one that already runs; median of `--runs` (default 2) into `docs/benchmarks/<model>-runs.csv`. `qwen4_perf_charts.py` reads and checks those rows; existing charts unchanged (20/20 rows still match).
 * Verified: mock server (all modes) and one short real run (Qwen4 UD-Q4_K_XL, q8_0 and q5_0, two prompts, 64 decode tokens, scratch CSV; wrapper verdict UNCERTIFIED for want of binary attestation, ChatGPT.exe on the GPU with `-AllowBusy`). No full five-prompt results are committed; the tracked CSV and charts are unchanged. The three Frankenstein prompts now end with one `Summarize in 3 paragraphs.` line (older `Summarize ...:` lines in the files are dropped on read). The four prompt files are in `tools/perf-charts/prompts/`, the script's default folder. 64-token decode rates are not steady-state figures.
 
+## 2026-12-14 (perplexity: bf16 against f32 activation slab under f16 / q8_0 / q5_0 K/V)
+
+* Owner asked. "f16 slab" = the engine's 16-bit slab, bf16 (`--lm-prefill-bf16`); there is no IEEE f16 slab. Measurement-only probe (scratch copy, not committed): the layer-major pass emits logits for every requested token and `llama-perplexity` runs the pass. Qwen4-35B-A3B UD-Q4_K_XL, RTX 5090 Laptop, 8k-token windows (code, prose), ~8k predicted tokens, pass chunk 2048, experts on the host. Bars written first; evidence `build/perf-research-qwen4-2026-12-14/slab/`.
+* Harness check: pass f32/f16 against the ordinary path 0.000001 nats, top token 99.99%, a repeat exactly 0.
+* bf16 against f32 slab (next-token KL, nats): f16 K/V 0.0129, q8_0 0.0138, q5_0 0.0156; top-1 agreement 96.0 / 95.5 / 95.1%; perplexity ratio 0.999 / 1.002 / 1.001 (+-0.002).
+* Against f32 slab + f16 K/V: q8_0 0.0130 (f32 slab) / 0.0129 (bf16), q5_0 0.0149 / 0.0152, f16 K/V with bf16 slab 0.0129. **Errors do not add up.**
+* **The bf16 slab missed the bar written first (KL <= 0.002, top-1 >= 99%); perplexity passed (ratio <= 1.005).** Control run afterwards: the ordinary path against itself at another batch size (`-ub 512` / `1024` against `2048`, same maths) gives 0.0128 / 0.0124 nats, top-1 96.0 / 96.5%. The bar was unreachable: any rounding change moves this model that much.
+* Verdict: bf16 slab is indistinguishable from the model's own batch-shape noise, q8_0 too; q5_0 sits ~0.002-0.003 nats above it. The same floor sits under the q8_0 (0.0109) and q5_0 (0.0142) KL values of the earlier entry: read those as "mostly noise floor, q5_0 slightly above".
+* For the wizard: the 8 GiB rows (R3, R7, R10) already pass `--lm-prefill-bf16`; nothing here argues against it on Qwen4, but it was measured on the 5090, not on a Pascal card. No recipe changed.
+* Not covered: contexts beyond 8k, other models, Pascal.
+
 ## 2026-12-14 (setup wizard D42: Qwen4 large-card recipe uses a q5_0 K/V cache)
 
 * Owner asked for q5 as the default KV cache and chose the Qwen4 recipe only. R11 in `setup.ps1` / `setup.sh` now emits `-ctk q5_0 -ctv q5_0`; engine defaults and other rows unchanged.
