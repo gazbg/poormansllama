@@ -39,8 +39,8 @@ runtime and copy its `.dll` files next to `llama-server.exe`:
 |---|---|---|---|
 | `cudart-llama-bin-win-cuda-12.4-x64.zip` | 391,443,627 bytes (373.3 MiB) | `8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6` | [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/download/b13171/cudart-llama-bin-win-cuda-12.4-x64.zip) |
 
-The build used CUDA 12.3. The 12.4 runtime should work with it (same major
-version); this combination has not been run on a GPU yet (see Validation status).
+The build used CUDA 12.3. It has been run with this 12.4 runtime on one card
+(see Validation status).
 
 ## Requirements
 
@@ -53,12 +53,14 @@ version); this combination has not been run on a GPU yet (see Validation status)
 
 ## Install
 
-**Option A, the wizard (recommended).** Run `setup.ps1` from a clone, choose
-`1) download the prebuilt Windows x64 build`. It downloads both zips, checks
-both SHA-256 values before anything is extracted, and installs them where the
-compile would have put them.
+**Option A, the wizard (recommended).** Clone this release's tag (the install
+choice is in the tag) and run `setup.ps1`. It downloads both zips, checks both
+SHA-256 values before anything is extracted, and installs them where the compile
+would have put them.
 
 ```powershell
+git clone --depth 1 --branch pml-b274 https://github.com/gazbg/poormansllama.git
+cd poormansllama
 powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Install release
 ```
 
@@ -82,9 +84,20 @@ the wizard) builds from `third_party/llama.cpp` with the local CUDA toolkit.
 - The wizard's release path was tested with the real zip (SHA-256 check, extract,
   marker file) and with stand-in CUDA runtime zips (refusal on a wrong hash and on
   a missing `cudart64_12.dll`).
-- **Not yet done on this zip:** a GPU run (model load, token generation, the
-  semantic and performance gates). Those need the owner's go-ahead and are listed
-  in the repository's release checklist (`docs/RELEASE.md`).
+- **GPU smoke check** (2026-12-14, after publishing): the wizard downloaded both
+  zips and the SHA-256 values matched. The server was then started with the
+  wizard's own `run-server.ps1` (Qwen4-35B-A3B `UD-Q4_K_XL`, 262k context) on an
+  RTX 5090 Laptop (24 GiB, driver 621.01, Windows 11). It reported
+  `b274-0b122af1`, loaded the engine and CUDA DLLs from the install folder, and
+  answered two prompts correctly: a 39-token one, and a 12,434-token one that
+  used the `--lm-prefill` pass.
+- First-use kernel compile on that card, first start against second start:
+  server ready 63 s / 9 s (the second start also had the model file in the OS
+  file cache), first short request 39 s / 0.8 s, long prompt 34 s / 4.5 s. These
+  are indicative only: an idle desktop app held a GPU context during both runs.
+- **Not done on this zip:** the semantic and performance gates, image input, a
+  GTX 10xx card, and other models. See the release checklist
+  (`docs/RELEASE.md`).
 
 ## Known limitations
 
@@ -93,7 +106,8 @@ the wizard) builds from `third_party/llama.cpp` with the local CUDA toolkit.
 - CUDA 12 only. The CUDA 13.2 toolkit on the build machine has a known
   miscompilation of the IQ1_S / IQ2_S / IQ3_S matmul kernels, so no CUDA 13 build
   is published.
-- The first start on a Blackwell card (RTX 50xx) is slower while the driver
-  compiles the PTX kernels; the result is cached by the driver.
+- The first start and the first requests on a Blackwell card (RTX 50xx) are
+  slower while the driver compiles the PTX kernels (about 40 s extra on a first
+  request in the check above); the result is cached by the driver.
 - The web UI is embedded (built with npm at build time). The build uses npm
   packages from the lock file.
