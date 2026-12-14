@@ -25,6 +25,13 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-14 (q5 K/V cache: compiled by default, q5_0 in the packed decode kernel)
+
+* Owner asked to check q5 K/V cache support and add it if possible. Before: the default CUDA build did not compile q5 flash-attention kernels, so `-ctk q5_0 -ctv q5_0` ran attention on the CPU; compiled with the stock kernels it worked but decode attention cost 127 / 808 / 1,603 us per layer at 16k / 102k / 205k keys against q8_0's 18 / 44 / 74 us.
+* Change: `ggml/CMakeLists.txt` default `GGML_CUDA_FA_QUANTS` adds `q5_0-q5_0;q5_1-q5_1` and upgrades a cache that still holds the old default; `fattn-gqa8.cuh` serves q5_0 (q8_0 path unchanged); q5 cases in `tests/test-backend-ops.cpp`.
+* Measured: q5_0 packed kernel 20 / 46 / 76 us (sparse), 25 / 141 / 277 us (dense); test-backend-ops 18/18 q5 cases in every mode, 90/90 selection-mask cases, 64/64 head-256 GQA-8 cases in three modes. Qwen4 UD-Q4_K_XL server, q5_0 vs q8_0, alternating: decode and prefill equal, needle answered at 100k / 200k, expert cache +13 slots per layer at 200k.
+* Not covered: quality beyond the needle (no KL / perplexity run), q5_1 decode speed at depth (stock kernel), mixed K/V types, other models and GPUs.
+
 ## 2026-12-14 (sparse q8_0 decode attention, `LLAMA_FATTN_DECODE_SPARSE`, default on by owner decision)
 
 * Built finalist 1 of the brief: on NVIDIA cards from Volta on, a one-token decode in the packed GQA8 kernel reads only the QSA-selected keys (before: the whole q8_0 cache with the selection as a mask). `ggml/src/ggml-cuda/fattn.cu`; eval cases at 102,400 / 204,800 keys in `tests/test-backend-ops.cpp`. First committed opt-in; then made the DEFAULT by the owner's decision (chat, 2026-12-14), `=0` restores the dense scan. After the flip: 74.4 / 352.5 us at 204,800 keys (default / `=0`), test-backend-ops 70/70 both ways.
