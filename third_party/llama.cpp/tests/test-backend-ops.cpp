@@ -15577,7 +15577,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {12, 2}, 8192, 67, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
     // Qwen4 QSA: 256/256, gqa 8, 2048 selected keys plus the tail, quantized cache, decode and prompt batches
-    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1}) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 2}, 8448, 1, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, false, 2052));
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {4, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, false,  257));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, false,  257));
@@ -16669,6 +16669,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t kv : {16384, 102400, 204800}) {
         for (int64_t nq : {1, 512}) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2052));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, {0, 1, 2, 3}, true, false, 2052));
         }
     }
     // sparse decode at long context
