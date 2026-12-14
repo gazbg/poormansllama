@@ -210,8 +210,18 @@ static bool ggml_cuda_fattn_pascal_sparse() {
     return on;
 }
 
-// the parts of the test that do not depend on the kernel: a plain selection mask over a cache much longer than the selection
-static bool ggml_cuda_fattn_pascal_sparse_mask(const int cc, const ggml_tensor * dst) {
+// Opt-in (LLAMA_FATTN_DECODE_SPARSE=1): NVIDIA cards from Volta on. A quantized cache sends a one-row decode to the vector path, which on
+// these cards is the packed kernel (fattn-gqa8.cuh) and, without this, scans the whole cache with the selection as a mask: the sparse MMA
+// kernel of the newer cards only takes an f16 cache. Measured on an RTX 5090 Laptop (cc 12.0), Qwen4-35B-A3B, q8_0 cache: decode +14% at
+// 100k and +26% at 200k tokens, needle answers unchanged; opt-in because a teacher-forced comparison at 200k agreed on 31 of 33 top tokens,
+// one under the bar set before the run (docs/plans/perf-ideas/qwen4-5090-prefill-decode-brief.md, finalist 1).
+static bool ggml_cuda_fattn_decode_sparse() {
+    static const bool on = [] { const char * e = getenv("LLAMA_FATTN_DECODE_SPARSE"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
+// the parts of the test that do not depend on the kernel or the card: a plain selection mask over a cache much longer than the selection
+static bool ggml_cuda_fattn_sparse_mask_ok(const ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * mask = dst->src[3];
@@ -222,10 +232,14 @@ static bool ggml_cuda_fattn_pascal_sparse_mask(const int cc, const ggml_tensor *
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
     const int n_kv_max = ggml_get_op_params_i32(dst, 4);
 
-    return ggml_cuda_fattn_pascal_sparse() && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA &&
-        mask != nullptr && mask->type == GGML_TYPE_F16 && mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+    return mask != nullptr && mask->type == GGML_TYPE_F16 && mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
         dst->src[5] == nullptr && !ggml_flash_attn_ext_bias_is_indexed(dst) && max_bias == 0.0f && logit_softcap == 0.0f &&
         n_kv_max > 0 && K->ne[1] % FATTN_KQ_STRIDE == 0 && K->ne[1] >= 4*(int64_t) n_kv_max;
+}
+
+// Pascal and older (opt-in): the tile kernel and the packed decode kernel
+static bool ggml_cuda_fattn_pascal_sparse_mask(const int cc, const ggml_tensor * dst) {
+    return ggml_cuda_fattn_pascal_sparse() && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA && ggml_cuda_fattn_sparse_mask_ok(dst);
 }
 
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
@@ -240,7 +254,13 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 
 // one query token in the packed decode kernel (fattn-gqa8.cuh), which has the selection of that one row
 static bool ggml_cuda_flash_attn_ext_decode_shall_use_sparse(const int cc, const ggml_tensor * dst) {
-    return dst->src[0]->ne[1] == 1 && dst->src[3] != nullptr && dst->src[3]->ne[3] == 1 && ggml_cuda_fattn_pascal_sparse_mask(cc, dst);
+    if (dst->src[0]->ne[1] != 1 || dst->src[3] == nullptr || dst->src[3]->ne[3] != 1) {
+        return false;
+    }
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA) {
+        return ggml_cuda_fattn_decode_sparse() && ggml_cuda_fattn_sparse_mask_ok(dst);
+    }
+    return ggml_cuda_fattn_pascal_sparse_mask(cc, dst);
 }
 #endif // GGML_USE_HIP
 
