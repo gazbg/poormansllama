@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Generate the Qwen 4 performance charts in docs/img/ from the run table.
 
-Source of truth: docs/benchmarks/qwen4-runs.csv. Every row cites the lines of
-the raw benchmark log (docs/benchmarks/qwen4-benchmark-llm.txt) it was copied
-from, and --check verifies each row against those lines. Engines and series:
+Source of truth: docs/benchmarks/qwen4-runs.csv. Every row cites where its
+numbers come from, and --check verifies each row against it: hand-written rows
+cite lines of docs/benchmarks/qwen4-benchmark-llm.txt, rows written by
+tools/perf-charts/bench_server.py (time_precision "api") cite lines of their
+raw_file. The charts show the KV q8_0 rows of these engines and series:
   M   mainline llama.cpp, UD Q4 K XL
   P   this build, UD Q4 K XL
   P8  this build, UD Q8 K XL
@@ -23,9 +25,11 @@ Standard library only. Run from the repository root:
 
 import csv
 import html
+import json
 import math
 import os
 import re
+import statistics
 import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -177,7 +181,12 @@ def series_key(row):
         return "P"
     if engine == "this build" and quant == "UD Q8 K XL":
         return "P8"
-    raise ValueError(f"unmapped row {row['run_id']}: {engine} / {quant}")
+    return None  # other quants are kept in the CSV, not charted
+
+
+def chart_kv(row):
+    """The charts are KV q8_0; hand-written rows have no kv value."""
+    return (row.get("kv") or "q8_0") == "q8_0"
 
 
 def load_rows():
@@ -189,9 +198,9 @@ def load_runs(rows):
     """Charted runs keyed by series, then group. One charted run per cell."""
     runs = {key: {} for key in SERIES_ORDER}
     for row in rows:
-        if row["charted"] != "yes":
-            continue
         key, group = series_key(row), row["group"]
+        if row["charted"] != "yes" or key is None or not chart_kv(row):
+            continue
         if group in runs[key]:
             raise ValueError(f"two charted runs for {key} in {group}")
         runs[key][group] = dict(
@@ -238,6 +247,13 @@ def build_svg(chart, runs):
     top, bot, x0, x1 = 118.0, 440.0, 110.0, 860.0
     kind, lo, hi = chart["scale"]
     metric = chart["metric"]
+    ticks = chart["ticks"]
+    if kind == "lin":
+        peak = max((run[metric] for series in runs.values() for run in series.values()), default=hi)
+        if peak > hi:
+            step = ticks[1][0] - ticks[0][0]
+            hi = math.ceil(peak / step) * step
+            ticks = [(v, str(v)) for v in range(int(lo), int(hi) + 1, step)]
 
     def ypos(v):
         if kind == "log":
@@ -275,7 +291,7 @@ def build_svg(chart, runs):
     add('<text x="785.0" y="432" class="nr" text-anchor="middle">bonus</text>')
 
     add(f'<line x1="{x0}" y1="{bot}" x2="{x1}" y2="{bot}" stroke="#374151" stroke-width="1"/>')
-    for v, label in chart["ticks"]:
+    for v, label in ticks:
         y = ypos(v)
         if abs(y - bot) > 0.5:
             add(f'<line x1="{x0}" y1="{y:.1f}" x2="{x1}" y2="{y:.1f}" stroke="#e5e7eb" stroke-width="1"/>')
@@ -340,13 +356,16 @@ def ratio_text(a, b):
 
 def print_tables(rows, runs):
     """Markdown for the README: source table (every row, charted or not) and ratio tables."""
-    print("| Run | Group | Engine | Quant | Prompt tok | PP time (s) | PP tok/s | Gen tok | TG time (s) | TG tok/s | Total time (s) | Total tok | Charted |")
-    print("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    with_kv = not all(chart_kv(r) for r in rows)
+    kv_head, kv_rule = (" KV |", "---|") if with_kv else ("", "")
+    print(f"| Run | Group | Engine | Quant |{kv_head} Prompt tok | PP time (s) | PP tok/s | Gen tok | TG time (s) | TG tok/s | Total time (s) | Total tok | Charted |")
+    print(f"|---|---|---|---|{kv_rule}---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for r in rows:
+        kv = f' {r.get("kv") or "q8_0"} |' if with_kv else ""
         group = GROUP_LABEL[r["group"]][0].replace("tok", "").strip().replace("<500", "<500")
         total_s = f'{float(r["total_time_s"]):.2f}' if r["total_time_s"] else "not given"
         total_tok = f'{int(r["total_tokens"]):,}' if r["total_tokens"] else "not given"
-        print(f'| {r["run_id"]} | {group} | {r["engine"]} | {r["quant"]} | {int(r["prompt_tokens"]):,} | '
+        print(f'| {r["run_id"]} | {group} | {r["engine"]} | {r["quant"]} |{kv} {int(r["prompt_tokens"]):,} | '
               f'{r["pp_time_s"]} | {float(r["pp_tok_s"]):,.2f} | {int(r["gen_tokens"]):,} | '
               f'{r["tg_time_s"]} | {float(r["tg_tok_s"]):,.2f} | {total_s} | {total_tok} | {r["charted"]} |')
     for metric, title in (("pp_tps", "PP (tok/s)"), ("tg_tps", "TG (tok/s)")):
@@ -411,17 +430,40 @@ def check_displayed(row, block):
             and displayed_time(row["tg_time_s"]) in block)
 
 
+def check_api(row):
+    """A bench_server.py row: each value is the median of the cited runs in its raw_file."""
+    path = os.path.join(ROOT, row["raw_file"])
+    if not os.path.isfile(path):
+        return False
+    with open(path, encoding="utf-8") as handle:
+        records = handle.read().splitlines()
+    timings = [json.loads(records[int(n) - 1])["timings"] for n in row["source_lines"].split(";")]
+
+    def med(key):
+        return statistics.median(t[key] for t in timings)
+
+    return (int(row["prompt_tokens"]) == round(med("prompt_n"))
+            and int(row["gen_tokens"]) == round(med("predicted_n"))
+            and close(med("prompt_ms") / 1000, float(row["pp_time_s"]), 1e-5)
+            and close(med("predicted_ms") / 1000, float(row["tg_time_s"]), 1e-5)
+            and close(med("prompt_per_second"), float(row["pp_tok_s"]), 0.006)
+            and close(med("predicted_per_second"), float(row["tg_tok_s"]), 0.006))
+
+
 def check_rows(rows):
     with open(RAW_PATH, encoding="utf-8") as handle:
         raw = handle.read().splitlines()
     failures = 0
     for row in rows:
-        first, last = (int(x) for x in row["source_lines"].split("-"))
-        block = "\n".join(raw[first - 1:last])
-        if row["time_precision"] == "ms":
-            ok = check_logged(row, block)
+        if row["time_precision"] == "api":
+            ok = check_api(row)
         else:
-            ok = check_displayed(row, block)
+            first, last = (int(x) for x in row["source_lines"].split("-"))
+            block = "\n".join(raw[first - 1:last])
+            if row["time_precision"] == "ms":
+                ok = check_logged(row, block)
+            else:
+                ok = check_displayed(row, block)
         failures += 0 if ok else 1
         print(f"{'OK  ' if ok else 'FAIL'} {row['run_id']:<6} lines {row['source_lines']}")
     print(f"{len(rows) - failures}/{len(rows)} rows match the raw log")
