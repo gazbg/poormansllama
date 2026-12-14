@@ -30,7 +30,9 @@ risk tail.
 * Owner asked to check q5 K/V cache support and add it if possible. Before: the default CUDA build did not compile q5 flash-attention kernels, so `-ctk q5_0 -ctv q5_0` ran attention on the CPU; compiled with the stock kernels it worked but decode attention cost 127 / 808 / 1,603 us per layer at 16k / 102k / 205k keys against q8_0's 18 / 44 / 74 us.
 * Change: `ggml/CMakeLists.txt` default `GGML_CUDA_FA_QUANTS` adds `q5_0-q5_0;q5_1-q5_1` and upgrades a cache that still holds the old default; `fattn-gqa8.cuh` serves q5_0 (q8_0 path unchanged); q5 cases in `tests/test-backend-ops.cpp`.
 * Measured: q5_0 packed kernel 20 / 46 / 76 us (sparse), 25 / 141 / 277 us (dense); test-backend-ops 18/18 q5 cases in every mode, 90/90 selection-mask cases, 64/64 head-256 GQA-8 cases in three modes. Qwen4 UD-Q4_K_XL server, q5_0 vs q8_0, alternating: decode and prefill equal, needle answered at 100k / 200k, expert cache +13 slots per layer at 200k.
-* Not covered: quality beyond the needle (no KL / perplexity run), q5_1 decode speed at depth (stock kernel), mixed K/V types, other models and GPUs.
+* Quality (same day, owner asked; bars written before the runs, evidence `build/perf-research-qwen4-2026-12-14/q5q/`): llama-perplexity KL against f16 K/V, ~16k predicted tokens, f16 repeat exactly 0, q4_0 worst as expected (0.0190). q5_0 0.0142, q8_0 0.0109, q5_1 0.0138 nats; top-1 95.24 / 95.85 / 95.44%; perplexity equal within noise. **q5_0 missed the KL <= 0.01 bar (q8_0 missed it too)**; the perplexity and top-1 bars held. Teacher-forced decode 100k / 200k (65 positions): q5_0 top-1 65/65 and 64/65, median |d| 0.010 / 0.004 nats, mean top-20 KL 0.0063 / 0.0105 (q8_0 0.0039 / 0.0047): passed, about 1.6-2.2x q8_0's distance.
+* Verdict: keep q8_0; q5_0 only where VRAM is the limit (same speed, ~1 GB more expert cache at 200k).
+* Not covered: q5_1 decode speed at depth (stock kernel), mixed K/V types, other models and GPUs, one text mix only.
 
 ## 2026-12-14 (sparse q8_0 decode attention, `LLAMA_FATTN_DECODE_SPARSE`, default on by owner decision)
 
