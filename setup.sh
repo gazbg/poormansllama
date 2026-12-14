@@ -344,7 +344,7 @@ recipe_exact() {
         R_FLAGS='-c 262144 -np 1 -ctk q8_0 -ctv q8_0 --hybrid-moe -fitt 32 --lm-prefill'
         R_DEVICE=auto
         R_MEASURED='10-turn agent replay 46.3 s in all, tool results of 0.5k to 20k tokens (2026-12-07, RTX 5090 Laptop 24 GiB, Windows, UD-Q8_K_XL)'
-        R_NOTE='measured on UD-Q8_K_XL, none of the offered builds, on Windows; Linux with a large card is not measured'
+        R_NOTE='measured on UD-Q8_K_XL, none of the offered builds, on Windows; Linux with a large card is not measured; decode reads only the keys Qwen4 selects from the q8_0 cache (engine default since 2026-12-14: +14% at 100k, +26% at 200k tokens on UD-Q4_K_XL, RTX 5090 Laptop; LLAMA_FATTN_DECODE_SPARSE=0 turns it off)'
         return 0
     fi
     if [ "$m" = qwen4 ] && [ "$v" = 8g ] && [ "$c" = 262k ] && qwen4_quant "$q"; then

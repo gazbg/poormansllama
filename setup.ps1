@@ -356,7 +356,7 @@ $script:RECIPES = @(
     [pscustomobject]@{ Id='R11'; Model='qwen4'; Vram='full'; Ctx='262k'; Quant='any'; AsMeasured=$true
         Flags='-c 262144 -np 1 -ctk q8_0 -ctv q8_0 --hybrid-moe -fitt 32 --lm-prefill'
         Device='auto'; Bind='0.0.0.0'; Measured='10-turn agent replay 46.3 s in all, tool results of 0.5k to 20k tokens (2026-12-07, RTX 5090 Laptop 24 GiB, Windows, UD-Q8_K_XL)'
-        Note='measured on UD-Q8_K_XL, none of the offered builds, on Windows; Linux with a large card is not measured' },
+        Note='measured on UD-Q8_K_XL, none of the offered builds, on Windows; Linux with a large card is not measured; decode reads only the keys Qwen4 selects from the q8_0 cache (engine default since 2026-12-14: +14% at 100k, +26% at 200k tokens on UD-Q4_K_XL, RTX 5090 Laptop; LLAMA_FATTN_DECODE_SPARSE=0 turns it off)' },
     [pscustomobject]@{ Id='R10'; Model='qwen4'; Vram='8g'; Ctx='262k'; Quant='any'; AsMeasured=$true
         Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched --lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always --fattn-head-tile -b 32768 -ub 512 -lv 4'
         Device='auto'; Bind='0.0.0.0'; Measured='a 200k-token prompt read at 490 t/s on one card without smaller batches (UD-Q4_K_M); decode 23 t/s up to 100k and 15 t/s past 200k (UD-Q3_K_XL, f32 slab) (2026-12-08, GTX 1070 8 GiB, Linux)'
