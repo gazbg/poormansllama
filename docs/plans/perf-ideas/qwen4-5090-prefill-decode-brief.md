@@ -8,7 +8,7 @@ this on its own under the owner's `/goal` instruction (not owner approval). Raw 
 
 | # | Phase | Idea | Measured / bounded gain | Effort | Confidence |
 |---|---|---|---|---|---|
-| 1 | Decode (deep context) | Let q8_0-KV decode attention read only the ~2,052 keys QSA selected (the code exists; it is enabled only on Pascal) | **+12% tok/s at 100k, +24% at 200k** (measured end to end, A B B A); **built 2026-12-14 as opt-in `LLAMA_FATTN_DECODE_SPARSE=1`** | tiny | high |
+| 1 | Decode (deep context) | Let q8_0-KV decode attention read only the ~2,052 keys QSA selected (the code exists; it is enabled only on Pascal) | **+12% tok/s at 100k, +24% at 200k** (measured end to end, A B B A); **built 2026-12-14, default on (owner decision); `LLAMA_FATTN_DECODE_SPARSE=0` opts out** | tiny | high |
 | 2 | Prefill (agentic turns) | Send 256-699-token prompt batches through the layer-major pass on Q4 instead of CPU experts (the 700 threshold was tuned on Q8) | **-26% to -34% wall** on two multi-turn agent replays (one run per arm, so a lead) | config / default | medium-high |
 | 3 | Decode (deep context) | Remove QSA selection overhead: the indexer reads pooled keys in place (no f32 gather of every pool) and attention gets an index list directly (no one-block mask scan) | bound: **1.53 ms of 10.46 ms per token at 200k** (measured kernel time to be removed) | medium | medium-high (bound), medium (how much is realised) |
 | 4 | Prefill (agentic turns) | Stop shrinking and regrowing the expert cache around every small pass | bound: **0.76 s per small turn**, 42% of what is left after #2 | medium | medium |
@@ -126,7 +126,8 @@ on this machine.
   allocation order); a mask that is not a plain selection must keep the dense path (the existing conditions); multi-row verify
   (MTP / 2-4 rows) stays dense.
 - **Confidence: high.**
-- **Status (2026-12-14): built as an opt-in, `LLAMA_FATTN_DECODE_SPARSE=1`; not the default.** Change: `fattn.cu`
+- **Status (2026-12-14): built; first an opt-in, then made the default by the owner's decision the same day (`LLAMA_FATTN_DECODE_SPARSE=0`
+  restores the dense scan).** Change: `fattn.cu`
   (`ggml_cuda_fattn_decode_sparse`, `ggml_cuda_fattn_sparse_mask_ok`; NVIDIA cc >= 7.0, decode only, Pascal unchanged) and two eval
   cases at 102,400 / 204,800 keys plus a 204,800-key perf case in `tests/test-backend-ops.cpp`. Validation against the bars set before
   the runs (build from this tree, same binary, the variable on or off; evidence `build/perf-research-qwen4-2026-12-14/impl/`):
@@ -146,8 +147,10 @@ on this machine.
   33/33 (max 0.192), e = 1e-4 gives **32/33** (max 0.265). One of the two flips is a near tie (0.017 nats) that e = 1e-4 flips too; the
   other (k = 25, a 0.481-nat margin in the dense run) moves about three times further than e = 1e-4 moves it. Most likely the model's
   amplification of a rounding difference (the op matches the CPU reference at 204,800 keys in both settings), but the bar was set before
-  the run and it is not relaxed afterwards: the switch stays opt-in. Making it the default is the owner's decision; a fair test would be
-  several prompts x 32 positions at 200k, judged against the e = 1e-4 floor, with the rule written down first. VRAM: the selection
+  the run and was not relaxed afterwards, so the agent shipped it opt-in; the owner then decided to make it the default with that miss
+  known (owner decision, not an agent acceptance). Rebuilt and checked after the flip: 74.4 us (default) / 352.5 us (`=0`) at 204,800 keys,
+  test-backend-ops 70/70 both ways. Still open: several prompts x 32 positions at 200k, judged against the e = 1e-4 floor, would settle
+  whether the 200k miss is noise. VRAM: the selection
   scratch is n_kv_max + 1 ints (8.2 KB) from the CUDA pool (by construction; not measured with the poller).
 
 ### Finalist 2: route short prompt batches through the pass on Q4 (Prefill, agentic)

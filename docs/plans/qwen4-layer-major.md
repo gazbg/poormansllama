@@ -485,7 +485,7 @@ Changes:
    them that way only from Turing on. Without tensor cores the tile kernel (prompt batches) and the packed decode kernel now
    read the selected keys instead of scanning the history (`ggml-cuda/fattn*.cu*`).
    Correction (2026-12-14): "from Turing on" holds for an f16 cache only (the sparse MMA kernel). A q8_0 cache sends one-token decode to
-   the packed GQA8 kernel, which scanned the whole cache on every card until `LLAMA_FATTN_DECODE_SPARSE=1` (opt-in, Volta and newer;
+   the packed GQA8 kernel, which scanned the whole cache on every card until `LLAMA_FATTN_DECODE_SPARSE` (default on, Volta and newer;
    +14% / +26% decode at 100k / 200k on the RTX 5090 Laptop, `docs/plans/perf-ideas/qwen4-5090-prefill-decode-brief.md`).
 2. The HTTP 500: a refused pass grew the expert cache back at once, into the memory the context's compute buffers had just
    given up for the attempt, and their reservation then failed. The cache now grows back at the first small decode

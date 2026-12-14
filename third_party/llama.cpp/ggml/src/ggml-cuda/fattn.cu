@@ -210,13 +210,14 @@ static bool ggml_cuda_fattn_pascal_sparse() {
     return on;
 }
 
-// Opt-in (LLAMA_FATTN_DECODE_SPARSE=1): NVIDIA cards from Volta on. A quantized cache sends a one-row decode to the vector path, which on
-// these cards is the packed kernel (fattn-gqa8.cuh) and, without this, scans the whole cache with the selection as a mask: the sparse MMA
-// kernel of the newer cards only takes an f16 cache. Measured on an RTX 5090 Laptop (cc 12.0), Qwen4-35B-A3B, q8_0 cache: decode +14% at
-// 100k and +26% at 200k tokens, needle answers unchanged; opt-in because a teacher-forced comparison at 200k agreed on 31 of 33 top tokens,
-// one under the bar set before the run (docs/plans/perf-ideas/qwen4-5090-prefill-decode-brief.md, finalist 1).
+// Default on (LLAMA_FATTN_DECODE_SPARSE=0 turns it off): NVIDIA cards from Volta on. A quantized cache sends a one-row decode to the vector
+// path, which on these cards is the packed kernel (fattn-gqa8.cuh) and, without this, scans the whole cache with the selection as a mask:
+// the sparse MMA kernel of the newer cards only takes an f16 cache. Measured on an RTX 5090 Laptop (cc 12.0), Qwen4-35B-A3B, q8_0 cache:
+// decode +14% at 100k and +26% at 200k tokens, needle answers unchanged; a teacher-forced comparison at 200k agreed on 31 of 33 top tokens
+// (the dense path with its softmax scale changed by 1e-4 alone: 32 of 33). Default by owner decision, 2026-12-14
+// (docs/plans/perf-ideas/qwen4-5090-prefill-decode-brief.md, finalist 1).
 static bool ggml_cuda_fattn_decode_sparse() {
-    static const bool on = [] { const char * e = getenv("LLAMA_FATTN_DECODE_SPARSE"); return e != nullptr && atoi(e) != 0; }();
+    static const bool on = [] { const char * e = getenv("LLAMA_FATTN_DECODE_SPARSE"); return e == nullptr || atoi(e) != 0; }();
     return on;
 }
 
