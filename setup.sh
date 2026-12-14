@@ -649,8 +649,10 @@ invoke_clone() {
         # reuse a valid existing checkout so a re-run (different model, same
         # day or later) works; anything else is still refused. Valid = a git
         # repo whose origin is this wizard's repo URL (D58, ported from
-        # setup.ps1: strip a trailing .git, lowercase, trim slashes).
-        if [ -d "$REPO/.git" ]; then
+        # setup.ps1: strip a trailing .git, lowercase, trim slashes). '.git'
+        # is a FILE in a git worktree or submodule checkout, so test -e like
+        # setup.ps1's Test-Path, not -d (SDD D41).
+        if [ -e "$REPO/.git" ]; then
             local origin onorm unorm
             origin=$(git -C "$REPO" remote get-url origin 2>/dev/null)
             onorm=$(printf '%s' "$origin" | sed -e 's/\.git$//' -e 's#/*$##' | tr '[:upper:]' '[:lower:]')
