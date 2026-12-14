@@ -25,6 +25,13 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-14 (sparse q8_0 decode attention, opt-in `LLAMA_FATTN_DECODE_SPARSE=1`)
+
+* Built finalist 1 of the brief: on NVIDIA cards from Volta on, a one-token decode in the packed GQA8 kernel reads only the QSA-selected keys (before: the whole q8_0 cache with the selection as a mask). `ggml/src/ggml-cuda/fattn.cu`; eval cases at 102,400 / 204,800 keys in `tests/test-backend-ops.cpp`. Default OFF.
+* Measured (Qwen4-35B-A3B UD-Q4_K_XL, RTX 5090 Laptop, R11 flags, A B B A): decode +14% at 100k, +26% at 200k, 5.5k and prefill unchanged; needle answered in both settings; test-backend-ops 70/70 both ways.
+* Why opt-in: the teacher-forced bar set before the run (top-1 >= 32/33) was missed at 200k (31/33; 100k 33/33). A 1e-4 softmax-scale perturbation of the dense path alone gives 32/33, so this is probably amplified rounding, but the bar is not relaxed afterwards. Default flip = owner decision. Details: brief finalist 1 status.
+* Validation gaps: one model, one GPU (cc 12.0); Volta-Ada untested; VRAM peak not polled (the scratch is 8.2 KB by construction).
+
 ## 2026-12-14 (Qwen4 prefill / decode research brief, RTX 5090 Laptop; nothing in the engine changed)
 
 * Brief: `docs/plans/perf-ideas/qwen4-5090-prefill-decode-brief.md`; raw evidence `build/perf-research-qwen4-2026-12-14/` (git-ignored). Q4_K_XL, R11 flags, probe builds in the scratchpad only.
