@@ -25,6 +25,30 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-14 (q5 K/V cache: compiled by default, q5_0 in the packed decode kernel)
+
+* Owner asked to check q5 K/V cache support and add it if possible. Before: the default CUDA build did not compile q5 flash-attention kernels, so `-ctk q5_0 -ctv q5_0` ran attention on the CPU; compiled with the stock kernels it worked but decode attention cost 127 / 808 / 1,603 us per layer at 16k / 102k / 205k keys against q8_0's 18 / 44 / 74 us.
+* Change: `ggml/CMakeLists.txt` default `GGML_CUDA_FA_QUANTS` adds `q5_0-q5_0;q5_1-q5_1` and upgrades a cache that still holds the old default; `fattn-gqa8.cuh` serves q5_0 (q8_0 path unchanged); q5 cases in `tests/test-backend-ops.cpp`.
+* Measured: q5_0 packed kernel 20 / 46 / 76 us (sparse), 25 / 141 / 277 us (dense); test-backend-ops 18/18 q5 cases in every mode, 90/90 selection-mask cases, 64/64 head-256 GQA-8 cases in three modes. Qwen4 UD-Q4_K_XL server, q5_0 vs q8_0, alternating: decode and prefill equal, needle answered at 100k / 200k, expert cache +13 slots per layer at 200k.
+* Quality (same day, owner asked; bars written before the runs, evidence `build/perf-research-qwen4-2026-12-14/q5q/`): llama-perplexity KL against f16 K/V, ~16k predicted tokens, f16 repeat exactly 0, q4_0 worst as expected (0.0190). q5_0 0.0142, q8_0 0.0109, q5_1 0.0138 nats; top-1 95.24 / 95.85 / 95.44%; perplexity equal within noise. **q5_0 missed the KL <= 0.01 bar (q8_0 missed it too)**; the perplexity and top-1 bars held. Teacher-forced decode 100k / 200k (65 positions): q5_0 top-1 65/65 and 64/65, median |d| 0.010 / 0.004 nats, mean top-20 KL 0.0063 / 0.0105 (q8_0 0.0039 / 0.0047): passed, about 1.6-2.2x q8_0's distance.
+* Verdict: keep q8_0; q5_0 only where VRAM is the limit (same speed, ~1 GB more expert cache at 200k).
+* Not covered: q5_1 decode speed at depth (stock kernel), mixed K/V types, other models and GPUs, one text mix only.
+
+## 2026-12-14 (sparse q8_0 decode attention, `LLAMA_FATTN_DECODE_SPARSE`, default on by owner decision)
+
+* Built finalist 1 of the brief: on NVIDIA cards from Volta on, a one-token decode in the packed GQA8 kernel reads only the QSA-selected keys (before: the whole q8_0 cache with the selection as a mask). `ggml/src/ggml-cuda/fattn.cu`; eval cases at 102,400 / 204,800 keys in `tests/test-backend-ops.cpp`. First committed opt-in; then made the DEFAULT by the owner's decision (chat, 2026-12-14), `=0` restores the dense scan. After the flip: 74.4 / 352.5 us at 204,800 keys (default / `=0`), test-backend-ops 70/70 both ways.
+* Measured (Qwen4-35B-A3B UD-Q4_K_XL, RTX 5090 Laptop, R11 flags, A B B A): decode +14% at 100k, +26% at 200k, 5.5k and prefill unchanged; needle answered in both settings; test-backend-ops 70/70 both ways.
+* Known miss: the teacher-forced bar set before the run (top-1 >= 32/33) was missed at 200k (31/33; 100k 33/33). A 1e-4 softmax-scale perturbation of the dense path alone gives 32/33, so this is probably amplified rounding; the agent kept the bar and shipped opt-in, the owner chose the default with the miss known. Details: brief finalist 1 status.
+* Validation gaps: one model, one GPU (cc 12.0); Volta-Ada untested; VRAM peak not polled (the scratch is 8.2 KB by construction).
+
+## 2026-12-14 (Qwen4 prefill / decode research brief, RTX 5090 Laptop; nothing in the engine changed)
+
+* Brief: `docs/plans/perf-ideas/qwen4-5090-prefill-decode-brief.md`; raw evidence `build/perf-research-qwen4-2026-12-14/` (git-ignored). Q4_K_XL, R11 flags, probe builds in the scratchpad only.
+* Measured: q8_0-KV decode attention scans the whole cache on Ada / Blackwell (the sparse gather is gated to Pascal, `fattn.cu:225`); enabling it for decode gave +11.9% / +23.9% decode at 100k / 200k (A B B A), teacher-forced top-1 33/33, median |d| 0.005 nats.
+* Measured: on Q4 agentic replays prefill is 87-91% of wall; `--lm-prefill-min 256` cut fixture S 37.3 -> 26.7 s and A 50.2 -> 36.9 s (one run per arm; the 700 default was tuned on Q8).
+* Measured: QSA selection at 200k costs 1.53 ms/token in two kernels (pool gather 78 us/layer, one-block mask compaction 74 us/layer); each small turn regrows the expert cache for 0.76 s.
+* Rejected: Qwen4 MTP (refused with `--lm-prefill`; without it code -30%, acceptance 31-48%), `--backend-sampling` (prefill halves). Open: the ~1.0 ms host gap per decode token.
+
 ## 2026-12-14 (release pml-b274 published; download and GPU smoke check)
 
 - Published: tag `pml-b274` and a GitHub release with the Windows x64 CUDA 12.3 zip (engine `0b122af1`, tag commit `ac7ef14d`). Procedure: `docs/RELEASE.md`; notes: `docs/release/pml-b274.md`.

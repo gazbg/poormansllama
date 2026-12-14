@@ -8,6 +8,9 @@ the three logs:
 - [hybrid-swap-engine.md](hybrid-swap-engine.md): the exclusive VRAM / RAM expert swap and the decode path.
 - [expert-pool.md](expert-pool.md): the engine-owned RAM expert pool.
 
+Later (2026-12-14, measured on the RTX 5090 Laptop): [qwen4-5090-prefill-decode-brief.md](qwen4-5090-prefill-decode-brief.md), a research brief
+with four short-listed ideas for Qwen4-35B-A3B prefill and decode, three of them measured end to end.
+
 ## Merged ranking
 
 Order follows the goal charter: prefill speed first. "PP" = prefill (prompt processing), "decode" = token generation.

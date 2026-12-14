@@ -27,8 +27,9 @@ count() { # count TEXT FIXED-STRING -> occurrences
     printf '%s' "$1" | grep -o -F -- "$2" | wc -l | tr -d ' '
 }
 
-# --- the table: indexes 0..6 = qwen38 q4k_m, qwen36 q4k_m, flint q5k_xl, qwen38 q5k_xl, qwen36 q5k_xl, qwen36 q8k_xl, apex35 q5k_m
-for i in 0 1 2 3 4 5 6; do
+# --- the table: indexes 0..6 = qwen38 q4k_m, qwen36 q4k_m, flint q5k_xl, qwen38 q5k_xl, qwen36 q5k_xl, qwen36 q8k_xl, apex35 q5k_m;
+# 7..9 = qwen4 q4k_m, q4k_xl, iq4_xs (SDD D36). Every entry, like test-vod.ps1.
+for i in "${!M_KEYS[@]}"; do
     k="${M_KEYS[$i]}"; q="${M_QUANTS[$i]}"
     case "$k" in
         qwen36)
@@ -39,6 +40,8 @@ for i in 0 1 2 3 4 5 6; do
             [ -z "${M_MMPROJ_REPOS[$i]}" ]; check "$k/$q projector comes from the model's own repo" $? ;;
         qwen38)
             [ "${M_MMPROJ[$i]}" = 'mmproj-BF16.gguf' ] && [ "${M_MMPROJ_BYTES[$i]}" = 931146432 ] && [ -z "${M_MMPROJ_REPOS[$i]}" ] && [ "${M_REPOS[$i]}" = 'unsloth/Qwen3.8-27B-GGUF' ]; check "$k/$q lists mmproj-BF16.gguf (unsloth/Qwen3.8-27B-GGUF)" $? ;;
+        qwen4)
+            [ "${M_MMPROJ[$i]}" = 'mmproj-BF16.gguf' ] && [ "${M_MMPROJ_BYTES[$i]}" = 902822144 ] && [ -z "${M_MMPROJ_REPOS[$i]}" ] && [ "${M_REPOS[$i]}" = 'unsloth/Qwen4-35B-A3B-GGUF' ]; check "$k/$q lists mmproj-BF16.gguf (unsloth/Qwen4-35B-A3B-GGUF)" $? ;;
         apex35)
             [ "${M_MMPROJ[$i]}" = 'mmproj-Apexintelligence-AI_Apex-35B-V1.0-bf16.gguf' ] && [ "${M_MMPROJ_BYTES[$i]}" = 902822560 ] && [ "${M_MMPROJ_REPOS[$i]}" = 'bartowski/Apexintelligence-AI_Apex-35B-V1.0-GGUF' ]; check "$k/$q lists the Apex projector from the bartowski repo (the model's own repo publishes none)" $? ;;
         *)

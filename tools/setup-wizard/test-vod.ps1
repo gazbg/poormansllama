@@ -37,6 +37,10 @@ foreach ($m in $script:MODELS) {
     elseif ($m.Key -eq 'qwen38') {
         Check "qwen38/$($m.Quant) lists mmproj-BF16.gguf (unsloth/Qwen3.8-27B-GGUF)" (($m.Mmproj -eq 'mmproj-BF16.gguf') -and ($m.MmprojBytes -eq 931146432) -and $own -and ($m.Repo -eq 'unsloth/Qwen3.8-27B-GGUF'))
     }
+    elseif ($m.Key -eq 'qwen4') {
+        # SDD D36: the three Qwen4 builds share the projector of their own repo (unsloth/Qwen4-35B-A3B-GGUF)
+        Check "qwen4/$($m.Quant) lists mmproj-BF16.gguf (unsloth/Qwen4-35B-A3B-GGUF)" (($m.Mmproj -eq 'mmproj-BF16.gguf') -and ($m.MmprojBytes -eq 902822144) -and $own -and ($m.Repo -eq 'unsloth/Qwen4-35B-A3B-GGUF'))
+    }
     elseif ($m.Key -eq 'apex35') {
         Check "apex35/$($m.Quant) lists the Apex projector from the bartowski repo (the model's own repo publishes none)" (($m.Mmproj -eq 'mmproj-Apexintelligence-AI_Apex-35B-V1.0-bf16.gguf') -and ($m.MmprojBytes -eq 902822560) -and ($m.MmprojRepo -eq 'bartowski/Apexintelligence-AI_Apex-35B-V1.0-GGUF'))
     }

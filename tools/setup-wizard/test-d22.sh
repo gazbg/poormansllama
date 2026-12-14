@@ -45,12 +45,20 @@ while [ $i -lt 9 ]; do
     c=$(echo "$ROWS" | cut -d' ' -f$((i*4+3)))
     q=$(echo "$ROWS" | cut -d' ' -f$((i*4+4)))
     recipe_exact "$m" "$v" "$c" "$q" || { echo "[FAIL] row $((i+1)) not found"; exit 1; }
+    # D22 AC-3: a row whose env already sets LLAMA_FATTN_TILE_Q8QK=1 (the qwen36 MoE rows R5-R7 since
+    # commit 884d1a5e) gets no flag on Pascal: the exported env is the int8 config (SDD D41)
+    env_q8qk=0
+    case " $R_ENV " in *' LLAMA_FATTN_TILE_Q8QK=1 '*) env_q8qk=1 ;; esac
     for cc in 12.0 8.9 6.1 5.2 3.5 ''; do
         R_OUT=$(complete_row_flags "$R_FLAGS" "$R_ENV" "$cc" 2>/dev/null)
         prearm_always "$R_OUT"; check "$R_ID cc='$cc' prearm=always, exactly once" $?
         case "$cc" in
             6.1|5.2|3.5)
-                has_int8 "$R_OUT"; check "$R_ID cc='$cc' int8 flag added" $?
+                if [ "$env_q8qk" = 1 ]; then
+                    has_int8 "$R_OUT"; [ $? -ne 0 ]; check "$R_ID cc='$cc' row env sets LLAMA_FATTN_TILE_Q8QK=1, no int8 flag added" $?
+                else
+                    has_int8 "$R_OUT"; check "$R_ID cc='$cc' int8 flag added" $?
+                fi
                 ;;
             *)
                 has_int8 "$R_OUT"; [ $? -ne 0 ]; check "$R_ID cc='$cc' no int8 flag" $?
@@ -62,8 +70,8 @@ while [ $i -lt 9 ]; do
     i=$((i+1))
 done
 
-# the "env already set" branch (AC-3): no current row carries the env, so
-# drive the pure function with a synthetic env
+# the "env already set" branch (AC-3), also driven with a synthetic env so the
+# check does not depend on which rows carry it (R5-R7 do, see above)
 R_OUT=$(complete_row_flags "$R_FLAGS" 'LLAMA_FATTN_TILE_Q8QK=1 LLAMA_FATTN_GQA8_MAXROWS=4' 6.1 2>/dev/null)
 has_int8 "$R_OUT"; [ $? -ne 0 ]; check 'env-set: no int8 flag appended' $?
 prearm_always "$R_OUT"; check 'env-set: prearm still normalized' $?

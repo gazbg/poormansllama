@@ -205,8 +205,14 @@ option(GGML_CUDA_NO_PEER_COPY               "ggml: do not use peer to peer copie
 option(GGML_CUDA_NO_VMM                     "ggml: do not try to use CUDA VMM"                OFF)
 option(GGML_CUDA_FA                         "ggml: compile ggml FlashAttention CUDA kernels"  ON)
 option(GGML_CUDA_FA_ALL_QUANTS              "ggml: compile all quants for FlashAttention"     OFF)
-set   (GGML_CUDA_FA_QUANTS "q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3" CACHE STRING
+# q5_0-q5_0 / q5_1-q5_1 added 2026-12-14 (fork): a q5 K/V cache otherwise has no CUDA flash attention and runs attention on the CPU
+set   (GGML_CUDA_FA_QUANTS_DEFAULT "q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3;q5_0-q5_0;q5_1-q5_1")
+set   (GGML_CUDA_FA_QUANTS "${GGML_CUDA_FA_QUANTS_DEFAULT}" CACHE STRING
                                             "ggml: FlashAttention K-V type combinations to compile, \"all\" or a list such as \"q8_0-q8_0;q8_0-q4_0\"")
+# a build folder configured before 2026-12-14 holds the old default in its cache: upgrade it (any other list, "all" included, is kept)
+if (GGML_CUDA_FA_QUANTS STREQUAL "q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3")
+    set(GGML_CUDA_FA_QUANTS "${GGML_CUDA_FA_QUANTS_DEFAULT}" CACHE STRING "ggml: FlashAttention K-V type combinations to compile, \"all\" or a list such as \"q8_0-q8_0;q8_0-q4_0\"" FORCE)
+endif()
 option(GGML_CUDA_GRAPHS                     "ggml: use CUDA graphs (llama.cpp only)"          ${GGML_CUDA_GRAPHS_DEFAULT})
 option(GGML_CUDA_NCCL                       "ggml: use NVIDIA Collective Comm. Library"       ON)
 set   (GGML_CUDA_COMPRESSION_MODE "size" CACHE STRING
