@@ -1,0 +1,141 @@
+
+
+#Main Laama cpp on 24 vram context 262000 kv q8 
+## UD Q4 K XL 
+===========
+5.07.366.208 I slot print_timing: id  0 | task 0 | prompt eval time =   83682.65 ms / 21095 tokens (    3.97 ms per token,   252.08 tokens per second)
+5.07.366.215 I slot print_timing: id  0 | task 0 |        eval time =  200553.53 ms /  7698 tokens (   26.06 ms per token,    38.38 tokens per second)
+5.07.366.216 I slot print_timing: id  0 | task 0 |       total time =  284236.18 ms / 28793 tokens
+5.07.36
+=====================
+
+11.50.500.905 I slot print_timing: id  0 | task 7711 | prompt eval time =  158972.33 ms / 51920 tokens (    3.06 ms per token,   326.60 tokens per 
+second)
+11.50.500.911 I slot print_timing: id  0 | task 7711 |        eval time =   21042.21 ms /   733 tokens (   28.75 ms per token,    34.79 tokens per 
+second)
+11.50.500.912 I slot print_timing: id  0 | task 7711 |       total time =  180014.54 ms / 52653 tokens
+==========================
+20.08.924.795 I slot print_timing: id  0 | task 8473 | prompt eval time =  297206.67 ms / 99860 tokens (    2.98 ms per token,   336.00 tokens per 
+second)
+20.08.924.801 I slot print_timing: id  0 | task 8473 |        eval time =   22396.49 ms /   794 tokens (   28.24 ms per token,    35.41 tokens per 
+second)
+20.08.924.802 I slot print_timing: id  0 | task 8473 |       total time =  319603.16 ms / 100654 tokens
+=============================
+21.52.022.897 I slot print_timing: id  0 | task 9318 | prompt eval time =     344.66 ms /    11 tokens (   31.33 ms per token,    31.92 tokens per 
+second)
+21.52.022.904 I slot print_timing: id  0 | task 9318 |        eval time =   21476.88 ms /   833 tokens (   25.81 ms per token,    38.74 tokens per 
+second)
+21.52.022.905 I slot print_timing: id  0 | task 9318 |       total time =   21821.53 ms /   844 tokens
+
+
+# Poorman's llama on 24 vram context 262000 kv q8
+
+## UD Q4 K XL quant
+
+1.47.175.370 I slot print_timing: id  0 | task 0 | prompt eval time =    5399.13 ms /   360 tokens (   15.00 ms per token,    66.68 tokens per second)
+1.47.175.376 I slot print_timing: id  0 | task 0 |        eval time =    6948.11 ms /   806 tokens (    8.63 ms per token,   115.86 tokens per second)
+1.47.175.377 I slot print_timing: id  0 | task 0 |       total time =   12347.25 ms /  1166 tokens
+-----------------------------------
+4.56.843.661 I slot print_timing: id  0 | task 809 | prompt eval time =    9308.94 ms / 20746 tokens (    0.45 ms per token,  2228.61 tokens per second)
+4.56.843.666 I slot print_timing: id  0 | task 809 |        eval time =   70200.62 ms /  7856 tokens (    8.94 ms per token,   111.89 tokens per second)
+4.56.843.666 I slot print_timing: id  0 | task 809 |       total time =   79509.56 ms / 28602 tokens
+
+----------------------------------
+5.54.514.011 I slot print_timing: id  0 | task 8669 | prompt eval time =   13906.08 ms / 51886 tokens (    0.27 ms per token,  3731.17 tokens per second)
+5.54.514.016 I slot print_timing: id  0 | task 8669 |        eval time =    5973.79 ms /   641 tokens (    9.33 ms per token,   107.13 tokens per second)
+5.54.514.017 I slot print_timing: id  0 | task 8669 |       total time =   19879.87 ms / 52527 tokens
+
+---------------------------------
+7.37.017.406 I slot print_timing: id  0 | task 9316 | prompt eval time =   26498.05 ms / 99861 tokens (    0.27 ms per token,  3768.62 tokens per second)
+7.37.017.410 I slot print_timing: id  0 | task 9316 |        eval time =    6850.01 ms /   661 tokens (   10.38 ms per token,    96.35 tokens per second)
+7.37.017.411 I slot print_timing: id  0 | task 9316 |       total time =   33348.06 ms / 100522 tokens
+
+==============bonus===========
+9.20.649.889 I slot print_timing: id  0 | task 9986 | prompt eval time =   56832.52 ms / 197729 tokens (    0.29 ms per token,  3479.15 tokens per second)
+9.20.649.893 I slot print_timing: id  0 | task 9986 |        eval time =   18092.01 ms /  1414 tokens (   12.80 ms per token,    78.10 tokens per second)
+9.20.649.894 I slot print_timing: id  0 | task 9986 |       total time =   74924.53 ms / 199143 tokens
+
+
+## UD Q8 K XL quant 
+
+3.54.197.697 I slot print_timing: id  0 | task 3126 | prompt eval time =   17093.71 ms / 51886 tokens (    0.33 ms per token,  3035.39 tokens per second)
+3.54.197.702 I slot print_timing: id  0 | task 3126 |        eval time =   11067.34 ms /   832 tokens (   13.32 ms per token,    75.09 tokens per second)
+3.54.197.703 I slot print_timing: id  0 | task 3126 |       total time =   28161.05 ms / 52718 tokens
+-----------------------------------------------------
+3.10.530.098 I slot print_timing: id  0 | task 2073 | prompt eval time =   62089.48 ms / 197729 tokens (    0.31 ms per token,  3184.58 tokens per second)
+3.10.530.104 I slot print_timing: id  0 | task 2073 |        eval time =   17372.06 ms /  1038 tokens (   16.75 ms per token,    59.69 tokens per second)
+3.10.530.105 I slot print_timing: id  0 | task 2073 |       total time =   79461.53 ms / 198767 tokens
+----------------------------------------------------------
+1.41.903.279 I slot print_timing: id  0 | task 1422 | prompt eval time =   33422.62 ms / 99861 tokens (    0.33 ms per token,  2987.83 tokens per second)
+1.41.903.286 I slot print_timing: id  0 | task 1422 |        eval time =    9292.61 ms /   642 tokens (   14.50 ms per token,    68.98 tokens per second)
+1.41.903.287 I slot print_timing: id  0 | task 1422 |       total time =   42715.23 ms / 100503 tokens
+---------------------------------------
+0.55.294.763 I slot print_timing: id  0 | task 752 | prompt eval time =     345.85 ms /     4 tokens (   86.46 ms per token,    11.57 tokens per second)
+0.55.294.783 I slot print_timing: id  0 | task 752 |        eval time =    8207.93 ms /   669 tokens (   12.29 ms per token,    81.38 tokens per second)
+0.55.294.789 I slot print_timing: id  0 | task 752 |       total time =    8553.78 ms /   673 tokens
+--------------------------------------------
+0.45.119.653 I slot print_timing: id  0 | task 0 | prompt eval time =    3673.53 ms /   360 tokens (   10.20 ms per token,    98.00 tokens per second)
+0.45.119.659 I slot print_timing: id  0 | task 0 |        eval time =    9562.83 ms /   749 tokens (   12.78 ms per token,    78.22 tokens per second)
+0.45.119.660 I slot print_timing: id  0 | task 0 |       total time =   13236.36 ms /  1109 tokens
+--------------------------------------------
+1.13.903.215 I slot print_timing: id  0 | task 920 | prompt eval time =    7904.66 ms / 20746 tokens (    0.38 ms per token,  2624.53 tokens per second)
+1.13.903.221 I slot print_timing: id  0 | task 920 |        eval time =    9090.06 ms /   702 tokens (   12.97 ms per token,    77.12 tokens per second)
+1.13.903.222 I slot print_timing: id  0 | task 920 |       total time =   16994.72 ms / 21448 tokens
+====================================
+====================================
+# strata ultra qwen4
+## Strata ultra quant
+============================
+prrefil
+20967 tokens
+22s
+923.91 tokens/s
+
+decode 
+7.669 tokens
+2min 45s
+46.22 t/s
+
+========================
+prefil 
+232 tokens
+0.6s
+400.55 tokens/s
+
+decode 
+713 tokens
+12s
+59.00 t/s
+
+
+==========================
+prefil 
+52106 tokens
+28s
+1839.04 tokens/s
+
+decode 
+876 tokens
+10s
+86.06 t/s
+============================
+prefil
+100081 tokens
+51s
+1931.04 tokens/s
+
+decode
+485 tokens
+6.7s
+72.67 t/s
+==================================
+prefil
+197949 tokens
+1min 44s
+1895.13 tokens/s
+
+decode
+911 tokens
+11s
+79.03 t/s	
+

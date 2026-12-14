@@ -1,0 +1,21 @@
+run_id,engine,quant,group,charted,prompt_tokens,pp_time_s,pp_tok_s,gen_tokens,tg_time_s,tg_tok_s,total_time_s,total_tokens,time_precision,source_lines,note
+M4,mainline,UD Q4 K XL,lt500,yes,11,0.34466,31.92,833,21.47688,38.74,21.82153,844,ms,24-28,
+M1,mainline,UD Q4 K XL,k20,yes,21095,83.68265,252.08,7698,200.55353,38.38,284.23618,28793,ms,6-8,
+M2,mainline,UD Q4 K XL,k50,yes,51920,158.97233,326.60,733,21.04221,34.79,180.01454,52653,ms,12-16,
+M3,mainline,UD Q4 K XL,k100,yes,99860,297.20667,336.00,794,22.39649,35.41,319.60316,100654,ms,18-22,
+P1,this build,UD Q4 K XL,lt500,yes,360,5.39913,66.68,806,6.94811,115.86,12.34725,1166,ms,35-37,
+P2,this build,UD Q4 K XL,k20,yes,20746,9.30894,2228.61,7856,70.20062,111.89,79.50956,28602,ms,39-41,
+P3,this build,UD Q4 K XL,k50,yes,51886,13.90608,3731.17,641,5.97379,107.13,19.87987,52527,ms,44-46,
+P4,this build,UD Q4 K XL,k100,yes,99861,26.49805,3768.62,661,6.85001,96.35,33.34806,100522,ms,49-51,
+P5,this build,UD Q4 K XL,k200,yes,197729,56.83252,3479.15,1414,18.09201,78.10,74.92453,199143,ms,54-56,
+P8-1,this build,UD Q8 K XL,lt500,yes,360,3.67353,98.00,749,9.56283,78.22,13.23636,1109,ms,77-79,360-token run; same length as P1 (inferred pairing)
+P8-2,this build,UD Q8 K XL,k50,yes,51886,17.09371,3035.39,832,11.06734,75.09,28.16105,52718,ms,61-63,
+P8-3,this build,UD Q8 K XL,k100,yes,99861,33.42262,2987.83,642,9.29261,68.98,42.71523,100503,ms,69-71,
+P8-4,this build,UD Q8 K XL,k200,yes,197729,62.08948,3184.58,1038,17.37206,59.69,79.46153,198767,ms,65-67,
+P8-5,this build,UD Q8 K XL,lt500,no,4,0.34585,11.57,669,8.20793,81.38,8.55378,673,ms,73-75,4-token prompt; no matching group; not charted
+P8-6,this build,UD Q8 K XL,k20,yes,20746,7.90466,2624.53,702,9.09006,77.12,16.99472,21448,ms,81-83,same length as P2; eval line says 702 tokens but ms/token and tok/s imply 701 (702 would give 77.23 tok/s); tok/s kept as logged
+S1,strata ultra,not stated,lt500,yes,232,0.6,400.55,713,12,59.00,,,s,100-108,
+S2,strata ultra,not stated,k20,yes,20967,22,923.91,7669,165,46.22,,,s,89-97,paste reads 7.669 tokens; read as 7669 (only reading that fits 2min45s)
+S3,strata ultra,not stated,k50,yes,52106,28,1839.04,876,10,86.06,,,s,112-120,
+S4,strata ultra,not stated,k100,yes,100081,51,1931.04,485,6.7,72.67,,,s,122-130,
+S5,strata ultra,not stated,k200,yes,197949,104,1895.13,911,11,79.03,,,s,132-140,

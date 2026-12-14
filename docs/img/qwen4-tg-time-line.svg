@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 604" width="900" height="604" role="img" aria-labelledby="chart-title chart-desc">
+<title id="chart-title">Qwen 4 decode time: this build Q4 / Q8 vs mainline vs Strata ultra</title>
+<desc id="chart-desc">Line chart of decode time in seconds (time to generate the output of each run), one point per measured run, grouped by workload. Series: this build Q4, this build Q8 (dashed), mainline llama.cpp Q4 and Strata ultra. Log scale. Single runs, uncertified.</desc>
+<style>text{font-family:"Segoe UI",Helvetica,Arial,sans-serif;fill:#111827}.h1{font-size:20px;font-weight:700}.h2{font-size:13px;fill:#374151}.pt{font-size:15px;font-weight:700}.tk{font-size:11px;fill:#6b7280}.val{font-size:12px;font-weight:600}.grp{font-size:12px;font-weight:700}.sub{font-size:10px;fill:#4b5563}.tk2{font-size:10px;fill:#374151}.nr{font-size:11px;font-style:italic;fill:#6b7280}.ft{font-size:12px;fill:#374151}</style>
+<rect x="0" y="0" width="900" height="604" fill="#ffffff"/>
+<text x="40" y="32" class="h1">Qwen 4 decode time: this build Q4 / Q8 vs mainline vs Strata ultra</text>
+<text x="40" y="54" class="h2">Measured single runs: one run per point, from llama-server print_timing lines (Strata: pasted timings). Not repeated. Uncertified.</text>
+<line x1="40" y1="70" x2="66" y2="70" stroke="#6b7280" stroke-width="2.5"/>
+<circle cx="53" cy="70" r="4.5" fill="#6b7280"/>
+<text x="74" y="74" class="h2">Mainline llama.cpp, Q4 (M)</text>
+<line x1="270" y1="70" x2="296" y2="70" stroke="#0f766e" stroke-width="2.5"/>
+<circle cx="283" cy="70" r="4.5" fill="#0f766e"/>
+<text x="304" y="74" class="h2">This build, Q4 (P)</text>
+<line x1="450" y1="70" x2="476" y2="70" stroke="#0891b2" stroke-width="2.5" stroke-dasharray="7 4"/>
+<circle cx="463" cy="70" r="4.5" fill="#0891b2"/>
+<text x="484" y="74" class="h2">This build, Q8 (P8)</text>
+<line x1="640" y1="70" x2="666" y2="70" stroke="#b45309" stroke-width="2.5"/>
+<rect x="649" y="66" width="8" height="8" fill="#b45309"/>
+<text x="674" y="74" class="h2">Strata ultra (S)</text>
+<text x="110" y="104" class="pt">Decode time, seconds to generate each run's output, by workload group. Log scale. Lower is faster.</text>
+<rect x="714.0" y="118.0" width="142.0" height="322.0" fill="#f3f4f6"/>
+<text x="785.0" y="432" class="nr" text-anchor="middle">bonus</text>
+<line x1="110.0" y1="440.0" x2="860.0" y2="440.0" stroke="#374151" stroke-width="1"/>
+<text x="102" y="444.0" class="tk" text-anchor="end">1</text>
+<line x1="110.0" y1="378.0" x2="860.0" y2="378.0" stroke="#e5e7eb" stroke-width="1"/>
+<text x="102" y="382.0" class="tk" text-anchor="end">3</text>
+<line x1="110.0" y1="310.0" x2="860.0" y2="310.0" stroke="#e5e7eb" stroke-width="1"/>
+<text x="102" y="314.0" class="tk" text-anchor="end">10</text>
+<line x1="110.0" y1="248.0" x2="860.0" y2="248.0" stroke="#e5e7eb" stroke-width="1"/>
+<text x="102" y="252.0" class="tk" text-anchor="end">30</text>
+<line x1="110.0" y1="180.0" x2="860.0" y2="180.0" stroke="#e5e7eb" stroke-width="1"/>
+<text x="102" y="184.0" class="tk" text-anchor="end">100</text>
+<line x1="110.0" y1="118.0" x2="860.0" y2="118.0" stroke="#e5e7eb" stroke-width="1"/>
+<text x="102" y="122.0" class="tk" text-anchor="end">300</text>
+<polyline points="171.0,266.9 321.0,140.7 471.0,268.0 621.0,264.5" fill="none" stroke="#6b7280" stroke-width="2.5" stroke-linejoin="round"/>
+<circle cx="171.0" cy="266.9" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
+<text x="171.0" y="256.9" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">21</text>
+<circle cx="321.0" cy="140.7" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
+<text x="321.0" y="130.7" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">201</text>
+<circle cx="471.0" cy="268.0" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
+<text x="471.0" y="258.0" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">21</text>
+<circle cx="621.0" cy="264.5" r="5" fill="#6b7280" stroke="#ffffff" stroke-width="1.5"/>
+<text x="621.0" y="254.5" class="val" fill="#4b5563" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">22</text>
+<polyline points="185.0,330.6 335.0,200.0 485.0,339.1 635.0,331.4 785.0,276.5" fill="none" stroke="#0f766e" stroke-width="2.5" stroke-linejoin="round"/>
+<circle cx="185.0" cy="330.6" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="185.0" y="347.6" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">6.9</text>
+<circle cx="335.0" cy="200.0" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="335.0" y="217.0" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">70</text>
+<circle cx="485.0" cy="339.1" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="485.0" y="356.1" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">6.0</text>
+<circle cx="635.0" cy="331.4" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="635.0" y="348.4" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">6.9</text>
+<circle cx="785.0" cy="276.5" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
+<text x="785.0" y="266.5" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">18</text>
+<polyline points="199.0,312.5 349.0,315.4 499.0,304.3 649.0,314.2 799.0,278.8" fill="none" stroke="#0891b2" stroke-width="2.5" stroke-linejoin="round" stroke-dasharray="7 4"/>
+<circle cx="199.0" cy="312.5" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
+<text x="199.0" y="302.5" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">9.6</text>
+<circle cx="349.0" cy="315.4" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
+<text x="349.0" y="305.4" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">9.1</text>
+<circle cx="499.0" cy="304.3" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
+<text x="499.0" y="294.3" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">11</text>
+<circle cx="649.0" cy="314.2" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
+<text x="649.0" y="304.2" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">9.3</text>
+<circle cx="799.0" cy="278.8" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
+<text x="799.0" y="295.8" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">17</text>
+<polyline points="171.0,299.7 321.0,151.8 471.0,310.0 621.0,332.6 771.0,304.6" fill="none" stroke="#b45309" stroke-width="2.5" stroke-linejoin="round"/>
+<rect x="166.5" y="295.2" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
+<text x="171.0" y="289.7" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">12</text>
+<rect x="316.5" y="147.3" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
+<text x="311.0" y="155.8" class="val" fill="#92400e" text-anchor="end" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">165</text>
+<rect x="466.5" y="305.5" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
+<text x="471.0" y="300.0" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">10</text>
+<rect x="616.5" y="328.1" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
+<text x="621.0" y="322.6" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">6.7</text>
+<rect x="766.5" y="300.1" width="9" height="9" fill="#b45309" stroke="#ffffff" stroke-width="1.5"/>
+<text x="771.0" y="321.6" class="val" fill="#92400e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">11</text>
+<text x="785.0" y="392" class="nr" text-anchor="middle">no mainline run</text>
+<text x="185" y="460" class="grp" text-anchor="middle">&lt;500 tok</text>
+<text x="185" y="476" class="sub" text-anchor="middle">DFS explanation</text>
+<text x="185" y="492" class="tk2" text-anchor="middle">M 833 gen</text>
+<text x="185" y="506" class="tk2" text-anchor="middle">P 806 gen</text>
+<text x="185" y="520" class="tk2" text-anchor="middle">P8 749 gen</text>
+<text x="185" y="534" class="tk2" text-anchor="middle">S 713 gen</text>
+<text x="335" y="460" class="grp" text-anchor="middle">~20k tok</text>
+<text x="335" y="476" class="sub" text-anchor="middle">DFS web-app program</text>
+<text x="335" y="492" class="tk2" text-anchor="middle">M 7,698 gen</text>
+<text x="335" y="506" class="tk2" text-anchor="middle">P 7,856 gen</text>
+<text x="335" y="520" class="tk2" text-anchor="middle">P8 702 gen</text>
+<text x="335" y="534" class="tk2" text-anchor="middle">S 7,669 gen</text>
+<text x="485" y="460" class="grp" text-anchor="middle">~50k tok</text>
+<text x="485" y="476" class="sub" text-anchor="middle">quarter-book summary</text>
+<text x="485" y="492" class="tk2" text-anchor="middle">M 733 gen</text>
+<text x="485" y="506" class="tk2" text-anchor="middle">P 641 gen</text>
+<text x="485" y="520" class="tk2" text-anchor="middle">P8 832 gen</text>
+<text x="485" y="534" class="tk2" text-anchor="middle">S 876 gen</text>
+<text x="635" y="460" class="grp" text-anchor="middle">~100k tok</text>
+<text x="635" y="476" class="sub" text-anchor="middle">half book, 3 paragraphs</text>
+<text x="635" y="492" class="tk2" text-anchor="middle">M 794 gen</text>
+<text x="635" y="506" class="tk2" text-anchor="middle">P 661 gen</text>
+<text x="635" y="520" class="tk2" text-anchor="middle">P8 642 gen</text>
+<text x="635" y="534" class="tk2" text-anchor="middle">S 485 gen</text>
+<text x="785" y="460" class="grp" text-anchor="middle">~200k tok</text>
+<text x="785" y="476" class="sub" text-anchor="middle">full book (bonus)</text>
+<text x="785" y="492" class="tk2" text-anchor="middle">P 1,414 gen</text>
+<text x="785" y="506" class="tk2" text-anchor="middle">P8 1,038 gen</text>
+<text x="785" y="520" class="tk2" text-anchor="middle">S 911 gen</text>
+<text x="40" y="556" class="ft">Time to produce each run's output. Generated-token counts differ, so compare tok/s for speed.</text>
+<text x="40" y="572" class="ft">Log scale: equal vertical distances mean equal ratios. One measured run per point. Lower is faster.</text>
+<text x="40" y="588" class="ft">Gen = generated tokens in that run (under each group). Q8 &lt;500 point is the 360-token run; see source table.</text>
+</svg>
