@@ -47,16 +47,18 @@
 <circle cx="185.0" cy="351.6" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
 <text x="185.0" y="368.6" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">67</text>
 <circle cx="335.0" cy="188.0" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
-<text x="335.0" y="178.0" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2,229</text>
+<text x="335.0" y="205.0" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2,229</text>
 <circle cx="485.0" cy="164.0" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
 <text x="485.0" y="154.0" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3,731</text>
 <circle cx="635.0" cy="163.5" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
 <text x="635.0" y="153.5" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3,769</text>
 <circle cx="785.0" cy="167.2" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
 <text x="785.0" y="157.2" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3,479</text>
-<polyline points="199.0,333.6 499.0,173.6 649.0,174.3 799.0,171.3" fill="none" stroke="#0891b2" stroke-width="2.5" stroke-linejoin="round" stroke-dasharray="7 4"/>
+<polyline points="199.0,333.6 349.0,180.4 499.0,173.6 649.0,174.3 799.0,171.3" fill="none" stroke="#0891b2" stroke-width="2.5" stroke-linejoin="round" stroke-dasharray="7 4"/>
 <circle cx="199.0" cy="333.6" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
 <text x="199.0" y="323.6" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">98</text>
+<circle cx="349.0" cy="180.4" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
+<text x="349.0" y="170.4" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">2,625</text>
 <circle cx="499.0" cy="173.6" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
 <text x="499.0" y="190.6" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">3,035</text>
 <circle cx="649.0" cy="174.3" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
@@ -85,7 +87,7 @@
 <text x="335" y="476" class="sub" text-anchor="middle">DFS web-app program</text>
 <text x="335" y="492" class="tk2" text-anchor="middle">M 21,095 tok</text>
 <text x="335" y="506" class="tk2" text-anchor="middle">P 20,746 tok</text>
-<text x="335" y="520" class="nr" text-anchor="middle">no Q8 run</text>
+<text x="335" y="520" class="tk2" text-anchor="middle">P8 20,746 tok</text>
 <text x="335" y="534" class="tk2" text-anchor="middle">S 20,967 tok</text>
 <text x="485" y="460" class="grp" text-anchor="middle">~50k tok</text>
 <text x="485" y="476" class="sub" text-anchor="middle">quarter-book summary</text>
@@ -105,6 +107,6 @@
 <text x="785" y="506" class="tk2" text-anchor="middle">P8 197,729 tok</text>
 <text x="785" y="520" class="tk2" text-anchor="middle">S 197,949 tok</text>
 <text x="40" y="556" class="ft">Q4 = UD Q4 K XL, Q8 = UD Q8 K XL. Context 262,000 and KV q8_0 from run notes. Strata quant and setup not given.</text>
-<text x="40" y="572" class="ft">Log scale: equal vertical distances mean equal ratios. One measured run per point. No Q8 run at ~20k.</text>
+<text x="40" y="572" class="ft">Log scale: equal vertical distances mean equal ratios. One measured run per point.</text>
 <text x="40" y="588" class="ft">No mainline run at ~200k. Strata and this build Q8 ran a full-book prompt; the bonus group pairs P, P8 and S.</text>
 </svg>

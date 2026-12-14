@@ -77,6 +77,10 @@ second)
 0.45.119.653 I slot print_timing: id  0 | task 0 | prompt eval time =    3673.53 ms /   360 tokens (   10.20 ms per token,    98.00 tokens per second)
 0.45.119.659 I slot print_timing: id  0 | task 0 |        eval time =    9562.83 ms /   749 tokens (   12.78 ms per token,    78.22 tokens per second)
 0.45.119.660 I slot print_timing: id  0 | task 0 |       total time =   13236.36 ms /  1109 tokens
+--------------------------------------------
+1.13.903.215 I slot print_timing: id  0 | task 920 | prompt eval time =    7904.66 ms / 20746 tokens (    0.38 ms per token,  2624.53 tokens per second)
+1.13.903.221 I slot print_timing: id  0 | task 920 |        eval time =    9090.06 ms /   702 tokens (   12.97 ms per token,    77.12 tokens per second)
+1.13.903.222 I slot print_timing: id  0 | task 920 |       total time =   16994.72 ms / 21448 tokens
 ====================================
 ====================================
 # strata ultra qwen4

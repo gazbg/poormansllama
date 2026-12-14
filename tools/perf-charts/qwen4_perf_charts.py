@@ -64,10 +64,10 @@ LEGEND_TEXT = {
 # Label placement per metric and series: one character per group in GROUPS order.
 # a = above, b = below, r = right, l = left, - = no point.
 PLACE = {
-    "pp_tps": {"M": "bbbb-", "P": "baaaa", "P8": "a-bbb", "S": "abbbb"},
-    "tg_tps": {"M": "bbbb-", "P": "aaaaa", "P8": "a-bbb", "S": "baaab"},
-    "pp_s": {"M": "baaa-", "P": "aabbb", "P8": "b-aaa", "S": "aaaaa"},
-    "tg_s": {"M": "aaaa-", "P": "bbbba", "P8": "a-aab", "S": "alaab"},
+    "pp_tps": {"M": "bbbb-", "P": "bbaaa", "P8": "aabbb", "S": "abbbb"},
+    "tg_tps": {"M": "bbbb-", "P": "aaaaa", "P8": "aabbb", "S": "baaab"},
+    "pp_s": {"M": "baaa-", "P": "aabbb", "P8": "bbaaa", "S": "aaaaa"},
+    "tg_s": {"M": "aaaa-", "P": "bbbba", "P8": "aaaab", "S": "alaab"},
 }
 
 STYLE = (
@@ -101,7 +101,7 @@ CHARTS = [
               "mainline llama.cpp Q4 (grey) and Strata ultra (amber). Single runs, uncertified."),
         footer=[
             FOOT_Q,
-            "Log scale: equal vertical distances mean equal ratios. One measured run per point. No Q8 run at ~20k.",
+            "Log scale: equal vertical distances mean equal ratios. One measured run per point.",
             FOOT_BONUS,
         ],
     ),

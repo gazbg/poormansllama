@@ -52,9 +52,11 @@
 <text x="635.0" y="348.4" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">6.9</text>
 <circle cx="785.0" cy="276.5" r="5" fill="#0f766e" stroke="#ffffff" stroke-width="1.5"/>
 <text x="785.0" y="266.5" class="val" fill="#0f766e" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">18</text>
-<polyline points="199.0,312.5 499.0,304.3 649.0,314.2 799.0,278.8" fill="none" stroke="#0891b2" stroke-width="2.5" stroke-linejoin="round" stroke-dasharray="7 4"/>
+<polyline points="199.0,312.5 349.0,315.4 499.0,304.3 649.0,314.2 799.0,278.8" fill="none" stroke="#0891b2" stroke-width="2.5" stroke-linejoin="round" stroke-dasharray="7 4"/>
 <circle cx="199.0" cy="312.5" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
 <text x="199.0" y="302.5" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">9.6</text>
+<circle cx="349.0" cy="315.4" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
+<text x="349.0" y="305.4" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">9.1</text>
 <circle cx="499.0" cy="304.3" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
 <text x="499.0" y="294.3" class="val" fill="#0e7490" text-anchor="middle" paint-order="stroke" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">11</text>
 <circle cx="649.0" cy="314.2" r="5" fill="#0891b2" stroke="#ffffff" stroke-width="1.5"/>
@@ -83,7 +85,7 @@
 <text x="335" y="476" class="sub" text-anchor="middle">DFS web-app program</text>
 <text x="335" y="492" class="tk2" text-anchor="middle">M 7,698 gen</text>
 <text x="335" y="506" class="tk2" text-anchor="middle">P 7,856 gen</text>
-<text x="335" y="520" class="nr" text-anchor="middle">no Q8 run</text>
+<text x="335" y="520" class="tk2" text-anchor="middle">P8 702 gen</text>
 <text x="335" y="534" class="tk2" text-anchor="middle">S 7,669 gen</text>
 <text x="485" y="460" class="grp" text-anchor="middle">~50k tok</text>
 <text x="485" y="476" class="sub" text-anchor="middle">quarter-book summary</text>

@@ -112,17 +112,17 @@ Limits:
 
 Measured single runs of prompt processing (PP) and token generation (TG) for three engine setups: this build at two quantizations (UD Q4 K XL and UD Q8 K XL), mainline llama.cpp (UD Q4 K XL), and Strata ultra (quant not stated). One run per point, no repeats. Runs are grouped by workload, so each group compares one task across setups. The ratios and charts are arithmetic on those runs and are **uncertified**: there is no pre-registered contract, no repeats, and the launch flags and prompt text were not recorded (see caveats).
 
-**Source of the charts.** The raw benchmark text is [docs/benchmarks/qwen4-benchmark-llm.txt](docs/benchmarks/qwen4-benchmark-llm.txt), copied unchanged. [docs/benchmarks/qwen4-runs.csv](docs/benchmarks/qwen4-runs.csv) has one row per run, copied from that text, with the raw line numbers in `source_lines`. The charts and the tables below are generated from the CSV by [tools/perf-charts/qwen4_perf_charts.py](tools/perf-charts/qwen4_perf_charts.py). Its `--check` mode re-matches all 19 rows against their raw lines: the 14 logged rows on every value, and the 5 Strata rows on their displayed values.
+**Source of the charts.** The raw benchmark text is [docs/benchmarks/qwen4-benchmark-llm.txt](docs/benchmarks/qwen4-benchmark-llm.txt), copied unchanged. [docs/benchmarks/qwen4-runs.csv](docs/benchmarks/qwen4-runs.csv) has one row per run, copied from that text, with the raw line numbers in `source_lines`. The charts and the tables below are generated from the CSV by [tools/perf-charts/qwen4_perf_charts.py](tools/perf-charts/qwen4_perf_charts.py). Its `--check` mode re-matches all 20 rows against their raw lines: the 15 logged rows on every value, and the 5 Strata rows on their displayed values.
 
 | Group | Workload | Mainline Q4 | This build Q4 | This build Q8 | Strata ultra |
 |---|---|---|---|---|---|
 | <500 tokens | One-sentence prompt: explain the DFS algorithm | M4 (11 tokens) | P1 (360 tokens) | P8-1 (360 tokens) | S1 (232 tokens) |
-| ~20k tokens | Build a web-app program that explains DFS, from the same file | M1 (21,095 tokens) | P2 (20,746 tokens) | none | S2 (20,967 tokens) |
+| ~20k tokens | Build a web-app program that explains DFS, from the same file | M1 (21,095 tokens) | P2 (20,746 tokens) | P8-6 (20,746 tokens) | S2 (20,967 tokens) |
 | ~50k tokens | Summarize a quarter of the Frankenstein book | M2 (51,920 tokens) | P3 (51,886 tokens) | P8-2 (51,886 tokens) | S3 (52,106 tokens) |
 | ~100k tokens | Summarize half of the Frankenstein book in 3 paragraphs | M3 (99,860 tokens) | P4 (99,861 tokens) | P8-3 (99,861 tokens) | S4 (100,081 tokens) |
 | ~200k tokens (bonus) | Full Frankenstein book | none | P5 (197,729 tokens) | P8-4 (197,729 tokens) | S5 (197,949 tokens) |
 
-The workload column describes the mainline and this-build Q4 runs, as given in the run notes. Strata's prompts were matched to the others by size only; its prompt text was not given. Inside each group the prompt sizes agree within 2%. The <500 Q8 point is P8-1, the 360-token run, matched to P1 by length (an inference; the prompt text is not recorded). A second Q8 run of 4 tokens (P8-5) is in the source table only. There is no Q8 run at ~20k, and no mainline Q8 run at any length.
+The workload column describes the mainline and this-build Q4 runs, as given in the run notes. Strata's prompts were matched to the others by size only; its prompt text was not given. Inside each group the prompt sizes agree within 2%. The <500 Q8 point is P8-1, the 360-token run, matched to P1 by length (an inference; the prompt text is not recorded). A second Q8 run of 4 tokens (P8-5) is in the source table only. The ~20k Q8 run (P8-6) has the same prompt length as P2, 20,746 tokens, which suggests the same prompt; the prompt text is not recorded. There is no mainline Q8 run at any length.
 
 ### Charts
 
@@ -181,6 +181,7 @@ Every row of [docs/benchmarks/qwen4-runs.csv](docs/benchmarks/qwen4-runs.csv), i
 | P8-3 | ~100k | this build | UD Q8 K XL | 99,861 | 33.42262 | 2,987.83 | 642 | 9.29261 | 68.98 | 42.72 | 100,503 | yes |
 | P8-4 | ~200k | this build | UD Q8 K XL | 197,729 | 62.08948 | 3,184.58 | 1,038 | 17.37206 | 59.69 | 79.46 | 198,767 | yes |
 | P8-5 | <500 | this build | UD Q8 K XL | 4 | 0.34585 | 11.57 | 669 | 8.20793 | 81.38 | 8.55 | 673 | no |
+| P8-6 | ~20k | this build | UD Q8 K XL | 20,746 | 7.90466 | 2,624.53 | 702 | 9.09006 | 77.12 | 16.99 | 21,448 | yes |
 | S1 | <500 | strata ultra | not stated | 232 | 0.6 | 400.55 | 713 | 12 | 59.00 | not given | not given | yes |
 | S2 | ~20k | strata ultra | not stated | 20,967 | 22 | 923.91 | 7,669 | 165 | 46.22 | not given | not given | yes |
 | S3 | ~50k | strata ultra | not stated | 52,106 | 28 | 1,839.04 | 876 | 10 | 86.06 | not given | not given | yes |
@@ -196,7 +197,7 @@ Ratio = the first setup divided by the second, computed from the charted runs be
 | Group | Mainline Q4 | Strata ultra | This build Q4 | This build Q8 | Q4 / mainline | Q4 / Strata | Q8 / Strata | Q8 / Q4 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | <500 tok | 32 | 401 | 67 | 98 | 2.1x | 0.17x | 0.24x | 1.5x |
-| ~20k tok | 252 | 924 | 2,229 | none | 8.8x | 2.4x | no pair | no pair |
+| ~20k tok | 252 | 924 | 2,229 | 2,625 | 8.8x | 2.4x | 2.8x | 1.2x |
 | ~50k tok | 327 | 1,839 | 3,731 | 3,035 | 11.4x | 2.0x | 1.7x | 0.81x |
 | ~100k tok | 336 | 1,931 | 3,769 | 2,988 | 11.2x | 2.0x | 1.5x | 0.79x |
 | ~200k tok | none | 1,895 | 3,479 | 3,185 | no pair | 1.8x | 1.7x | 0.92x |
@@ -206,7 +207,7 @@ Ratio = the first setup divided by the second, computed from the charted runs be
 | Group | Mainline Q4 | Strata ultra | This build Q4 | This build Q8 | Q4 / mainline | Q4 / Strata | Q8 / Strata | Q8 / Q4 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | <500 tok | 39 | 59 | 116 | 78 | 3.0x | 2.0x | 1.3x | 0.68x |
-| ~20k tok | 38 | 46 | 112 | none | 2.9x | 2.4x | no pair | no pair |
+| ~20k tok | 38 | 46 | 112 | 77 | 2.9x | 2.4x | 1.7x | 0.69x |
 | ~50k tok | 35 | 86 | 107 | 75 | 3.1x | 1.2x | 0.87x | 0.70x |
 | ~100k tok | 35 | 73 | 96 | 69 | 2.7x | 1.3x | 0.95x | 0.72x |
 | ~200k tok | none | 79 | 78 | 60 | no pair | 0.99x | 0.76x | 0.76x |
@@ -215,8 +216,8 @@ Ratio = the first setup divided by the second, computed from the charted runs be
 
 Measured in these single runs only:
 
-- **Prefill.** This build Q4 ran at 2.0x to 2.4x Strata's PP at 20k to 100k tokens and 1.8x at the 200k pair (3,479 against 1,895 tok/s). As times: 9.31 s against 22 s at ~20k, 13.91 s against 28 s at ~50k, 26.50 s against 51 s at ~100k, and 56.83 s against 104 s at ~200k. Q8 PP was 0.79x to 0.92x of Q4 at 50k to 200k, and 1.5x to 1.7x Strata's. At the <500 length Q8 was faster than Q4 (98 against 67 tok/s, one pair of runs, not explained). That row is not like-for-like with Strata (232 tokens).
-- **Decode.** This build Q4 TG was 1.2x to 2.4x Strata's at 20k to 100k tokens and level with it at 200k (78 against 79 tok/s). Q8 TG was 0.68x to 0.76x of Q4 in every group. Against Strata, Q8 was faster only at <500 (1.3x); at 50k, 100k and 200k it was 0.87x, 0.95x and 0.76x of Strata's TG. So the Q4 lead over Strata in decode does not carry over to Q8. At ~20k this build Q4 generated 7,856 tokens in 70.20 s, and Strata generated 7,669 tokens in 165 s.
+- **Prefill.** This build Q4 ran at 2.0x to 2.4x Strata's PP at 20k to 100k tokens and 1.8x at the 200k pair (3,479 against 1,895 tok/s). As times: 9.31 s against 22 s at ~20k, 13.91 s against 28 s at ~50k, 26.50 s against 51 s at ~100k, and 56.83 s against 104 s at ~200k. Q8 PP was 0.79x to 0.92x of Q4 at 50k to 200k, and 1.5x to 1.7x Strata's. At ~20k Q8 PP was 1.2x Q4's (2,625 against 2,229 tok/s) and 2.8x Strata's (one pair of runs each). At the <500 length Q8 was also faster than Q4 (98 against 67 tok/s, one pair of runs, not explained). That row is not like-for-like with Strata (232 tokens).
+- **Decode.** This build Q4 TG was 1.2x to 2.4x Strata's at 20k to 100k tokens and level with it at 200k (78 against 79 tok/s). Q8 TG was 0.68x to 0.76x of Q4 in every group. Against Strata, Q8 was faster at <500 (1.3x) and ~20k (1.7x); at 50k, 100k and 200k it was 0.87x, 0.95x and 0.76x of Strata's TG. So the Q4 lead over Strata in decode does not carry over to Q8. At ~20k this build Q4 generated 7,856 tokens in 70.20 s, and Strata generated 7,669 tokens in 165 s. The Q8 run at ~20k generated 702 tokens in 9.09 s, so its decode time is not comparable with those two; compare tok/s instead (77 for Q8, 112 for Q4, 46 for Strata).
 - **Mainline** runs at 35 to 38 tok/s TG and 252 to 336 tok/s PP in the 20k to 100k groups. No mainline Q8 was run, so the quant effect can be read only within this build.
 
 ### Caveats
@@ -231,8 +232,8 @@ Measured in these single runs only:
 - **Workload match.** Mainline, this-build and Strata prompt sizes in each group agree within 2%. The match is by size; Strata's prompt text was not given.
 - **The <500 group does not have the same prompt length.** It is 11 tokens for mainline, 360 for this build Q4 and Q8, and 232 for Strata. The PP ratios for this group compare different prompts and are not like-for-like. The cause of the Strata-against-this-build PP gap at this length was not checked.
 - **The bonus group has pairs for this build and Strata only.** P5 and S5 (and P8-4 at Q8) ran a full-book prompt of 197,729 to 197,949 tokens. There is still no mainline run at this size.
-- **Generated lengths differ inside groups.** Gen counts are 833 / 806 / 749 / 713 (<500, mainline / this build Q4 / Q8 / Strata), 7,698 / 7,856 / 7,669 (~20k), 733 / 641 / 832 / 876 (~50k), 794 / 661 / 642 / 485 (~100k) and 1,414 / 1,038 / 911 (~200k, Q4 / Q8 / Strata). The TG time charts show the time to produce each run's output, so they are not per-token speeds; read speed from the tok/s charts.
-- **Logged tok/s values are used as logged,** not recomputed from token counts and times.
+- **Generated lengths differ inside groups.** Gen counts are 833 / 806 / 749 / 713 (<500, mainline / this build Q4 / Q8 / Strata), 7,698 / 7,856 / 702 / 7,669 (~20k), 733 / 641 / 832 / 876 (~50k), 794 / 661 / 642 / 485 (~100k) and 1,414 / 1,038 / 911 (~200k, Q4 / Q8 / Strata). The TG time charts show the time to produce each run's output, so they are not per-token speeds; read speed from the tok/s charts.
+- **Logged tok/s values are used as logged,** not recomputed from token counts and times. For P8-6 this matters: its eval line says 702 tokens, but its logged ms per token (12.97) and tok/s (77.12) equal 701 tokens over 9.09 s. 702 tokens would give 77.23 tok/s, 0.1% higher. The charts use the logged 77.12.
 - **Log scale on the PP and time charts.** Equal vertical distances mean equal ratios, not equal differences. The value labels carry the numbers. Some labels sit close to other lines where points cluster; the labels are placed to avoid overlap but a few are tight.
 - **Throughput only.** Nothing here measures output quality, whether the setups give the same answers, or correctness. A higher tok/s is not evidence that an answer is right.
 - **Hardware not named in the logs.** The GPU in the setup table comes from [docs/AGENT_ENVIRONMENT.md](docs/AGENT_ENVIRONMENT.md) and is assumed to be the card used. That file also says the GPU is shared by default and another process may hold VRAM. The logs do not say whether anything else was on the card during any run.
