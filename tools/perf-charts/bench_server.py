@@ -53,13 +53,14 @@ BENCH_DIR = os.path.join(ROOT, "docs", "benchmarks")
 DEFAULT_SERVER_SCRIPT = os.path.join(ROOT, "run-server.ps1" if os.name == "nt" else "run-server.sh")
 DEFAULT_PROMPTS_DIR = os.environ.get("BENCH_PROMPTS_DIR", r"C:\Development\AI\Prompts")
 
-# id = name for --prompts; group = chart column; prefix is put before the file text.
+# id = name for --prompts; group = chart column; suffix is put after the file text.
+SUMMARIZE = "\n\nSummarize in 3 paragraphs."
 PROMPTS = [
     dict(id="dfs", group="lt500", text="explain DFS"),
     dict(id="web20k", group="k20", file="WebPageTest 20kcontext.txt"),
-    dict(id="quarter", group="k50", file="frankensteinQuarter.txt", prefix="Summarize :\n"),
-    dict(id="half", group="k100", file="frankensteinHALF.txt", prefix="Summarize in 3 paragraphs :\n"),
-    dict(id="full", group="k200", file="frankenstein.txt"),  # the file starts with "Summarize :"
+    dict(id="quarter", group="k50", file="frankensteinQuarter.txt", suffix=SUMMARIZE),
+    dict(id="half", group="k100", file="frankensteinHALF.txt", suffix=SUMMARIZE),
+    dict(id="full", group="k200", file="frankenstein.txt", suffix=SUMMARIZE),
 ]
 
 KV_ALIASES = {"q4": "q4_0", "q5": "q5_0", "q8": "q8_0"}
@@ -492,7 +493,10 @@ def load_prompts(ids, directory):
             if not os.path.isfile(path):
                 raise BenchError(f"prompt file not found: {path} (see --prompts-dir)")
             with open(path, encoding="utf-8-sig", errors="replace") as handle:
-                prompt["text"] = prompt.get("prefix", "") + handle.read()
+                text = handle.read()
+            if "suffix" in prompt:  # one instruction only: drop the "Summarize ...:" lines the file holds
+                text = re.sub(r"(?m)^Summarize\b[^\n]{0,60}:[ \t]*(?:\n|$)", "", text).rstrip() + prompt["suffix"]
+            prompt["text"] = text
         loaded.append(prompt)
     return loaded
 
