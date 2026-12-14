@@ -372,9 +372,9 @@ $script:RECIPES = @(
     # SDD D36: Qwen4-35B-A3B. Quant='any': the builds the two rows were measured on (UD-Q3_K_XL, UD-Q8_K_XL) are not the three
     # the wizard offers. AsMeasured: the flag completion adds no D22 flags.
     [pscustomobject]@{ Id='R11'; Model='qwen4'; Vram='full'; Ctx='262k'; Quant='any'; AsMeasured=$true
-        Flags='-c 262144 -np 1 -ctk q8_0 -ctv q8_0 --hybrid-moe -fitt 32 --lm-prefill'
+        Flags='-c 262144 -np 1 -ctk q5_0 -ctv q5_0 --hybrid-moe -fitt 32 --lm-prefill'
         Device='auto'; Bind='0.0.0.0'; Measured='10-turn agent replay 46.3 s in all, tool results of 0.5k to 20k tokens (2026-12-07, RTX 5090 Laptop 24 GiB, Windows, UD-Q8_K_XL)'
-        Note='measured on UD-Q8_K_XL, Windows; the Q4 and IQ4 builds use this row without a measurement of their own; Linux with a large card is not measured; decode reads only the keys Qwen4 selects from the q8_0 cache in builds of 2026-12-14 or later, not the pml-b274 download (+14% at 100k, +26% at 200k tokens on UD-Q4_K_XL, RTX 5090 Laptop; LLAMA_FATTN_DECODE_SPARSE=0 turns it off)' },
+        Note='measured on UD-Q8_K_XL, Windows; the Q4 and IQ4 builds use this row without a measurement of their own; Linux with a large card is not measured; the KV cache is q5_0 (owner decision 2026-12-14; the replay above ran with q8_0; on UD-Q4_K_XL q5_0 has the same speed and a next-token KL against f16 of 0.0142 nats against 0.0109 for q8_0; -ctk q8_0 -ctv q8_0 goes back; with the pml-b274 download the wizard writes q8_0, that build has no q5 kernels); in builds of 2026-12-14 or later decode reads only the keys Qwen4 selects from the cache (+14% at 100k, +26% at 200k tokens with q8_0, RTX 5090 Laptop; LLAMA_FATTN_DECODE_SPARSE=0 turns it off)' },
     [pscustomobject]@{ Id='R10'; Model='qwen4'; Vram='8g'; Ctx='262k'; Quant='any'; AsMeasured=$true
         Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched --lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always --fattn-head-tile -b 32768 -ub 512 -lv 4'
         Device='auto'; Bind='0.0.0.0'; Measured='a 200k-token prompt read at 490 t/s on one card without smaller batches (UD-Q4_K_M); decode 23 t/s up to 100k and 15 t/s past 200k (UD-Q3_K_XL, f32 slab) (2026-12-08, GTX 1070 8 GiB, Linux)'
@@ -723,6 +723,9 @@ $script:RELEASE = [pscustomobject]@{
     Asset  = 'poormansllama-pml-b274-win-cuda-12.3-x64.zip'
     Url    = 'https://github.com/gazbg/poormansllama/releases/download/pml-b274/poormansllama-pml-b274-win-cuda-12.3-x64.zip'
     Sha256 = '4d340d4fe3dcc69469d475a3a37529673b6b4e59d520b4ecc9c2bbb88441b84d'
+    # SDD D42: the pinned build (engine 0b122af1) has no q5 flash-attention kernels; set $true
+    # when a release built from 2026-12-14 or later is pinned here
+    Q5Kernels = $false
 }
 $script:CUDART = [pscustomobject]@{
     Asset  = 'cudart-llama-bin-win-cuda-12.4-x64.zip'
@@ -1546,6 +1549,14 @@ function Test-RowFlags {
     Ok "binary supports all $($r.Id) row flags"
 }
 
+function Convert-ReleaseKv {
+    # SDD D42: a q5 K/V cache needs the q5 flash-attention kernels; without them attention runs on
+    # the CPU. $Fallback = the binary is a release build that lacks them: the row takes q8_0.
+    param([string]$Flags, [bool]$Fallback)
+    if (-not $Fallback) { return $Flags }
+    return ($Flags -replace '(-ct[kv]d?) q5_[01](?![\w])', '$1 q8_0')
+}
+
 function Emit-RunScript {
     param([object]$r, [string]$modelFile, [string]$repo, [string]$exe)
     Step 'Emit run-server.ps1'
@@ -1791,6 +1802,14 @@ else { Say "card compute capability: $script:GpuCc" }
 $asMeasured = [bool]($r.PSObject.Properties['AsMeasured'] -and $r.AsMeasured)
 $script:RowFlags = Complete-RowFlags -Flags $r.Flags -EnvText $r.Env -ComputeCap $script:GpuCc -Vision $script:Vision -AsMeasured $asMeasured
 $script:RowFlagsAddedInt8 = $script:RowFlags.AddedInt8
+# SDD D42: with the prebuilt release (chosen now, or left in the build folder by an earlier run)
+# a q5 row falls back to q8_0
+$releaseBin = ($script:InstallMode -eq 'release') -or ($binPath -and (Test-Path (Join-Path (Split-Path $binPath -Parent) 'PML-RELEASE.txt')))
+$kvFlags = Convert-ReleaseKv -Flags $script:RowFlags.Flags -Fallback ([bool]($releaseBin -and -not $script:RELEASE.Q5Kernels))
+if ($kvFlags -ne $script:RowFlags.Flags) {
+    $script:RowFlags.Flags = $kvFlags
+    Say "KV cache: q8_0 instead of q5_0 (the $($script:RELEASE.Tag) build has no q5 kernels)"
+}
 # D12 (SDD 4.6): warning only, threshold by VRAM target.
 # D17: for device-pinned rows the check runs against the card the row will
 # actually use (Resolve-GpuIndex), not just nvidia-smi's first line.

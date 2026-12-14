@@ -30,6 +30,12 @@ risk tail.
 * New `tools/perf-charts/bench_server.py`: five prompts per KV type against a llama-server it starts from `run-server.ps1` (checkpoints and prompt cache off, prearm always) or one that already runs; median of `--runs` (default 2) into `docs/benchmarks/<model>-runs.csv`. `qwen4_perf_charts.py` reads and checks those rows; existing charts unchanged (20/20 rows still match).
 * Verified: mock server (all modes) and one short real run (Qwen4 UD-Q4_K_XL, q8_0 and q5_0, two prompts, 64 decode tokens, scratch CSV; wrapper verdict UNCERTIFIED for want of binary attestation, ChatGPT.exe on the GPU with `-AllowBusy`). No full five-prompt results are committed; the tracked CSV and charts are unchanged. The three Frankenstein prompts now end with one `Summarize in 3 paragraphs.` line (older `Summarize ...:` lines in the files are dropped on read). The four prompt files are in `tools/perf-charts/prompts/`, the script's default folder. 64-token decode rates are not steady-state figures.
 
+## 2026-12-14 (setup wizard D42: Qwen4 large-card recipe uses a q5_0 K/V cache)
+
+* Owner asked for q5 as the default KV cache and chose the Qwen4 recipe only. R11 in `setup.ps1` / `setup.sh` now emits `-ctk q5_0 -ctv q5_0`; engine defaults and other rows unchanged.
+* The pml-b274 release download has no q5 kernels, so `setup.ps1` writes q8_0 with it (`Convert-ReleaseKv`).
+* Not measured: the R11 replay and the sparse-read decode gain were measured with q8_0; no new server run for this change.
+
 ## 2026-12-14 (q5 K/V cache: compiled by default, q5_0 in the packed decode kernel)
 
 * Owner asked to check q5 K/V cache support and add it if possible. Before: the default CUDA build did not compile q5 flash-attention kernels, so `-ctk q5_0 -ctv q5_0` ran attention on the CPU; compiled with the stock kernels it worked but decode attention cost 127 / 808 / 1,603 us per layer at 16k / 102k / 205k keys against q8_0's 18 / 44 / 74 us.

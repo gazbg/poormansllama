@@ -151,7 +151,7 @@ file (e.g. a different quant); the recipe is still chosen by `-Model`.
 | R9  | apex35 | full | 262k | RTX 5090 Laptop 24 GiB (measured on Apex Q5_K_S, not on q5k_m) | TG ~100-110 tok/s, PP ~3,900 t/s at 20.7k (2026-11-09, Windows); 16g is refused (exit 3); 8g uses the shared MoE profile R7 (D24) |
 | R7 (shared) | apex35 | 8g | 262k | 8 GiB card (q5k_m, Apex-35B-V1.0-Q5_K_M.gguf) | PP 537.42 t/s on a 51,885-token prompt (96.5 s), TG 30.88 t/s over 1,400 tokens (32.39 ms per token) (owner log, 2026-11-09, Linux; card model not recorded) |
 | R10 | qwen4  | 8g   | 262k | 2 x GTX 1070 8 GiB, Linux (measured on UD-Q3_K_XL, none of the offered builds) | prefill 554-560 t/s at 100k, decode 23 t/s up to 100k and 15 t/s past 200k |
-| R11 | qwen4  | full | 262k | RTX 5090 Laptop 24 GiB, Windows (measured on UD-Q8_K_XL) | 10-turn agent replay 46.3 s; decode +14% / +26% at 100k / 200k tokens from the sparse q8_0 read (UD-Q4_K_XL; builds from 2026-12-14 on, not the pml-b274 download) |
+| R11 | qwen4  | full | 262k | RTX 5090 Laptop 24 GiB, Windows (measured on UD-Q8_K_XL) | 10-turn agent replay 46.3 s; decode +14% / +26% at 100k / 200k tokens from the sparse q8_0 read (UD-Q4_K_XL; builds from 2026-12-14 on, not the pml-b274 download). KV cache q5_0 since 2026-12-14 (q8_0 with the pml-b274 download); the replay ran with q8_0 |
 
 **Qwen4 (D36)** has rows of its own and never takes the shared 8g profile; `16g` and `128k` are refused. None of the three offered builds has been run: read the two rows as the closest measured settings. The builds are 30-34 GiB and the experts and the embedding table stay in system RAM, so use a machine with more RAM than the file size (the wizard warns otherwise).
 
