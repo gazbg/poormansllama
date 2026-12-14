@@ -26,14 +26,15 @@ H=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main
 
 # model table
 pick() { ( mi "$@" >/dev/null 2>&1 || exit 1; echo "${M_KEYS[$MI_IDX]}:${M_QUANTS[$MI_IDX]}" ); }
-check 'qwen4 default quant'  'qwen4:q4k_m'  "$(pick qwen4)"
+check 'qwen4 default quant'  'qwen4:q4k_xl' "$(pick qwen4)"
 check 'qwen4 q4k_xl'         'qwen4:q4k_xl' "$(pick qwen4 q4k_xl)"
 check 'qwen4 iq4_xs'         'qwen4:iq4_xs' "$(pick qwen4 iq4_xs)"
 check 'pick 8'               'qwen4:q4k_m'  "$(pick 8)"
 check 'pick 10'              'qwen4:iq4_xs' "$(pick 10)"
+check 'pick 11'              'qwen4:q8k_xl' "$(pick 11)"
 check 'pick 7 unchanged'     'apex35:q5k_m' "$(pick 7)"
 check 'no such quant'        ''             "$(pick qwen4 q5k_xl)"
-for q in q4k_m:UD-Q4_K_M q4k_xl:UD-Q4_K_XL iq4_xs:UD-IQ4_XS; do
+for q in q4k_m:UD-Q4_K_M q4k_xl:UD-Q4_K_XL iq4_xs:UD-IQ4_XS q8k_xl:UD-Q8_K_XL; do
     mi qwen4 "${q%%:*}"; d="${q##*:}"
     check "$d: first file URL"  "$H/$d/Qwen4-35B-A3B-$d-00001-of-00002.gguf" "$(model_url "${M_FILES[$MI_IDX]}")"
     check "$d: second file URL" "$H/$d/Qwen4-35B-A3B-$d-00002-of-00002.gguf" "$(model_url "${M_MORE_FILES[$MI_IDX]}")"
@@ -80,6 +81,8 @@ for q in q4k_m q4k_xl iq4_xs; do
     check "qwen4 $q 16g 262k -> none"  none    "$(row qwen4 $q 16g 262k)"
     check "qwen4 $q 8g 128k -> none"   none    "$(row qwen4 $q 8g 128k)"
 done
+check 'qwen4 q8k_xl full 262k -> R11' 'R11/0' "$(row qwen4 q8k_xl full 262k)"
+check '8g: the Q8 build (index 10) is not offered' no "$(has " $(offered_indices 8g | tr '\n' ' ')" ' 10 ')"
 check 'qwen36 8g still R7' 'R7/0' "$(row qwen36 q4k_m 8g 262k)"
 check 'apex35 8g still takes the shared profile' 'R7/1' "$(row apex35 q5k_m 8g 262k)"
 
@@ -115,7 +118,7 @@ check 'dry run: short-turn flags'           yes "$(has "$E" '--lm-prefill-min 40
 check 'dry run: vision on by default'       yes "$(has "$E" '--mmproj "$MMPROJ" --mmproj-on-demand')"
 check 'dry run: vision note for Qwen4'      yes "$(has "$E" '# vision on Qwen4 had a short check only')"
 E=$(emit --vram 8g --gpus 1 --no-vision)
-check 'dry run, one card: default build'    yes "$(has "$E" 'Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf')"
+check 'dry run, one card: default build'    yes "$(has "$E" 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf')"
 check 'dry run, one card: --device CUDA1'   yes "$(has "$E" '--device CUDA1')"
 check 'dry run, one card: no short flags'   no  "$(has "$E" '--lm-prefill-min')"
 E=$(emit --vram full --no-vision)
