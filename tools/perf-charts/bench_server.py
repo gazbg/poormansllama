@@ -19,6 +19,10 @@ docs/benchmarks/<model>-runs.csv; other rows are kept. Every single run is kept
 in docs/benchmarks/raw/. For Qwen4 the CSV is the input of
 tools/perf-charts/qwen4_perf_charts.py.
 
+Prompts: "explain DFS" and four files in tools/perf-charts/prompts/ (a web page
+task and three sizes of the Frankenstein text). --prompts-dir or BENCH_PROMPTS_DIR
+points at another folder.
+
 Examples (from the repository root):
     python tools/perf-charts/bench_server.py --kv q4,q5,q8
     python tools/perf-charts/bench_server.py --kv q8 --model qwen4:q8k_xl
@@ -51,7 +55,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SETUP_PS1 = os.path.join(ROOT, "setup.ps1")
 BENCH_DIR = os.path.join(ROOT, "docs", "benchmarks")
 DEFAULT_SERVER_SCRIPT = os.path.join(ROOT, "run-server.ps1" if os.name == "nt" else "run-server.sh")
-DEFAULT_PROMPTS_DIR = os.environ.get("BENCH_PROMPTS_DIR", r"C:\Development\AI\Prompts")
+DEFAULT_PROMPTS_DIR = os.environ.get("BENCH_PROMPTS_DIR") or os.path.join(ROOT, "tools", "perf-charts", "prompts")
 
 # id = name for --prompts; group = chart column; suffix is put after the file text.
 SUMMARIZE = "\n\nSummarize in 3 paragraphs."

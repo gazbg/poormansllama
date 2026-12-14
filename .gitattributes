@@ -1,3 +1,5 @@
 # unified-diff files carry blank context lines that look like trailing whitespace
 docs/plans/*.patch -whitespace
 tools/build/*.sh text eol=lf
+# benchmark prompt texts are sent to the model as they are
+tools/perf-charts/prompts/*.txt -whitespace
