@@ -25,6 +25,14 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-14 (Qwen4 prefill / decode research brief, RTX 5090 Laptop; nothing in the engine changed)
+
+* Brief: `docs/plans/perf-ideas/qwen4-5090-prefill-decode-brief.md`; raw evidence `build/perf-research-qwen4-2026-12-14/` (git-ignored). Q4_K_XL, R11 flags, probe builds in the scratchpad only.
+* Measured: q8_0-KV decode attention scans the whole cache on Ada / Blackwell (the sparse gather is gated to Pascal, `fattn.cu:225`); enabling it for decode gave +11.9% / +23.9% decode at 100k / 200k (A B B A), teacher-forced top-1 33/33, median |d| 0.005 nats.
+* Measured: on Q4 agentic replays prefill is 87-91% of wall; `--lm-prefill-min 256` cut fixture S 37.3 -> 26.7 s and A 50.2 -> 36.9 s (one run per arm; the 700 default was tuned on Q8).
+* Measured: QSA selection at 200k costs 1.53 ms/token in two kernels (pool gather 78 us/layer, one-block mask compaction 74 us/layer); each small turn regrows the expert cache for 0.76 s.
+* Rejected: Qwen4 MTP (refused with `--lm-prefill`; without it code -30%, acceptance 31-48%), `--backend-sampling` (prefill halves). Open: the ~1.0 ms host gap per decode token.
+
 ## 2026-12-10 (setup wizard D28: default cap raised from 16000 to 65536 new tokens per response)
 
 **Asked.** Owner: increase the max tokens returned per request to 65536, in the setup. The concern was an agent's context compaction (a 200k context summarised to tens of thousands of tokens) being cut off by the 16000 default.
