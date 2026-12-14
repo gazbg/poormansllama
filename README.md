@@ -120,6 +120,8 @@ Measured single runs of prompt processing (PP) and token generation (TG) for thr
 
 **Source of the charts.** The raw benchmark text is [docs/benchmarks/qwen4-benchmark-llm.txt](docs/benchmarks/qwen4-benchmark-llm.txt), copied unchanged. [docs/benchmarks/qwen4-runs.csv](docs/benchmarks/qwen4-runs.csv) has one row per run, copied from that text, with the raw line numbers in `source_lines`. The charts and the tables below are generated from the CSV by [tools/perf-charts/qwen4_perf_charts.py](tools/perf-charts/qwen4_perf_charts.py). Its `--check` mode re-matches all 20 rows against their raw lines: the 15 logged rows on every value, and the 5 Strata rows on their displayed values.
 
+**Re-measuring.** `python tools/perf-charts/bench_server.py --kv q4,q5,q8` starts your `run-server` script once per KV cache type (with context checkpoints and prompt caching off), sends the five prompts and updates the CSV; a server that already runs on `--host`/`--port` (default localhost:8090) is used as it is. Then run the chart script again. The charts show the q8_0 rows. New rows are measured with a clean prefill, so their prefill speed is not directly comparable with the older hand-logged rows, which kept the server's default checkpoints.
+
 | Group | Workload | Mainline Q4 | This build Q4 | This build Q8 | Strata ultra |
 |---|---|---|---|---|---|
 | <500 tokens | One-sentence prompt: explain the DFS algorithm | M4 (11 tokens) | P1 (360 tokens) | P8-1 (360 tokens) | S1 (232 tokens) |
