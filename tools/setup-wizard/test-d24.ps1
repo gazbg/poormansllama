@@ -70,6 +70,13 @@ Case 'qwen38' 'q5k_xl' '8g' '262k' 'none'
 # an unknown model never gets a profile
 Case 'nosuch' 'q4k_m' '8g' '262k' 'none'
 
+# D42: R11 asks for q5_0; a release build without the q5 kernels takes q8_0
+$r11 = (RecipeFor 'qwen4' 'full' '262k' 'q4k_xl').Flags
+Check 'R11: q5_0 KV cache (D42)' ($r11 -match '-ctk q5_0 -ctv q5_0')
+Check 'release without q5 kernels: q8_0' ((Convert-ReleaseKv -Flags $r11 -Fallback $true) -match '-ctk q8_0 -ctv q8_0')
+Check 'built from source: q5_0 kept' ((Convert-ReleaseKv -Flags $r11 -Fallback $false) -eq $r11)
+Check 'release fallback: draft cache too' ((Convert-ReleaseKv -Flags '-ctkd q5_0 -ctvd q5_1' -Fallback $true) -eq '-ctkd q8_0 -ctvd q8_0')
+
 Write-Host ''
 if ($fail -gt 0) { Write-Host "D24 PS: $fail of $total check(s) FAILED" -ForegroundColor Red; exit 1 }
 Write-Host "D24 PS: all $total checks passed"

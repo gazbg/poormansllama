@@ -100,6 +100,7 @@ check 'R10 two cards: short-turn flags'         yes "$(has "$two" '--lm-prefill-
 check 'R10 two cards: auto is not rewritten'    no  "$(has "$two" '--lm-prefill-prearm always')"
 check 'R10 Pascal: no int8 attention added'     no  "$(has "$one$two" '--lm-prefill-attn-int8')"
 check 'R10: warning thresholds added'           yes "$(has "$one" '--hybrid-moe-slow-ms 10000 --hybrid-moe-lean-stall-ms 10000')"
+check 'R11: q5_0 KV cache (D42)'                yes "$(has "$(flags qwen4 full 1 8.9)" '-ctk q5_0 -ctv q5_0')"
 check 'R11: no prearm added'                    no  "$(has "$(flags qwen4 full 1 8.9)" '--lm-prefill-prearm')"
 check 'R7 two cards: unchanged by Qwen4 rule'   yes "$(has "$(flags qwen36 8g 2 6.1)" '--lm-prefill-ckpt-chunk 24')"
 check 'R7: D22 still sets prearm always'        yes "$(has "$(flags qwen36 8g 2 6.1)" '--lm-prefill-prearm always')"

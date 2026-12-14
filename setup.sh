@@ -341,10 +341,10 @@ recipe_exact() {
     # wizard offers, so every offered quant takes the same row and the note says what was measured.
     if [ "$m" = qwen4 ] && [ "$v" = full ] && [ "$c" = 262k ] && qwen4_quant "$q"; then
         R_ID=R11; R_BIND=0.0.0.0; R_AS_MEASURED=1
-        R_FLAGS='-c 262144 -np 1 -ctk q8_0 -ctv q8_0 --hybrid-moe -fitt 32 --lm-prefill'
+        R_FLAGS='-c 262144 -np 1 -ctk q5_0 -ctv q5_0 --hybrid-moe -fitt 32 --lm-prefill'
         R_DEVICE=auto
         R_MEASURED='10-turn agent replay 46.3 s in all, tool results of 0.5k to 20k tokens (2026-12-07, RTX 5090 Laptop 24 GiB, Windows, UD-Q8_K_XL)'
-        R_NOTE='measured on UD-Q8_K_XL, Windows; the Q4 and IQ4 builds use this row without a measurement of their own; Linux with a large card is not measured; decode reads only the keys Qwen4 selects from the q8_0 cache in builds of 2026-12-14 or later, not the pml-b274 download (+14% at 100k, +26% at 200k tokens on UD-Q4_K_XL, RTX 5090 Laptop; LLAMA_FATTN_DECODE_SPARSE=0 turns it off)'
+        R_NOTE='measured on UD-Q8_K_XL, Windows; the Q4 and IQ4 builds use this row without a measurement of their own; Linux with a large card is not measured; the KV cache is q5_0 (owner decision 2026-12-14; the replay above ran with q8_0; on UD-Q4_K_XL q5_0 has the same speed and a next-token KL against f16 of 0.0142 nats against 0.0109 for q8_0; -ctk q8_0 -ctv q8_0 goes back; with the pml-b274 download the wizard writes q8_0, that build has no q5 kernels); in builds of 2026-12-14 or later decode reads only the keys Qwen4 selects from the cache (+14% at 100k, +26% at 200k tokens with q8_0, RTX 5090 Laptop; LLAMA_FATTN_DECODE_SPARSE=0 turns it off)'
         return 0
     fi
     if [ "$m" = qwen4 ] && [ "$v" = 8g ] && [ "$c" = 262k ] && qwen4_quant "$q"; then
