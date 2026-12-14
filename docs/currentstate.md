@@ -49,6 +49,14 @@ risk tail.
 * Measured: QSA selection at 200k costs 1.53 ms/token in two kernels (pool gather 78 us/layer, one-block mask compaction 74 us/layer); each small turn regrows the expert cache for 0.76 s.
 * Rejected: Qwen4 MTP (refused with `--lm-prefill`; without it code -30%, acceptance 31-48%), `--backend-sampling` (prefill halves). Open: the ~1.0 ms host gap per decode token.
 
+## 2026-12-14 (release pml-b274 published; download and GPU smoke check)
+
+- Published: tag `pml-b274` and a GitHub release with the Windows x64 CUDA 12.3 zip (engine `0b122af1`, tag commit `ac7ef14d`). Procedure: `docs/RELEASE.md`; notes: `docs/release/pml-b274.md`.
+- Wizard: `setup.ps1` asks release or compile first, then the VRAM target (also `setup.sh`); Qwen4 `UD-Q8_K_XL` added, `UD-Q4_K_XL` is the Qwen4 default, `8g` offers no Q8 build.
+- Download test: both zips fetched from their public links, SHA-256 verified, 22 installed files match the zip entries; a second run downloads nothing.
+- GPU smoke (RTX 5090 Laptop, driver 621.01, recipe R11, Qwen4 UD-Q4_K_XL, CUDA 12.4 runtime): `b274-0b122af1`, two prompts answered correctly (39 and 12,434 tokens). First start / second start: ready 63 / 9 s, short request 39 / 0.8 s, long prompt 34 / 4.5 s (first-use PTX kernel compile). Timings indicative: an idle `ChatGPT.exe` context was present (`-AllowBusy`).
+- Not done: semantic and performance gates, image input, Pascal, other models, `setup.sh` on Linux. Qwen4 has no 16g recipe row.
+
 ## 2026-12-10 (setup wizard D28: default cap raised from 16000 to 65536 new tokens per response)
 
 **Asked.** Owner: increase the max tokens returned per request to 65536, in the setup. The concern was an agent's context compaction (a 200k context summarised to tens of thousands of tokens) being cut off by the 16000 default.
