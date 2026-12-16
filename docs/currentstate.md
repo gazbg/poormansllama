@@ -25,6 +25,15 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-16 (setup: q5_0 K/V by default; MoE rows keep their experts across a pass)
+
+* SDD D43 (owner request): every recipe row except R3, the MTP draft caches and `run-server-qwen4.sh` write q5_0 K/V. R3 keeps q4_0.
+* SDD D44 (owner request): `--hybrid-moe-prefill-free-all` removed from R5, R6, R7, R9, R10 and `run-server-qwen4.sh`; two-card R10 prepares the pass `always`. `--lm-prefill-slots` stays: no prefill mode is slot-free. The expert pool holds the two-bank window only for a hybrid model whose layers all have one expert shape (Qwen4 UD-Q4_K_XL has 3, Apex Q5_K_S and flint UD-Q5_K_XL 2).
+* q5_0 against q8_0, RTX 5090 Laptop, one session per arm, two runs per point, 200 decode tokens (smoke checks, not arm results): prefill within 1.1%. Decode tok/s at ~20k / ~100k: Apex R9 59.3 to 59.4 / 50.3 to 44.3; Qwen3.8 R1 9.0 to 8.9 / 7.9 to 7.1; R2 5.9 to 5.9 / 5.2 to 5.0; flint R4 88.6 to 83.7 / 53.1 to 44.4. K/V at 262k with the draft cache: Apex 2992 to 1936 MiB, Qwen3.8 9248 to 5984, flint 3910 to 2530. No errors, declines or K/V on the CPU. MTP acceptance at 100k fell (Apex 0.36 to 0.26, R1 0.75 to 0.66); an Apex arm with a q8_0 draft cache gave 0.27 and 0.44 on two runs: cause not settled.
+* Free-all, Qwen4 UD-Q4_K_XL with R10-shaped flags and `-fitt 16000` (an 8 GiB-like budget), `tools/pascal/pool_ab.py`, A B B A: without and with free-all 27.40 s and 27.32 s over 8 multi-turn requests, identical tokens, no declines. The cache shrank to 2 slots per layer before the passes without free-all too.
+* Free-all, Apex with R9 flags on the full 24 GiB card, same harness, A B B A: without free-all 26.8 s, with it 42.1 s over 8 multi-turn requests (prompt 12.4 against 20.9 s, generation 14.2 against 20.9 s), identical tokens and MTP acceptance, no declines. Without free-all the cache shrinks 221 to 174 slots for a pass; with it the whole cache is refilled after every pass.
+* Not measured: the two-card GTX 1070 box with these flags; R5 to R7 on their own cards; Qwen3.6-35B files (none on this machine; Apex stands in).
+
 ## 2026-12-14 (server benchmark script for the chart CSV)
 
 * New `tools/perf-charts/bench_server.py`: five prompts per KV type against a llama-server it starts from `run-server.ps1` (checkpoints and prompt cache off, prearm always) or one that already runs; median of `--runs` (default 2) into `docs/benchmarks/<model>-runs.csv`. `qwen4_perf_charts.py` reads and checks those rows; existing charts unchanged (20/20 rows still match).

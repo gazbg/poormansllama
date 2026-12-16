@@ -265,14 +265,14 @@ recipe_exact() {
     local m="$1" v="$2" c="$3" q="$4"
     if [ "$m" = qwen38 ] && [ "$v" = full ] && [ "$c" = 262k ] && [ "$q" = q4k_m ]; then
         R_ID=R1; R_BIND=127.0.0.1
-        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 -t 16 --no-warmup --lm-prefill-host-layers 0-37 --lm-decode-stream dynamic --lm-decode-slots 2 --lm-prefill --spec-type draft-mtp --spec-draft-p-min 0.6 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 -lv 4'
+        R_FLAGS='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 -t 16 --no-warmup --lm-prefill-host-layers 0-37 --lm-decode-stream dynamic --lm-decode-slots 2 --lm-prefill --spec-type draft-mtp --spec-draft-p-min 0.6 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q5_0 -ctvd q5_0 -lv 4'
         R_MEASURED='PP 1093.25 t/s, TG 14.95 t/s (owner 2026-10-29, RTX 5090 24 GiB)'
         R_ENV='LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1'
         return 0
     fi
     if [ "$m" = qwen38 ] && [ "$v" = 16g ] && [ "$c" = 262k ] && [ "$q" = q4k_m ]; then
         R_ID=R2; R_BIND=127.0.0.1
-        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 -t 16 --no-warmup --lm-prefill-host-layers 0-63 --lm-decode-stream dynamic --lm-decode-slots 2 --lm-prefill --spec-type draft-mtp --spec-draft-p-min 0.6 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 -lv 4'
+        R_FLAGS='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 -t 16 --no-warmup --lm-prefill-host-layers 0-63 --lm-decode-stream dynamic --lm-decode-slots 2 --lm-prefill --spec-type draft-mtp --spec-draft-p-min 0.6 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q5_0 -ctvd q5_0 -lv 4'
         R_MEASURED='PP 1007.87 t/s, TG 9.96 t/s (owner 2026-10-29, RTX 5090 24 GiB)'
         R_ENV='LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1'
         return 0
@@ -287,14 +287,14 @@ recipe_exact() {
     fi
     if [ "$m" = flint ] && [ "$v" = full ] && [ "$c" = 262k ] && [ "$q" = q5k_xl ]; then
         R_ID=R4; R_BIND=0.0.0.0
-        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 262000 -ub 2048 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --lm-prefill-copy-piece 64'
+        R_FLAGS='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 262000 -ub 2048 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --lm-prefill-copy-piece 64'
         R_MEASURED='PP 2422.94 t/s, TG 53.80 t/s (owner 2026-11-02, RTX 5090 24 GiB)'
         R_ENV='LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1'
         return 0
     fi
     if [ "$m" = qwen36 ] && [ "$v" = full ] && [ "$c" = 262k ] && [ "$q" = q8k_xl ]; then
         R_ID=R5; R_BIND=0.0.0.0
-        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 65536 --lm-prefill-ubatch 2048 --lm-prefill-segment 65536 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --hybrid-moe-prefill-free-all --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 --mtp-draft-vocab 32768 --lm-prefill-fuse --no-warmup'
+        R_FLAGS='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 65536 --lm-prefill-ubatch 2048 --lm-prefill-segment 65536 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q5_0 -ctvd q5_0 --mtp-draft-vocab 32768 --lm-prefill-fuse --no-warmup'
         R_DEVICE=auto
         R_MEASURED='PP 3600 t/s @50k, 2350 t/s @200k; TG 77 t/s @50k, 66 t/s @200k (owner, GTX 5090 Laptop, Windows)'
         R_ENV='LLAMA_FATTN_GQA8_MAXROWS=4 LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1 LLAMA_FATTN_TILE_Q8QK=1'
@@ -303,7 +303,7 @@ recipe_exact() {
     fi
     if [ "$m" = qwen36 ] && [ "$v" = 16g ] && [ "$c" = 262k ] && [ "$q" = q8k_xl ]; then
         R_ID=R6; R_BIND=0.0.0.0
-        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 8 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 --lm-prefill-ubatch 2048 --lm-prefill-segment 32768 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --hybrid-moe-prefill-free-all --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 --mtp-draft-vocab 32768 --lm-prefill-fuse'
+        R_FLAGS='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe -fitt 8 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 --lm-prefill-ubatch 2048 --lm-prefill-segment 32768 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q5_0 -ctvd q5_0 --mtp-draft-vocab 32768 --lm-prefill-fuse'
         R_DEVICE=auto
         R_MEASURED='PP 2000 t/s, TG 51 t/s @200k (owner, GTX 5090 Laptop, Windows)'
         R_ENV='LLAMA_FATTN_GQA8_MAXROWS=4 LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1 LLAMA_FATTN_TILE_Q8QK=1'
@@ -312,7 +312,7 @@ recipe_exact() {
     fi
     if [ "$m" = qwen36 ] && [ "$v" = 8g ] && [ "$c" = 262k ] && [ "$q" = q4k_m ]; then
         R_ID=R7; R_BIND=0.0.0.0
-        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 -ub 512 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 2 -lv 4 --hybrid-moe-prefill-free-all --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched'
+        R_FLAGS='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 -ub 512 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 2 -lv 4 --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched'
         R_DEVICE=auto
         R_MEASURED='PP 590 t/s, TG 33 t/s @20k (owner, GTX 1070 8 GiB, Windows)'
         R_ENV='LLAMA_FATTN_GQA8_MAXROWS=4 LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1 LLAMA_FATTN_TILE_Q8QK=1'
@@ -321,7 +321,7 @@ recipe_exact() {
     fi
     if [ "$m" = qwen36 ] && [ "$v" = 16g ] && [ "$c" = 262k ] && [ "$q" = q4k_m ]; then
         R_ID=R8; R_BIND=127.0.0.1
-        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe --lm-prefill --lm-prefill-canonical --lm-prefill-fuse --lm-prefill-prearm auto --lm-prefill-ubatch 2048 --lm-prefill-segment 32768 -b 32768 --hybrid-moe-prefill-ubatch 0 -fitt 16000 --ctx-checkpoints 32'
+        R_FLAGS='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe --lm-prefill --lm-prefill-canonical --lm-prefill-fuse --lm-prefill-prearm auto --lm-prefill-ubatch 2048 --lm-prefill-segment 32768 -b 32768 --hybrid-moe-prefill-ubatch 0 -fitt 16000 --ctx-checkpoints 32'
         R_MEASURED='G42 canonical: TG 3.0-3.7x stock, PP 3.65-4.11x stock (docs/guide/USAGE.md, build s53)'
         R_ENV='LLAMA_FATTN_GQA8=1 LLAMA_CUDA_INPUT_BATCH=1'
         R_NOTE='measured on Qwen3.6-35B-A3B-MTP-UD-Q4_K_S; the wizard offers the closest HF file, Q4_K_M (SDD D13). Kept as R8 (the former R6)'
@@ -331,7 +331,7 @@ recipe_exact() {
     # repo on 2026-11-09 with Apex-35B-V1.0-Q5_K_S.gguf, a file the wizard does not offer. No row env.
     if [ "$m" = apex35 ] && [ "$v" = full ] && [ "$c" = 262k ] && [ "$q" = q5k_m ]; then
         R_ID=R9; R_BIND=0.0.0.0
-        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 65536 --lm-prefill-ubatch 2048 --lm-prefill-segment 65536 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --hybrid-moe-prefill-free-all --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 --mtp-draft-vocab 32768 --lm-prefill-fuse --no-warmup'
+        R_FLAGS='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 65536 --lm-prefill-ubatch 2048 --lm-prefill-segment 65536 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q5_0 -ctvd q5_0 --mtp-draft-vocab 32768 --lm-prefill-fuse --no-warmup'
         R_DEVICE=auto
         R_MEASURED='TG ~100-110 tok/s (600-token greedy reply), PP ~3,900 t/s on a 20.7k-token prompt (2026-11-09, RTX 5090 Laptop 24 GiB, Windows, on Apex-35B-V1.0-Q5_K_S.gguf)'
         R_NOTE='measured on Apex-35B-V1.0-Q5_K_S.gguf, NOT on the offered Q5_K_M (same architecture qwen35moe, 41 blocks with 1 MTP layer; the offered file carries the blk.40.nextn tensors, GGUF header read 2026-11-09). Windows only, one MoE family'
@@ -349,7 +349,7 @@ recipe_exact() {
     fi
     if [ "$m" = qwen4 ] && [ "$v" = 8g ] && [ "$c" = 262k ] && qwen4_quant "$q"; then
         R_ID=R10; R_BIND=0.0.0.0; R_AS_MEASURED=1
-        R_FLAGS='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched --lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always --fattn-head-tile -b 32768 -ub 512 -lv 4'
+        R_FLAGS='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched --lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always --fattn-head-tile -b 32768 -ub 512 -lv 4'
         R_DEVICE=auto
         R_ENV='LLAMA_FATTN_PASCAL_SPARSE=1'
         R_MEASURED='a 200k-token prompt read at 490 t/s on one card without smaller batches (UD-Q4_K_M); decode 23 t/s up to 100k and 15 t/s past 200k (UD-Q3_K_XL, f32 slab) (2026-12-08, GTX 1070 8 GiB, Linux)'
@@ -365,10 +365,10 @@ qwen4_quant() { case "$1" in q4k_m|q4k_xl|iq4_xs|q8k_xl) return 0 ;; esac; retur
 multi_card_row() { case "$1" in R7|R10) return 0 ;; esac; return 1; }
 
 # SDD D36: with two or more cards R10 takes the short-turn flags that were measured with two instances (a layer-major pass
-# from 400 new tokens, a 4-token tail batch, the pass prepared only when the last requests used it). Edits R_FLAGS.
+# from 400 new tokens, a 4-token tail batch). The pass is prepared after every request, as in every MoE row (SDD D44). Edits R_FLAGS.
 card_count_flags() {
     [ "$R_ID" = R10 ] && [ "${GPU_COUNT:-1}" -ge 2 ] || return 0
-    R_FLAGS="${R_FLAGS/--lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always/--lm-prefill-min 400 --lm-prefill-ckpt-chunk 4 --lm-prefill-prearm auto}"
+    R_FLAGS="${R_FLAGS/--lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always/--lm-prefill-min 400 --lm-prefill-ckpt-chunk 4 --lm-prefill-prearm always}"
 }
 
 # recipe_for MODEL VRAM CTX [QUANT] -> recipe_exact, else the model's default-quant
@@ -1470,6 +1470,13 @@ emit_run_script() {
         echo "# Wizard: $gs  |  regenerate: ./setup.sh"
         [ -n "$note" ] && echo "$note"
         [ -n "$secnote" ] && echo "$secnote"
+        case "$R_ID" in
+        R5|R6|R7|R9|R10) echo "# The measured command of this recipe had --hybrid-moe-prefill-free-all (a pass threw the expert cache away); the wizard removed it, so experts on the card are kept and reused, and the pass is prepared after every request (SDD D44). Add the flag to go back." ;;
+    esac
+    case "$R_ID: ${R_FLAGS_OUT:-$R_FLAGS} " in
+            R11:*) ;;
+            *' -ctk q5_0 '*) echo "# KV cache: q5_0, the wizard default (SDD D43). The speeds in this recipe's measured line were taken with q8_0; to go back, replace q5_0 with q8_0 in the command below." ;;
+        esac
         case " ${R_FLAGS_OUT:-$R_FLAGS} " in
             *' --hybrid-moe-pool '*) echo '# --hybrid-moe-pool was added by the wizard (SDD D39); the measured command of this recipe did not have it. Delete it from the command below to go back to expert copies per pass.' ;;
         esac
