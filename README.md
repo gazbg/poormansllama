@@ -118,7 +118,7 @@ Limits:
 
 Measured single runs of prompt processing (PP) and token generation (TG) for three engine setups: this build at two quantizations (UD Q4 K XL and UD Q8 K XL), mainline llama.cpp (UD Q4 K XL), and Strata ultra (quant not stated). One run per point, no repeats. Runs are grouped by workload, so each group compares one task across setups. The ratios and charts are arithmetic on those runs and are **uncertified**: there is no pre-registered contract, no repeats, and the launch flags and prompt text were not recorded (see caveats).
 
-**Source of the charts.** The raw benchmark text is [docs/benchmarks/qwen4-benchmark-llm.txt](docs/benchmarks/qwen4-benchmark-llm.txt), copied unchanged. [docs/benchmarks/qwen4-runs.csv](docs/benchmarks/qwen4-runs.csv) has one row per run, copied from that text, with the raw line numbers in `source_lines`. The charts and the tables below are generated from the CSV by [tools/perf-charts/qwen4_perf_charts.py](tools/perf-charts/qwen4_perf_charts.py). Its `--check` mode re-matches all 20 rows against their raw lines: the 15 logged rows on every value, and the 5 Strata rows on their displayed values.
+**Source of the charts.** The raw benchmark text is [docs/benchmarks/qwen4-benchmark-llm.txt](docs/benchmarks/qwen4-benchmark-llm.txt), copied unchanged. [docs/benchmarks/qwen4-runs.csv](docs/benchmarks/qwen4-runs.csv) has one row per run; the RTX 5090 and Strata rows are copied from that text, with the raw line numbers in `source_lines`. The charts and the tables below are generated from the CSV by [tools/perf-charts/qwen4_perf_charts.py](tools/perf-charts/qwen4_perf_charts.py). Its `--check` mode re-matches all 35 rows against their raw lines: the 15 logged RTX 5090 rows on every value, the 5 Strata rows on their displayed values, and the 15 [GTX 1070 rows](#qwen-4-on-one-gtx-1070-linux) against their raw records.
 
 **Re-measuring.** `python tools/perf-charts/bench_server.py --kv q4,q5,q8` starts your `run-server` script once per KV cache type (with context checkpoints and prompt caching off), sends the five prompts (files in [tools/perf-charts/prompts/](tools/perf-charts/prompts/)) and updates the CSV; a server that already runs on `--host`/`--port` (default localhost:8090) is used as it is. Then run the chart script again. The charts show the q8_0 rows. New rows are measured with a clean prefill, so their prefill speed is not directly comparable with the older hand-logged rows, which kept the server's default checkpoints.
 
@@ -171,7 +171,7 @@ An earlier version of this section listed UD Q8_K_XL for every run. The logs sho
 
 ### Source table
 
-Every row of [docs/benchmarks/qwen4-runs.csv](docs/benchmarks/qwen4-runs.csv), including the one Q8 run that is not charted. Times: mainline and this build are the logged milliseconds divided by 1,000; Strata times are as displayed by its timer (whole seconds). One measured run per row. `Charted` marks the points in the charts. Strata's totals were not given.
+Every RTX 5090 and Strata row of [docs/benchmarks/qwen4-runs.csv](docs/benchmarks/qwen4-runs.csv), including the one Q8 run that is not charted. Times: mainline and this build are the logged milliseconds divided by 1,000; Strata times are as displayed by its timer (whole seconds). One measured run per row. `Charted` marks the points in the charts. Strata's totals were not given.
 
 | Run | Group | Engine | Quant | Prompt tok | PP time (s) | PP tok/s | Gen tok | TG time (s) | TG tok/s | Total time (s) | Total tok | Charted |
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -248,6 +248,27 @@ Measured in these single runs only:
 - **No general claim.** These ratios describe these runs on this setup. They do not show a speedup or a quantization effect for other prompts, models, cards or launch flags.
 
 To turn these into certified numbers, the runs need a pre-registered contract, repeated runs under [tools/with-gpu-lock.ps1](tools/with-gpu-lock.ps1), and recorded commands, flags, prompt text, model file identity and, for Strata, its quant, build and hardware.
+
+## Qwen 4 on one GTX 1070 (Linux)
+
+This build, UD Q4 K XL (`Qwen4-35B-A3B-UD-Q4_K_XL`), three K/V cache types, 262,144 context, build `b775-cf046d4b`, 2026-12-14. Measured with [tools/perf-charts/bench_server.py](tools/perf-charts/bench_server.py): **one run per point**, uncertified. Each request was served by one GTX 1070 (8 GB); the hardware is as stated by the owner, and the server ran `--gpu-instances 2` on a two-card machine. These rows are **not** comparable with the RTX 5090 rows above and are not in the charts: other card, clean prefill (`--ctx-checkpoints 0 --cache-ram 0 --no-cache-prompt`) and, for the shortest group, another prompt.
+
+| Group | Prompt tok | PP q4_0 | PP q5_0 | PP q8_0 | TG q4_0 | TG q5_0 | TG q8_0 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| <500 | 24 | 45.13 | 46.04 | 46.86 | 28.47 | 29.28 | 28.73 |
+| ~20k | 20,745 | 569.69 | 563.90 | 573.65 | 18.94 | 27.86 | 27.51 |
+| ~50k | 51,864 | 578.18 | 489.08 | 558.24 | 13.90 | 28.25 | 27.55 |
+| ~100k | 99,824 | 562.32 | 559.18 | 561.82 | 9.28 | 26.61 | 25.80 |
+| ~200k | 197,638 | 515.82 | 519.32 | 498.94 | 5.45 | 23.63 | 22.26 |
+
+PP = prompt processing, TG = token generation, both in tokens per second.
+
+- **`q4_0` K/V decodes much slower as the context grows** (28.5 to 5.5 tok/s); `q5_0` and `q8_0` stay between 22 and 29. The likely cause, not profiled: the packed decode attention kernel takes `q8_0` and `q5_0` K/V only, not `q4_0`.
+- **The 24-token prefill figure is fixed overhead**, not a throughput.
+- **`q5_0` prefill at ~50k (489 tok/s) is below its neighbours**; one run, not explained.
+- Generated lengths differ between K/V types (669 to 7,830 tokens), and output quality was not checked.
+
+Raw records, with the full server flags, one line per prompt: [docs/benchmarks/raw/](docs/benchmarks/raw/). The rows are in [docs/benchmarks/qwen4-runs.csv](docs/benchmarks/qwen4-runs.csv) under engine `this build GTX 1070`. To measure again on that machine, pass the same name (`--engine "this build GTX 1070"`): with the default name `bench_server.py` **replaces** the RTX 5090 `this build` `q8_0` rows in the CSV.
 
 ## Repository layout
 
