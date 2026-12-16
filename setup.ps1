@@ -326,11 +326,11 @@ $script:MODELS = @(
 # the host/port the wizard re-asks (defaults keep the row's own values).
 $script:RECIPES = @(
     [pscustomobject]@{ Id='R1'; Model='qwen38'; Vram='full'; Ctx='262k'; Quant='q4k_m'
-        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 -t 16 --no-warmup --lm-prefill-host-layers 0-37 --lm-decode-stream dynamic --lm-decode-slots 2 --lm-prefill --spec-type draft-mtp --spec-draft-p-min 0.6 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 -lv 4'
+        Flags='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 -t 16 --no-warmup --lm-prefill-host-layers 0-37 --lm-decode-stream dynamic --lm-decode-slots 2 --lm-prefill --spec-type draft-mtp --spec-draft-p-min 0.6 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q5_0 -ctvd q5_0 -lv 4'
         Bind='127.0.0.1'; Measured='PP 1093.25 t/s, TG 14.95 t/s (owner 2026-10-29, RTX 5090 24 GiB)'
         Env=@{ 'LLAMA_FATTN_GQA8' = '1'; 'LLAMA_CUDA_INPUT_BATCH' = '1' } },
     [pscustomobject]@{ Id='R2'; Model='qwen38'; Vram='16g'; Ctx='262k'; Quant='q4k_m'
-        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 -t 16 --no-warmup --lm-prefill-host-layers 0-63 --lm-decode-stream dynamic --lm-decode-slots 2 --lm-prefill --spec-type draft-mtp --spec-draft-p-min 0.6 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 -lv 4'
+        Flags='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 -t 16 --no-warmup --lm-prefill-host-layers 0-63 --lm-decode-stream dynamic --lm-decode-slots 2 --lm-prefill --spec-type draft-mtp --spec-draft-p-min 0.6 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q5_0 -ctvd q5_0 -lv 4'
         Bind='127.0.0.1'; Measured='PP 1007.87 t/s, TG 9.96 t/s (owner 2026-10-29, RTX 5090 24 GiB)'
         Env=@{ 'LLAMA_FATTN_GQA8' = '1'; 'LLAMA_CUDA_INPUT_BATCH' = '1' } },
     [pscustomobject]@{ Id='R3'; Model='qwen38'; Vram='8g'; Ctx='128k'; Quant='q4k_m'
@@ -339,26 +339,26 @@ $script:RECIPES = @(
         Env=@{ 'LLAMA_FATTN_GQA8' = '1'; 'LLAMA_CUDA_INPUT_BATCH' = '1' }
         Note='--lm-prefill-bf16 was added later (D38) and is not measured on this row. On a card of compute capability 6.1 or lower the wizard also adds int8 attention, and an earlier check on dense Qwen3.8 found that this pair changed one of 8 greedy continuations: remove --lm-prefill-bf16 if answers look off' },
     [pscustomobject]@{ Id='R4'; Model='flint'; Vram='full'; Ctx='262k'; Quant='q5k_xl'
-        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 262000 -ub 2048 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --lm-prefill-copy-piece 64'
+        Flags='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 262000 -ub 2048 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --lm-prefill-copy-piece 64'
         Bind='0.0.0.0'; Measured='PP 2422.94 t/s, TG 53.80 t/s (owner 2026-11-02, RTX 5090 24 GiB)'
         Env=@{ 'LLAMA_FATTN_GQA8' = '1'; 'LLAMA_CUDA_INPUT_BATCH' = '1' } },
     [pscustomobject]@{ Id='R5'; Model='qwen36'; Vram='full'; Ctx='262k'; Quant='q8k_xl'
-        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 65536 --lm-prefill-ubatch 2048 --lm-prefill-segment 65536 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --hybrid-moe-prefill-free-all --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 --mtp-draft-vocab 32768 --lm-prefill-fuse --no-warmup'
+        Flags='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 65536 --lm-prefill-ubatch 2048 --lm-prefill-segment 65536 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q5_0 -ctvd q5_0 --mtp-draft-vocab 32768 --lm-prefill-fuse --no-warmup'
         Device='auto'; Bind='0.0.0.0'; Measured='PP 3600 t/s @50k, 2350 t/s @200k; TG 77 t/s @50k, 66 t/s @200k (owner, GTX 5090 Laptop, Windows)'
         Env=@{ 'LLAMA_FATTN_GQA8_MAXROWS' = '4'; 'LLAMA_FATTN_GQA8' = '1'; 'LLAMA_CUDA_INPUT_BATCH' = '1'; 'LLAMA_FATTN_TILE_Q8QK' = '1' }
         Note='needs the MTP build of this quant (unsloth/Qwen3.6-35B-A3B-MTP-GGUF). Measured on Windows with one MoE model only; Linux and other models are not measured with these flags' },
     [pscustomobject]@{ Id='R6'; Model='qwen36'; Vram='16g'; Ctx='262k'; Quant='q8k_xl'
-        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 8 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 --lm-prefill-ubatch 2048 --lm-prefill-segment 32768 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --hybrid-moe-prefill-free-all --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 --mtp-draft-vocab 32768 --lm-prefill-fuse'
+        Flags='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe -fitt 8 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 --lm-prefill-ubatch 2048 --lm-prefill-segment 32768 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q5_0 -ctvd q5_0 --mtp-draft-vocab 32768 --lm-prefill-fuse'
         Device='auto'; Bind='0.0.0.0'; Measured='PP 2000 t/s, TG 51 t/s @200k (owner, GTX 5090 Laptop, Windows)'
         Env=@{ 'LLAMA_FATTN_GQA8_MAXROWS' = '4'; 'LLAMA_FATTN_GQA8' = '1'; 'LLAMA_CUDA_INPUT_BATCH' = '1'; 'LLAMA_FATTN_TILE_Q8QK' = '1' }
         Note='needs the MTP build of this quant (unsloth/Qwen3.6-35B-A3B-MTP-GGUF). Measured on Windows with one MoE model only; Linux and other models are not measured with these flags' },
     [pscustomobject]@{ Id='R7'; Model='qwen36'; Vram='8g'; Ctx='262k'; Quant='q4k_m'
-        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 -ub 512 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 2 -lv 4 --hybrid-moe-prefill-free-all --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched'
+        Flags='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 32768 -ub 512 --lm-prefill-ubatch 2048 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 2 -lv 4 --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched'
         Device='auto'; Bind='0.0.0.0'; Measured='PP 590 t/s, TG 33 t/s @20k (owner, GTX 1070 8 GiB, Windows)'
         Env=@{ 'LLAMA_FATTN_GQA8_MAXROWS' = '4'; 'LLAMA_FATTN_GQA8' = '1'; 'LLAMA_CUDA_INPUT_BATCH' = '1'; 'LLAMA_FATTN_TILE_Q8QK' = '1' }
         Note='measured at 20k context on an 8 GiB card, Windows, one MoE model only; the row is 262k context as the owner ran the command. --lm-prefill-free-sched was added to the owner command (D29): on an 8 GiB card the KV cache of a 160k+ token prompt leaves the layer-major pass too little room, and this lets it take back the 1 GiB compute buffer meanwhile (measured with two GTX 1070 instances, 2 x 262k prompts: prefill 2x; the single-card 262k run is not measured). --lm-prefill-bf16 was added later (D38); the speed figures are from before it' },
     [pscustomobject]@{ Id='R8'; Model='qwen36'; Vram='16g'; Ctx='262k'; Quant='q4k_m'
-        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe --lm-prefill --lm-prefill-canonical --lm-prefill-fuse --lm-prefill-prearm auto --lm-prefill-ubatch 2048 --lm-prefill-segment 32768 -b 32768 --hybrid-moe-prefill-ubatch 0 -fitt 16000 --ctx-checkpoints 32'
+        Flags='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe --lm-prefill --lm-prefill-canonical --lm-prefill-fuse --lm-prefill-prearm auto --lm-prefill-ubatch 2048 --lm-prefill-segment 32768 -b 32768 --hybrid-moe-prefill-ubatch 0 -fitt 16000 --ctx-checkpoints 32'
         Bind='127.0.0.1'; Measured='G42 canonical: TG 3.0-3.7x stock, PP 3.65-4.11x stock (docs/guide/USAGE.md, build s53)'
         Env=@{ 'LLAMA_FATTN_GQA8' = '1'; 'LLAMA_CUDA_INPUT_BATCH' = '1' }
         Note='measured on Qwen3.6-35B-A3B-MTP-UD-Q4_K_S; the wizard offers the closest HF file, Q4_K_M (SDD D13). Kept as R8 (the former R6)' },
@@ -366,7 +366,7 @@ $script:RECIPES = @(
     # repo on 2026-11-09 with Apex-35B-V1.0-Q5_K_S.gguf - a file the wizard does not offer. No row env:
     # the measured runs set none.
     [pscustomobject]@{ Id='R9'; Model='apex35'; Vram='full'; Ctx='262k'; Quant='q5k_m'
-        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 65536 --lm-prefill-ubatch 2048 --lm-prefill-segment 65536 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --hybrid-moe-prefill-free-all --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q8_0 -ctvd q8_0 --mtp-draft-vocab 32768 --lm-prefill-fuse --no-warmup'
+        Flags='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe -fitt 16 --lm-prefill --lm-prefill-ckpt-chunk 24 -b 65536 --lm-prefill-ubatch 2048 --lm-prefill-segment 65536 --hybrid-moe-prefill-ubatch 0 --lm-prefill-slots 3 -lv 4 --spec-type draft-mtp --spec-draft-p-min 0.1 --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-mtp-defer -ctkd q5_0 -ctvd q5_0 --mtp-draft-vocab 32768 --lm-prefill-fuse --no-warmup'
         Device='auto'; Bind='0.0.0.0'; Measured='TG ~100-110 tok/s (600-token greedy reply), PP ~3,900 t/s on a 20.7k-token prompt (2026-11-09, RTX 5090 Laptop 24 GiB, Windows, on Apex-35B-V1.0-Q5_K_S.gguf)'
         Note='measured on Apex-35B-V1.0-Q5_K_S.gguf, NOT on the offered Q5_K_M (same architecture qwen35moe, 41 blocks with 1 MTP layer; the offered file carries the blk.40.nextn tensors, GGUF header read 2026-11-09). Windows only, one MoE family' },
     # SDD D36: Qwen4-35B-A3B. Quant='any': the builds the two rows were measured on (UD-Q3_K_XL, UD-Q8_K_XL) are not the three
@@ -376,7 +376,7 @@ $script:RECIPES = @(
         Device='auto'; Bind='0.0.0.0'; Measured='10-turn agent replay 46.3 s in all, tool results of 0.5k to 20k tokens (2026-12-07, RTX 5090 Laptop 24 GiB, Windows, UD-Q8_K_XL)'
         Note='measured on UD-Q8_K_XL, Windows; the Q4 and IQ4 builds use this row without a measurement of their own; Linux with a large card is not measured; the KV cache is q5_0 (owner decision 2026-12-14; the replay above ran with q8_0; on UD-Q4_K_XL q5_0 has the same speed and a next-token KL against f16 of 0.0142 nats against 0.0109 for q8_0; -ctk q8_0 -ctv q8_0 goes back; with the pml-b274 download the wizard writes q8_0, that build has no q5 kernels); in builds of 2026-12-14 or later decode reads only the keys Qwen4 selects from the cache (+14% at 100k, +26% at 200k tokens with q8_0, RTX 5090 Laptop; LLAMA_FATTN_DECODE_SPARSE=0 turns it off)' },
     [pscustomobject]@{ Id='R10'; Model='qwen4'; Vram='8g'; Ctx='262k'; Quant='any'; AsMeasured=$true
-        Flags='-c 262144 -ctk q8_0 -ctv q8_0 -fa on -np 1 --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-prefill-free-all --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched --lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always --fattn-head-tile -b 32768 -ub 512 -lv 4'
+        Flags='-c 262144 -ctk q5_0 -ctv q5_0 -fa on -np 1 --hybrid-moe -fitt 16 --hybrid-moe-prefill-ubatch 0 --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched --lm-prefill-ckpt-chunk 24 --lm-prefill-prearm always --fattn-head-tile -b 32768 -ub 512 -lv 4'
         Device='auto'; Bind='0.0.0.0'; Measured='a 200k-token prompt read at 490 t/s on one card without smaller batches (UD-Q4_K_M); decode 23 t/s up to 100k and 15 t/s past 200k (UD-Q3_K_XL, f32 slab) (2026-12-08, GTX 1070 8 GiB, Linux)'
         Env=@{ 'LLAMA_FATTN_PASCAL_SPARSE' = '1' }
         Note='the 200k prefill was measured with the bf16 slab on UD-Q4_K_M on one card; decode and the two-card sessions on UD-Q3_K_XL (28.8 GiB) with the f32 slab; 30 GiB of system RAM, on Linux. Windows is not measured' }
@@ -1585,6 +1585,12 @@ function Emit-RunScript {
     $lines += "# Wizard: $script:GitShort  |  regenerate: .\\setup.ps1"
     if ($note)   { $lines += $note }
     if ($secNote) { $lines += $secNote }
+    if ($r.Id -in 'R5','R6','R7','R9','R10') {
+        $lines += '# The measured command of this recipe had --hybrid-moe-prefill-free-all (a pass threw the expert cache away); the wizard removed it, so experts on the card are kept and reused, and the pass is prepared after every request (SDD D44). Add the flag to go back.'
+    }
+    if ($r.Id -ne 'R11' -and $script:RowFlags.Flags -match '-ctk q5_0') {
+        $lines += '# KV cache: q5_0, the wizard default (SDD D43). The speeds in this recipe''s measured line were taken with q8_0; to go back, replace q5_0 with q8_0 in the command below.'
+    }
     if (@($script:RowFlags.Flags -split '\s+') -contains '--hybrid-moe-pool') {
         $lines += '# --hybrid-moe-pool was added by the wizard (SDD D39); the measured command of this recipe did not have it. Delete it from the command below to go back to expert copies per pass.'
     }

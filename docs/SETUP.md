@@ -163,6 +163,14 @@ prints the owner's own run of that model through R7 (table above). `full` and `1
 per-model rows. 8g + 128k is still refused for a MoE model (R7 exists at 262k
 only); dense models keep R3.
 
+**KV cache: q5_0 (D43).** Every row except R3 writes a q5_0 K/V cache (`-ctk q5_0 -ctv q5_0`, and
+`-ctkd` / `-ctvd` on the MTP rows). q5_0 takes about two thirds of the memory of q8_0. The speeds in
+the table above were measured with q8_0 (R11: see its row). R3 keeps q4_0, which is smaller still.
+The prebuilt pml-b274 download has no q5 kernels, so the wizard writes q8_0 there. To go back, replace
+`q5_0` with `q8_0` in the generated command.
+
+**Experts stay on the card (D44).** No MoE row passes `--hybrid-moe-prefill-free-all` any more: a layer-major pass shrinks the expert cache only by what it needs and copies the experts it keeps card to card. On a 24 GiB card this took an 8-request multi-turn test with Apex-35B from 42 s to 27 s. Every MoE row prepares the pass after each request (`--lm-prefill-prearm always`). `--lm-prefill-slots` stays: a pass needs a window that holds two layers' experts while it runs. With `--hybrid-moe-pool` the pool provides that window only when all layers of the file have the same expert shape; UD quants such as Qwen4's have three, so the window stays separate there.
+
 Full flag text per row: the recipe tables in `setup.ps1` / `setup.sh` and
 [docs/setup-wizard-sdd.md](setup-wizard-sdd.md) section 3.
 
@@ -249,7 +257,7 @@ The generated `run-server.ps1` / `run-server.sh` limits one response to 65536 ne
   emit rows whose flags the built binary does not know (`binary does not
   support row R4 flags: --lm-prefill-copy-piece …`). R1-R3, R8 work on
   `main`; R4-R7 need a build from a branch that contains the in-flight flags
-  (`--lm-prefill-copy-piece`, `--hybrid-moe-prefill-free-all`, the MTP and `--lm-prefill-fuse` flags).
+  (`--lm-prefill-copy-piece`, the MTP and `--lm-prefill-fuse` flags).
 - **VRAM warning on a big card** (e.g. choosing R7 on a 24 GiB card) — the row
   was measured on a smaller card with a keep-free margin; the wizard warns and
   proceeds. The `-fitt` value is MiB of VRAM the CUDA runtime must keep free.
@@ -295,7 +303,7 @@ No: the current `run-server.*` is moved to `run-server.last.*` first.
 
 On a machine with two or more NVIDIA cards, `setup.sh` (interactive) lists them with the memory that is free right now and marks the cards that have room for the chosen profile (96% of the card size the row was measured on: 7,864 MiB free for `8g`). Pick one number for one card (`--device CUDAn`, as before), or several numbers (`0 1`) or `all` for one server instance per card inside the one server process (`--gpu-instances N`; each card has its own context window, `-np` counts per instance). The same choice without the menu: `--gpus 0,1` (or `all`); `--device N` keeps meaning one card; a non-interactive run without either keeps the automatic single-card pick. For several cards the script also exports `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES=<the cards>`, so the numbers are the ones `nvidia-smi` shows.
 
-Several cards are offered for the 8g profiles (R7 and, for Qwen4, R10) only: those are the configurations measured with two GTX 1070. With two or more cards R10 also switches to the short-turn flags (`--lm-prefill-min 400 --lm-prefill-ckpt-chunk 4 --lm-prefill-prearm auto`). The server build must have `--gpu-instances` (pull request 34 of this repository); the wizard checks the row's flags against the built binary. `setup.ps1` (Windows) has no multi-card choice: the shared model mapping that the instances rely on is Linux-only for now.
+Several cards are offered for the 8g profiles (R7 and, for Qwen4, R10) only: those are the configurations measured with two GTX 1070. With two or more cards R10 also switches to the short-turn flags (`--lm-prefill-min 400 --lm-prefill-ckpt-chunk 4`). The server build must have `--gpu-instances` (pull request 34 of this repository); the wizard checks the row's flags against the built binary. `setup.ps1` (Windows) has no multi-card choice: the shared model mapping that the instances rely on is Linux-only for now.
 
 ## Web UI of the server
 
