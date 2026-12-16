@@ -268,7 +268,7 @@ PP = prompt processing, TG = token generation, both in tokens per second.
 - **`q5_0` prefill at ~50k (489 tok/s) is below its neighbours**; one run, not explained.
 - Generated lengths differ between K/V types (669 to 7,830 tokens), and output quality was not checked.
 
-Raw records, with the full server flags, one line per prompt: [docs/benchmarks/raw/](docs/benchmarks/raw/). The rows are in [docs/benchmarks/qwen4-runs.csv](docs/benchmarks/qwen4-runs.csv) under engine `this build GTX 1070`. To measure again on that machine, pass the same name (`--engine "this build GTX 1070"`): with the default name `bench_server.py` **replaces** the RTX 5090 `this build` rows in the CSV.
+Raw records, with the full server flags, one line per prompt: [docs/benchmarks/raw/](docs/benchmarks/raw/). The rows are in [docs/benchmarks/qwen4-runs.csv](docs/benchmarks/qwen4-runs.csv) under engine `this build GTX 1070`. To measure again on that machine, pass the same name (`--engine "this build GTX 1070"`): with the default name `bench_server.py` **replaces** the RTX 5090 `this build` `q8_0` rows in the CSV.
 
 ## Repository layout
 
