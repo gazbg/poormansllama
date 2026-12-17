@@ -1287,9 +1287,10 @@ gpu_parse_selection() {
     return 0
 }
 
-# the card part of the server command line: ' --gpu-instances N' for two or more chosen cards, else ' --device CUDAn'
+# the card part of the server command line: '--gpu-instances N' for two or more chosen cards; for one card '--device CUDA0',
+# because the script exports CUDA_VISIBLE_DEVICES=<card> (SDD D45) and the one visible card is CUDA0 inside the process
 gpu_run_flags() {
-    if [ "${GPU_COUNT:-1}" -ge 2 ]; then echo "--gpu-instances $GPU_COUNT"; else echo "--device CUDA$(resolve_gpu_index "$VRAM")"; fi
+    if [ "${GPU_COUNT:-1}" -ge 2 ]; then echo "--gpu-instances $GPU_COUNT"; else echo "--device CUDA0"; fi
 }
 
 # select_gpus VRAM: for a row that pins a card (R_DEVICE). --gpus wins, then --device; with 2+ cards in the machine and an
@@ -1453,7 +1454,8 @@ emit_run_script() {
     [ -z "$PORT" ] && PORT=8090   # D22: the settings phase normally fills PORT; this keeps the emitter self-contained
     local out="$REPO/run-server.sh" last="$REPO/run-server.last.sh"
     local log="$REPO/build/llama-cuda/server-$R_ID.log"
-    if [ -f "$out" ]; then mv "$out" "$last"; say "previous run-server.sh saved as run-server.last.sh"; fi
+    # --dry-run writes nothing (found 2026-12-17: the move ran in a dry-run too and took run-server.sh away)
+    if [ -f "$out" ] && [ "$DRY_RUN" != 1 ]; then mv "$out" "$last"; say "previous run-server.sh saved as run-server.last.sh"; fi
     local secnote=''
     if [ "$bind" = '0.0.0.0' ]; then
         secnote="# NOTE: this recipe binds 0.0.0.0 (measured that way). If you do not need the server on
@@ -1508,6 +1510,14 @@ emit_run_script() {
             echo "# GPUs chosen in the wizard (SDD D30): CUDA${GPU_SEL//,/, CUDA}. --gpu-instances $GPU_COUNT runs one complete server instance on each of the first $GPU_COUNT visible cards; the numbers are nvidia-smi's (PCI bus order); -np is per instance."
             echo 'export CUDA_DEVICE_ORDER=PCI_BUS_ID'
             echo "export CUDA_VISIBLE_DEVICES=$GPU_SEL"
+        elif [ -n "$R_DEVICE" ]; then
+            # SDD D45: one card. --device alone only picks the card the model goes on; the CUDA backend still starts on every
+            # card it can see and keeps a context of ~84 MiB on each (measured: GTX 1070, nvidia-smi). CUDA_VISIBLE_DEVICES
+            # hides the other cards; the index is nvidia-smi's, so the order is set to PCI bus order.
+            local one_card; one_card=$(resolve_gpu_index "$VRAM")
+            echo "# One card (SDD D45): CUDA_VISIBLE_DEVICES=$one_card hides the other cards from the server, so it keeps no CUDA context on them (--device alone leaves ~84 MiB on each). The number is nvidia-smi's (PCI bus order); inside the process this card is CUDA0, hence --device CUDA0. To run on another card change the number here."
+            echo 'export CUDA_DEVICE_ORDER=PCI_BUS_ID'
+            echo "export CUDA_VISIBLE_DEVICES=$one_card"
         fi
         echo 'mkdir -p "$(dirname "$LOG")"'
         local flags="${R_FLAGS_OUT:-$R_FLAGS}"
