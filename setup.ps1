@@ -719,13 +719,14 @@ function Check-Environment {
 # before anything is extracted. An empty Sha256 means no release is offered
 # (compile only).
 $script:RELEASE = [pscustomobject]@{
-    Tag    = 'pml-b274'
-    Asset  = 'poormansllama-pml-b274-win-cuda-12.3-x64.zip'
-    Url    = 'https://github.com/gazbg/poormansllama/releases/download/pml-b274/poormansllama-pml-b274-win-cuda-12.3-x64.zip'
-    Sha256 = '4d340d4fe3dcc69469d475a3a37529673b6b4e59d520b4ecc9c2bbb88441b84d'
-    # SDD D42: the pinned build (engine 0b122af1) has no q5 flash-attention kernels; set $true
-    # when a release built from 2026-12-14 or later is pinned here
-    Q5Kernels = $false
+    Tag    = 'pml-b310'
+    Asset  = 'poormansllama-pml-b310-win-cuda-12.3-x64.zip'
+    Url    = 'https://github.com/gazbg/poormansllama/releases/download/pml-b310/poormansllama-pml-b310-win-cuda-12.3-x64.zip'
+    Sha256 = '799e85d9550d315470714bd383fa7545b07aeb5725efe66f766d3d97f282c318'
+    # SDD D42: pml-b274 (engine 0b122af1) had no q5 flash-attention kernels and the wizard wrote q8_0 with it;
+    # pml-b310 (engine 15d2b905, built after 457161f1 of 2026-12-14) has them. Keep this $true only for a release
+    # built from 2026-12-14 or later.
+    Q5Kernels = $true
 }
 $script:CUDART = [pscustomobject]@{
     Asset  = 'cudart-llama-bin-win-cuda-12.4-x64.zip'

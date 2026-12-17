@@ -28,8 +28,8 @@ write (tool install, clone, download, run-script overwrite, server start).
 
 The wizard asks first how to get `llama-server`:
 
-1. **Download the prebuilt build** (`pml-b274`: Windows x64, CUDA 12.3; see
-   [docs/release/pml-b274.md](release/pml-b274.md)). It needs git and the NVIDIA
+1. **Download the prebuilt build** (`pml-b310`: Windows x64, CUDA 12.3; see
+   [docs/release/pml-b310.md](release/pml-b310.md)). It needs git and the NVIDIA
    driver only. Two zips are fetched: this build, and the CUDA runtime from the
    llama.cpp release. Both are checked against pinned SHA-256 values before
    anything is extracted, then extracted into `build\llama-cuda\bin\Release`,
@@ -166,8 +166,8 @@ only); dense models keep R3.
 **KV cache: q5_0 (D43).** Every row except R3 writes a q5_0 K/V cache (`-ctk q5_0 -ctv q5_0`, and
 `-ctkd` / `-ctvd` on the MTP rows). q5_0 takes about two thirds of the memory of q8_0. The speeds in
 the table above were measured with q8_0 (R11: see its row). R3 keeps q4_0, which is smaller still.
-The prebuilt pml-b274 download has no q5 kernels, so the wizard writes q8_0 there. To go back, replace
-`q5_0` with `q8_0` in the generated command.
+The prebuilt pml-b310 download has the q5 kernels, so the wizard writes q5_0 there (the older pml-b274 had none and
+got q8_0). To go back to q8_0, replace `q5_0` with `q8_0` in the generated command.
 
 **Experts stay on the card (D44).** No MoE row passes `--hybrid-moe-prefill-free-all` any more: a layer-major pass shrinks the expert cache only by what it needs and copies the experts it keeps card to card. On a 24 GiB card this took an 8-request multi-turn test with Apex-35B from 42 s to 27 s. Every MoE row prepares the pass after each request (`--lm-prefill-prearm always`). `--lm-prefill-slots` stays: a pass needs a window that holds two layers' experts while it runs. With `--hybrid-moe-pool` the pool provides that window only when all layers of the file have the same expert shape; UD quants such as Qwen4's have three, so the window stays separate there.
 
