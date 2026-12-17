@@ -25,6 +25,14 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-17 (release pml-b310 built, checked and published)
+
+* Cause of a slow Qwen4 server: a server on the pml-b274 download with `-ctk q5_0 -ctv q5_0` (Q4_K_XL, `--hybrid-moe`, `--lm-prefill`) decoded a 7,000-token generation at a steady 53 t/s (its own log). The same log warned `no FlashAttention vector kernel compiled for K/V types q5_0-q5_0, converting K and V to f16 instead (slow)`: that binary (2026-12-11) predates the q5 kernels (`457161f1`, 2026-12-14). The wizard writes q8_0 with that download (`Convert-ReleaseKv`), so q5_0 on it came from a hand-edited script.
+* Built: `tools/release/build-windows-cuda12.ps1` (CUDA 12.3, VS 2026 Build Tools) from `15d2b905`, exit 0 in about 13 min; the server reports `build 310, commit 15d2b905`. Engine changes since pml-b274: `457161f1`, `86ced521`, `bcc0afb3` (all `ggml-cuda`). Packaged with `package-windows.ps1 -Tag pml-b310`: 228,353,695 bytes, SHA-256 `799e85d9550d315470714bd383fa7545b07aeb5725efe66f766d3d97f282c318`. `setup.ps1` pins it with `Q5Kernels = $true`, so the wizard now writes q5_0 with the download.
+* GPU smoke (RTX 5090 Laptop, driver 621.01, mains, zip extracted to a clean folder plus the 12.4 CUDA runtime DLLs, Qwen4 UD-Q4_K_XL, the R11 flags with q5_0 K/V, 127.0.0.1:8044, greedy, 300 tokens per request): no f16-conversion warning in the log; decode 116.2 / 113.3 t/s after short prompts and 113.4 / 113.1 t/s after a 10,230-token prompt (second start). First start of the new binary: ready in about 42 s and the first request took 42 s with 73.7 t/s (first-use kernel compile; not measured further). Greedy text was not checked.
+* Published 2026-12-17: tag `pml-b310` on `addb4b02` and a GitHub release (Latest) with the zip; the asset digest GitHub reports equals the local SHA-256 and the size matches (read from the API, the asset was not downloaded back). Pull request 59 carries the wizard pin and notes. Not yet run: the wizard's `-Install release` against the public link.
+* Limits: one machine, one model, one run per request, `-AllowBusy` (explorer.exe and TypeWhisper.exe hold GPU contexts), prompts differ from the 53 t/s run, so 53 against 113 t/s is not a controlled A/B. Not done on this zip: semantic and performance gates, `test-backend-ops`, image input, Pascal, other models, the wizard's download path against the public link (needs the release published first).
+
 ## 2026-12-16 (setup: q5_0 K/V by default; MoE rows keep their experts across a pass)
 
 * SDD D43 (owner request): every recipe row except R3, the MTP draft caches and `run-server-qwen4.sh` write q5_0 K/V. R3 keeps q4_0.
@@ -53,7 +61,7 @@ risk tail.
 ## 2026-12-14 (setup wizard D42: Qwen4 large-card recipe uses a q5_0 K/V cache)
 
 * Owner asked for q5 as the default KV cache and chose the Qwen4 recipe only. R11 in `setup.ps1` / `setup.sh` now emits `-ctk q5_0 -ctv q5_0`; engine defaults and other rows unchanged.
-* The pml-b274 release download has no q5 kernels, so `setup.ps1` writes q8_0 with it (`Convert-ReleaseKv`).
+* The pml-b274 release download has no q5 kernels, so `setup.ps1` writes q8_0 with it (`Convert-ReleaseKv`). pml-b310 (2026-12-17) has them and is pinned with `Q5Kernels = $true`.
 * Not measured: the R11 replay and the sparse-read decode gain were measured with q8_0; no new server run for this change.
 
 ## 2026-12-14 (q5 K/V cache: compiled by default, q5_0 in the packed decode kernel)

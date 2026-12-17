@@ -1,7 +1,8 @@
 # Releases (Windows x64, CUDA 12)
 
 How a release of this repository is built, checked, published and offered by
-the setup wizard. The first release is `pml-b274` (see `docs/release/pml-b274.md`).
+the setup wizard. The first release was `pml-b274` (`docs/release/pml-b274.md`); the current one is
+`pml-b310` (`docs/release/pml-b310.md`).
 
 ## What is released, and what is not
 
