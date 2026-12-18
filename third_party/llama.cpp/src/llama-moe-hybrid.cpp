@@ -298,6 +298,21 @@ std::atomic<bool> g_moe_hybrid_keep_stats{false};   // see llama_moe_hybrid_set_
 
 static thread_local bool g_moe_hybrid_instance_thread = false;   // this thread serves one of several instances (--gpu-instances), see llama_moe_hybrid_set_instance_thread()
 
+// moe_hybrid_get() compares LLAMA_MOE_HYBRID with the count of the engine, so write it at each change of n_slot. A released cache (0 slots) keeps the last value.
+// An instance thread does not write it: another instance must not get it as its creation default.
+static void moe_hybrid_publish_slots(int n_slot) {
+    if (n_slot <= 0 || g_moe_hybrid_instance_thread) {
+        return;
+    }
+    char v[16];
+    snprintf(v, sizeof(v), "%d", n_slot);
+#ifdef _WIN32
+    _putenv_s("LLAMA_MOE_HYBRID", v);
+#else
+    setenv("LLAMA_MOE_HYBRID", v, 1);
+#endif
+}
+
 struct moe_hybrid_engine {
     const llama_model * model = nullptr;
     ggml_backend_t      cuda  = nullptr;
@@ -2385,6 +2400,7 @@ bool moe_hybrid_engine::resize(int new_slots, bool async_fill) {
     cache_ctxs.assign(n_layer, nullptr);
     cache_bufs.assign(n_layer, nullptr);
     n_slot = new_slots;
+    moe_hybrid_publish_slots(n_slot);
     compute_split();
 
     // policy state and initial fill, exactly as init() does for the new slot count. With keep_stats (the server, G31j/G31q) the popularity statistics (ema, last_sel) are KEPT and the refill takes the experts with the
@@ -2905,6 +2921,7 @@ bool moe_hybrid_engine::resize_upool(int new_slots, bool async, int old_n_slot, 
         old_units[ci] = upc[ci].units;
     }
     n_slot = new_slots;
+    moe_hybrid_publish_slots(n_slot);     // window_enter() comes here without llama_moe_hybrid_resize_impl()
     compute_split();
     const bool   keep_stats = g_moe_hybrid_keep_stats.load();
     const size_t ne = (size_t) n_layer*n_expert;
@@ -5764,20 +5781,7 @@ bool llama_moe_hybrid_resize_impl(int n_slot) {
     eng->keep_next_grow = g_moe_hybrid_grow_keep;
     const bool resized = eng->resize(n_slot, g_moe_hybrid_async_fill);
     eng->keep_next_grow = false;
-    if (!resized) {
-        return false;
-    }
-    if (g_moe_hybrid_instance_thread) {
-        return true;   // the engine of this thread holds its own count; another instance must not see it as the creation default
-    }
-    char v[16];
-    snprintf(v, sizeof(v), "%d", n_slot);
-#ifdef _WIN32
-    _putenv_s("LLAMA_MOE_HYBRID", v);
-#else
-    setenv("LLAMA_MOE_HYBRID", v, 1);
-#endif
-    return true;
+    return resized;
 }
 
 ggml_tensor * llama_moe_hybrid_build_ffn(const llm_graph_context & g, const llama_model & model, int il,
