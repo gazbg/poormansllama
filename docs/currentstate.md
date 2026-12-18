@@ -25,6 +25,14 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-18 (server abort on an image request: the pooled window did not record the expert-cache slot count)
+
+* Symptom: `llama-server --hybrid-moe --hybrid-moe-pool --lm-prefill --mmproj-on-demand` stopped with `llama-moe-hybrid.cpp: moe_hybrid: engine of this backend was created for another model or slot count` on an image request (owner's log, pml-b310 binaries, Qwen4-35B-A3B).
+* Cause: `window_enter()` (the pooled slot window of a layer-major pass, also taken by the idle-time preparation) changed the engine's slot count but not `LLAMA_MOE_HYBRID`, which `moe_hybrid_get()` compares at each graph build. A later regrow or shrink usually wrote it again. The abort needs an image batch of 1,024 tokens or more with no batch of 16 tokens or fewer before it (text before the image in the same user message) and enough free memory that the prefill window does not shrink the cache. Without the pool the window path is not taken.
+* Fix: the engine writes the count wherever it assigns it (`moe_hybrid_publish_slots`, `resize()` and `resize_upool()`).
+* Evidence (Qwen4-35B-A3B UD-Q8_K_XL, `-ctk q5_0`, vision on demand, RTX 5090 Laptop, GPU lock with `-AllowBusy` for an idle `ChatGPT.exe`): the unchanged pml-b310 server aborts at the first image request with text before the image; the same folder with a `llama.dll` built from this tree (CUDA 12.3) answers all 10 requests of the sequence. Sequences with the image first in the message did not abort on either count. No unit test: the engine needs CUDA.
+* Not done: the pml-b310 download still has the defect.
+
 ## 2026-12-17 (release pml-b310 built, checked and published)
 
 * Cause of a slow Qwen4 server: a server on the pml-b274 download with `-ctk q5_0 -ctv q5_0` (Q4_K_XL, `--hybrid-moe`, `--lm-prefill`) decoded a 7,000-token generation at a steady 53 t/s (its own log). The same log warned `no FlashAttention vector kernel compiled for K/V types q5_0-q5_0, converting K and V to f16 instead (slow)`: that binary (2026-12-11) predates the q5 kernels (`457161f1`, 2026-12-14). The wizard writes q8_0 with that download (`Convert-ReleaseKv`), so q5_0 on it came from a hand-edited script.
