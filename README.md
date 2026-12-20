@@ -42,7 +42,7 @@ bash setup.sh
 ```
 
 On Windows the wizard first asks whether to download the prebuilt CUDA 12 build
-([`pml-b310`](docs/release/pml-b310.md), no compiler needed) or compile it here.
+([`pml-b318`](docs/release/pml-b318.md), no compiler needed) or compile it here.
 See [docs/SETUP.md](docs/SETUP.md#install-method-windows).
 
 There is as wizard when you run the setup. You can go with the default. Min RAM 32gb. Never tested on lower as the model you choose has to fit in the system RAM. Maybe it would work on 16gb but never tested.

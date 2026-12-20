@@ -2,7 +2,7 @@
 
 How a release of this repository is built, checked, published and offered by
 the setup wizard. The first release was `pml-b274` (`docs/release/pml-b274.md`); the current one is
-`pml-b310` (`docs/release/pml-b310.md`).
+`pml-b318` (`docs/release/pml-b318.md`).
 
 ## What is released, and what is not
 
