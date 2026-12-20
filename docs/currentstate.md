@@ -25,6 +25,12 @@ risk tail.
 
 ## Recent entries (2026-10-03 .. 2026-10-10)
 
+## 2026-12-20 (generation defaults: 65000 max tokens, 12000 reasoning budget; release pml-b318)
+
+* Asked. Owner: add max token output default 65000 and reasoning budget 12000 to all run scripts generation, compile what is needed and release it to GitHub. GPU was taken by another process, so no GPU testing.
+* Answer. `setup.ps1` / `setup.sh` now emit `$maxTokens` / `MAX_TOKENS` = 65000 (was 65536) and `$reasoningBudget` / `REASONING_BUDGET` = 12000, passed as `--reasoning-budget` on the server launch line (the reasoning-budget variable and flag are emitted for every recipe, even one that keeps its own `-n`). The hand-written `run-server-qwen4.sh` and the local generated `run-server.ps1` / `run-server-q5*.ps1` / `run-server-q8*.ps1` were updated in place (the `.last.*` backups were left as backups). `tools/setup-wizard/test-d28.{ps1,sh}` updated and passing (host-only dry runs). SDD D28 and `docs/SETUP.md` carry the new values.
+* Release. Built from the defaults commit with `tools/release/build-windows-cuda12.ps1` (CUDA 12.3, CPU compile only) and packaged as `pml-b318`; `--version` verified with `CUDA_VISIBLE_DEVICES=-1`. GPU smoke check not run: the GPU was occupied.
+
 ## 2026-12-18 (server abort on an image request: the pooled window did not record the expert-cache slot count)
 
 * Symptom: `llama-server --hybrid-moe --hybrid-moe-pool --lm-prefill --mmproj-on-demand` stopped with `llama-moe-hybrid.cpp: moe_hybrid: engine of this backend was created for another model or slot count` on an image request (owner's log, pml-b310 binaries, Qwen4-35B-A3B).

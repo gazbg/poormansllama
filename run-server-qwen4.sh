@@ -19,7 +19,9 @@ GPUS="${GPUS:-0,1}"
 CTX="${CTX:-262144}"
 LOG="$DIR/build/llama-qwen4/server-qwen4.log"
 # max new tokens per response (-n) for a request that sets no max_tokens of its own
-MAX_TOKENS=16000
+MAX_TOKENS=65000
+# reasoning budget (--reasoning-budget) for a request that sets no reasoning_budget_tokens of its own
+REASONING_BUDGET=12000
 
 [ -x "$EXE" ] || { echo "no server binary at $EXE (see the build lines at the top of this script)" >&2; exit 1; }
 [ -f "$MODEL" ] || { echo "no model at $MODEL" >&2; exit 1; }
@@ -39,7 +41,7 @@ case "$GPUS" in *,*)
 esac
 
 mkdir -p "$(dirname "$LOG")"
-"$EXE" -m "$MODEL" --host "$HOST" --port "$PORT" -n "$MAX_TOKENS" -c "$CTX" -ctk q5_0 -ctv q5_0 -fa on -np 1 \
+"$EXE" -m "$MODEL" --host "$HOST" --port "$PORT" -n "$MAX_TOKENS" --reasoning-budget "$REASONING_BUDGET" -c "$CTX" -ctk q5_0 -ctv q5_0 -fa on -np 1 \
     --hybrid-moe --hybrid-moe-pool -fitt 16 --hybrid-moe-prefill-ubatch 0 --hybrid-moe-slow-ms 10000 --hybrid-moe-lean-stall-ms 10000 \
     --lm-prefill --lm-prefill-ubatch 2048 --lm-prefill-slots 2 --lm-prefill-segment 16384 --lm-prefill-bf16 --lm-prefill-free-sched "${SHORT[@]}" \
     --fattn-head-tile -b 32768 -ub 512 -lv 4 "${INSTANCES[@]}" "$@" 2>&1 | tee "$LOG"
