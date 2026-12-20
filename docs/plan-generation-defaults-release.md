@@ -1,6 +1,6 @@
 # Plan: generation defaults 65000 / reasoning budget 12000 + release
 
-Status: in-progress (approved in chat 2026-12-20; GPU occupied — no GPU testing).
+Status: done 2026-12-20 (defaults commit 7a53b28a; pml-b318 tag 82c84a8b published, public download SHA-256 verified; GPU occupied throughout, no GPU testing) (approved in chat 2026-12-20; GPU occupied — no GPU testing).
 
 ## Goal
 - Every run-script generation emits `-n` default **65000** and `--reasoning-budget 12000`
